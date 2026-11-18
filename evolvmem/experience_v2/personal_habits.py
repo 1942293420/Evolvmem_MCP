@@ -25,6 +25,9 @@ _ACTION = re.compile(
     r"\b(?:use|check|verify|run|keep|save|export|write|test|show|send|list|close|open)\b)",
     re.I,
 )
+_TRIGGER_DESIGN = re.compile(
+    r"(看(看)?(能不能|能否|可不可以|是否)|试试(能否|能不能)).{0,150}(触发词|关键词|关键字|类似.{0,100}(这种|这类|这样的|这些)(词|说法|短语|句式|指令))"
+)
 _EXCLUDED = re.compile(
     r"[<>\x00-\x1f？?「」“”\"『』]|示例|举例|假设|比如|例如|原话|引用|以下是|(?:别|不要|不用|禁止)(?:再)?(?:记录|保存|记住)(?:为|这个|这条|习惯|经验|偏好)|这次先|仅限本次|只限本次|"
     r"仅这一次|密码\s*[=:：]|密钥\s*[=:：]|(?:password|bearer|api[_ -]?key|token|secret)\s*[:= ]|https?://|"
@@ -49,7 +52,7 @@ def rule_from_message(message):
     if not isinstance(message, str):
         return None
     quote = message.strip()
-    if not 5 <= len(quote) <= 220 or _EXCLUDED.search(quote):
+    if not 5 <= len(quote) <= 220 or _EXCLUDED.search(quote) or _TRIGGER_DESIGN.search(quote):
         return None
     text = unicodedata.normalize("NFKC", quote).strip()
     intro = _INTRO.match(text)
@@ -169,7 +172,7 @@ def _record(conn, owner, project, group, sid, source, track, idx, rule, quote):
     if not added:
         return
     examples = conn.execute(
-        """SELECT source_ref,event_index,session_id,rule_text FROM habit_observations
+        """SELECT source_ref,event_index,session_id,rule_text FROM habit_correction_evidence
         WHERE owner_id=%s AND group_uid=%s ORDER BY recorded_at,session_id LIMIT 8""",
         (owner, group),
     ).fetchall()
@@ -340,7 +343,7 @@ def dashboard(conn, owner, private):
             """SELECT n.id,h.session_id,h.source_ref,h.event_index,h.user_quote
             FROM experience_notes n JOIN experience_proposals p ON p.uid=n.proposal_uid AND p.owner_id=n.owner_id
             CROSS JOIN LATERAL jsonb_array_elements(p.evidence_json) WITH ORDINALITY AS item(ptr,position)
-            JOIN habit_observations h ON h.group_uid=p.uid AND h.owner_id=p.owner_id
+            JOIN habit_correction_evidence h ON h.group_uid=p.uid AND h.owner_id=p.owner_id
                 AND h.session_id=item.ptr->>'session_id' AND h.source_ref=item.ptr->>'source'
             WHERE n.owner_id=%s AND n.id=ANY(%s) ORDER BY n.id,item.position""",
             (owner, list(confirmed)),
@@ -349,14 +352,14 @@ def dashboard(conn, owner, private):
                 dict(session_id=sid, source=ref, event=idx, quote=quote)
             )
     result["single_rules"] = conn.execute(
-        """SELECT count(*) FROM (SELECT group_uid FROM habit_observations
+        """SELECT count(*) FROM (SELECT group_uid FROM habit_correction_evidence
         WHERE owner_id=%s GROUP BY group_uid HAVING count(*)=1) singles""",
         (owner,),
     ).fetchone()[0]
     result["rejected"] = []
     records = conn.execute(
         """SELECT p.uid,p.reusable_experience,p.scope->>'project',p.state,
-             (SELECT count(*) FROM habit_observations h WHERE h.owner_id=p.owner_id AND h.group_uid=p.uid),
+             (SELECT count(*) FROM habit_correction_evidence h WHERE h.owner_id=p.owner_id AND h.group_uid=p.uid),
              COALESCE(r.note,''),r.user_reason
         FROM experience_proposals p LEFT JOIN review_decisions r ON r.proposal_uid=p.uid AND r.owner_id=p.owner_id
         WHERE p.owner_id=%s AND p.kind='habit' AND p.payload_json->>'formation'='repeated_correction'
@@ -370,7 +373,7 @@ def dashboard(conn, owner, private):
         for group, sid, ref, idx, quote in conn.execute(
             """SELECT group_uid,session_id,source_ref,event_index,user_quote
             FROM (SELECT h.*,row_number() OVER (PARTITION BY group_uid ORDER BY recorded_at,session_id) AS position
-                FROM habit_observations h WHERE owner_id=%s AND group_uid=ANY(%s)) observed
+                FROM habit_correction_evidence h WHERE owner_id=%s AND group_uid=ANY(%s)) observed
             WHERE position<=8 ORDER BY group_uid,position""",
             (owner, keys),
         ).fetchall():

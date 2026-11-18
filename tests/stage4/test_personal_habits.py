@@ -234,6 +234,25 @@ def test_live_worker_handles_new_archive_versions_and_model_failure(pg_s4_migrat
     assert conn.execute("SELECT count(*) FROM llm_calls").fetchone()[0] == 0
 
 
+def test_discussing_trigger_words_does_not_count_even_for_older_observations(pg_s4_migrated):
+    conn = pg_s4_migrated[0]
+    text = "不能这样做，然后更新 Hook 看能不能把类似记住、写入项目、你以后这种词当作保存入口"
+    assert habits.rule_from_message(text) is None
+    assert habits.rule_from_message("不对，先看能不能连上数据库再运行测试") is not None
+    conn.execute(
+        """INSERT INTO habit_observations
+        (owner_id,project,group_uid,session_id,source_ref,source_track,event_index,rule_text,user_quote)
+        VALUES ('alice','demo','habit-old','old-session','archive:9','live',2,%s,%s)""",
+        (text, text),
+    )
+    scan(conn, chat("next", [("user", text)]))
+    view = habits.dashboard(conn, "alice", True)
+    assert not view["pending"] and view["single_rules"] == 0
+    assert (
+        conn.execute("SELECT count(*) FROM habit_observations WHERE owner_id='alice'").fetchone()[0] == 1
+    )
+
+
 def test_actual_worker_commits_habit_evidence_before_later_job_failure(pg_s4_migrated, monkeypatch):
     import pytest
     from evolvmem.product_policy import ProductPolicy
