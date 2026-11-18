@@ -49,7 +49,7 @@
       <div class="diagram-node"><strong>保存和维护</strong><small>正文和向量一同保存；失败保留输入，他人按授权只读</small></div>
     </div>
     <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="系统建议、人工决定与最终写入">
-      <div class="diagram-node"><strong>系统给建议</strong><small>审阅箱标出有记录的环节和原因。L0 固定规则的 1.0 表示规则已给出结果。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>系统给建议</strong><small>提炼时保留有原文依据的具体做法。L0 分开看任务背景和结论；解法和规则都只是回执时才按任务日志拦截。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>人工作决定</strong><small>核对候选原文和依据，可采纳、修改后采纳或驳回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>执行写入</strong><small>获准后新增、更新或退役经验。审阅箱分别展示自动建议和人工处理结果。</small></div>
     </div>

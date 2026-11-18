@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import uuid
+import pytest
 
 from evolvmem.experience_v2.control.agent_identity import AgentAttribution
 from evolvmem.experience_v2.control.reputation_policy import TrustedChannel
@@ -12,6 +13,30 @@ from evolvmem.experience_v2.gate.propose import ProposalService
 from evolvmem.experience_v2.schema import apply_experience_migrations
 
 FIXTURE_PATH = Path(__file__).parent / 'fixtures' / 'real_40_anonymized_samples.json'
+
+
+@pytest.mark.parametrize(('solution', 'reusable', 'evidence', 'expected'), [
+    ('先按客户编码分别统计两座仓库', '库存对账时 A01 归甲平台，B02 归乙平台', True, ('pass', None)),
+    ('已完成本次同步', '同一张发货单拆票时按出库行号去重', True, ('pass', None)),
+    ('用户要求按票号分摊：同票费用按件数拆分', '已完成本次核查', True, ('pass', None)),
+    ('已完成本次导出', '用户要求以后导出文件使用 UTF-8', True, ('pass', None)),
+    ('已完成对账', '本次任务已完成；差额只计入次日对账单', True, ('pass', None)),
+    ('已完成调整并把空批次留在待复核区', '本次任务约定空批次留在待复核区', True, ('pass', None)),
+    ('用户要求核对库存', '已完成本次库存核对', True, ('reject', 'task_log')),
+    ('已完成按要求核查并同步', '本次任务已完成', True, ('reject', 'task_log')),
+    ('查看了配置并已修复', '按要求排查配置', True, ('reject', 'task_log')),
+    ('已同步本次库存', '已完成本次同步', True, ('reject', 'task_log')),
+    ('分别录入两个客户的库存', '仓库映射以客户编码为准', False, ('reject', 'weak_evidence')),
+    ('推测：可能按客户编码区分', '库存要按客户区分', True, ('reject', 'weak_evidence')),
+    ('保存 Bearer demo-example-secret 到日志', '同步前核对仓别', True, ('reject', 'wrong')),
+])
+def test_task_context_does_not_decide_the_outcome(solution, reusable, evidence, expected):
+    from evolvmem.experience_v2.gate.rules import evaluate_l0_fields
+
+    payload = {'category': '业务经验', 'kind': 'procedure', 'problem': '用户要求核对分仓和分摊办法',
+               'solution': solution, 'reusable_experience': reusable,
+               'evidence': [{'library': 'test', 'source': 'archive:1'}] if evidence else []}
+    assert evaluate_l0_fields(payload)[:2] == expected
 
 
 def test_task_log_explanation_uses_the_matching_field_and_literal_prefix():
@@ -200,7 +225,7 @@ def test_l0_rejects_100_percent_task_logs_across_40_anonymized_real_samples(pg_e
             assert verdict['reason_code'] == 'task_log'
             score, meta = conn.execute('SELECT confidence, meta_json FROM proposal_decisions WHERE proposal_uid = %s', (uid,)).fetchone()
             assert float(score) == 1.0
-            trigger = meta['task_log_trigger']
-            assert s[trigger['field']].strip().startswith(trigger['prefix'])
+            assert meta['task_log_basis'] == 'outcomes'
+            assert 'task_log_trigger' not in meta
         else:
             assert verdict['verdict'] == 'pass', f"Valid rule unexpectedly rejected: {s['sample_id']} -> {verdict}"

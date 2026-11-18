@@ -6,7 +6,7 @@
     Moments: ["筛选会话片段", "从原始对话里挑出可能包含可复用做法的片段。"],
     Extract: ["提炼候选经验", "把片段整理成问题、解决办法和可复用规则，并附上原文证据。"],
     Quota: ["检查提议资格和额度", "按来源模型的信誉和本次会话的额度，决定能否提交候选。"],
-    L0: ["基础规则检查", "检查字段格式、任务日志措辞、敏感信息和原文证据。"],
+    L0: ["基础规则检查", "检查格式、敏感信息和原文证据。若解法和规则都只是派活或完成回执，会建议跳过；有具体做法的继续核验。"],
     L1: ["查找重复经验", "在同类经验里查找相似内容。确认重复时，将证据合并到已有经验。"],
     L2a: ["快速模型盲测", "只给模型看问题和适用范围，再把它的回答与候选解法对照。"],
     L2b: ["更强模型复核", "需要进一步判断时，换更强的模型独立作答，复核候选经验带来的新信息。"],
@@ -31,12 +31,19 @@
       (p.confidence == null || (step.confidence != null && Number(step.confidence) === Number(p.confidence))) &&
       !(Date.parse(step.created_at) > reviewedAt));
   }
+  function oldTaskLog(step) {
+    return step && step.layer === "L0" && step.judge_model === "rule-l0" && step.verdict === "reject" &&
+      step.reason_code === "task_log" && step.meta?.task_log_basis !== "outcomes";
+  }
   function triggerText(step) {
-    if (!step || step.layer !== "L0" || step.judge_model !== "rule-l0" || step.reason_code !== "task_log") return "";
-    const trigger = step.meta && step.meta.task_log_trigger;
-    if (!trigger || !Object.hasOwn(fields, trigger.field) || !trigger.prefix) return "";
-    const basis = trigger.basis === "original_text" ? "核对候选原文，" : "";
-    return basis + "「" + fields[trigger.field] + "」以「" + trigger.prefix + "」开头。基础规则将这种开头识别为一次任务的记录，因此建议不入库。";
+    if (!oldTaskLog(step)) return "";
+    const meta = step.meta || {}, trigger = meta.task_log_trigger;
+    const cause = trigger && Object.hasOwn(fields, trigger.field) && trigger.prefix
+      ? "当时「" + fields[trigger.field] + "」以「" + trigger.prefix + "」开头，旧规则据此把整条当成了任务记录。"
+      : "当时的规则按开头措辞识别任务记录。";
+    if (meta.current_task_log_check === "continue") return cause + " 按现在的任务日志规则，这条可继续核验。";
+    if (meta.current_task_log_check === "task_log") return cause + " 按现在的规则，解法和可复用规则也都只交代了本次任务。";
+    return cause;
   }
   function scoreText(step, value) {
     if (value == null || value === "" || !Number.isFinite(Number(value)) || value < 0 || value > 1) return "";
@@ -64,6 +71,7 @@
       detail = "提交人工决定后，可查看系统建议和命中依据。";
     } else if (p.gateVerdict) {
       title = ({pass: "建议采纳", reject: "建议不入库", merge: "建议合并到已有经验"})[p.gateVerdict] || String(p.gateVerdict);
+      if (oldTaskLog(step)) title = "旧规则曾建议不入库";
       tone = p.gateVerdict === "reject" ? " caution" : "";
       const reason = reasonName(p.gateReason || (step && step.reason_code));
       detail = triggerText(step) || (step && step.detail) || (reason ? "记录的原因是「" + reason + "」。" : "这条建议未记录具体原因。");
@@ -77,7 +85,7 @@
   function stepState(step, layer) {
     const v = step.verdict;
     if (["pass", "accept", "write", "rescued"].includes(v)) return ["pass", layer === "L4" ? "人工通过" : layer === "Writer" ? "已写入" : "通过"];
-    if (v === "reject") return ["fail", layer === "L4" ? "人工驳回" : "建议不入库"];
+    if (v === "reject") return ["fail", layer === "L4" ? "人工驳回" : oldTaskLog(step) ? "旧规则曾建议不入库" : "建议不入库"];
     if (v === "merge") return ["warn", "合并已有经验"];
     const labels = {downgrade:"降级处理", trial:"进入试用", shadow:"影子评估", warn:"提醒", escalate:"转交复核", escalate_l2b:"转交复核"};
     return Object.hasOwn(labels, v) ? ["warn", labels[v]] : ["skip", v || "结果未记录"];

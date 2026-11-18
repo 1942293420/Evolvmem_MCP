@@ -360,6 +360,7 @@ def test_historical_l0_explains_the_original_text_after_review(v2_live_server: d
     assert item['gate_chain'][0]['meta']['task_log_trigger'] == {
         'field': 'problem', 'prefix': '用户要求', 'basis': 'original_text',
     }
+    assert item['gate_chain'][0]['meta']['current_task_log_check'] == 'continue'
     with psycopg.connect(v2_live_server['dsn'], **args) as conn:
         assert conn.execute("SELECT meta_json FROM proposal_decisions WHERE proposal_uid = %s AND layer = 'L0'", (uid,)).fetchone()[0] == {}
 

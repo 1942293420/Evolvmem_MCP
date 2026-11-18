@@ -11,7 +11,7 @@ const reviewed = {
   reusable_experience: '跨仓同步前要核对仓别映射。', gate_verdict: 'reject', gate_confidence: 1, gate_reason: 'task_log',
   review: { user_verdict: 'accept' }, gate_chain: [
     { layer: 'L0', verdict: 'reject', reason_code: 'task_log', confidence: 1, judge_model: 'rule-l0',
-      meta: { task_log_trigger: { field: 'problem', prefix: '用户要求', basis: 'original_text' } } },
+      meta: { task_log_trigger: { field: 'problem', prefix: '用户要求', basis: 'original_text' }, current_task_log_check: 'continue' } },
     { layer: 'L4', verdict: 'pass', confidence: 1, judge_model: 'human_review' }
   ]
 };
@@ -120,13 +120,13 @@ const server = http.createServer((req, res) => {
     await page.locator('[data-act="select-proposal"][data-uid="reviewed"]').click();
     await page.getByText('人工已采纳 · 已入库', {exact:true}).waitFor();
     const summary = page.getByRole('region', {name: '系统建议'});
-    assert.match(await summary.innerText(), /建议不入库[\s\S]*L0[\s\S]*「问题与触发场景」以「用户要求」开头/);
+    assert.match(await summary.innerText(), /旧规则曾建议不入库[\s\S]*L0[\s\S]*「问题与触发场景」以「用户要求」开头[\s\S]*这条可继续核验/);
     assert.match(await summary.innerText(), /固定规则[\s\S]*1\.0/);
     await page.locator('#drawer-backdrop').waitFor({state:'hidden'});
     await page.screenshot({path:path.join(output,'06-review-reason.png'),animations:'disabled'});
     await page.getByRole('button', {name:'查看各环节'}).click();
     assert.equal(await dialog.locator('.gate-step').count(),10);
-    assert.equal(await dialog.locator('[data-gate="L0"] .badge').innerText(),'建议不入库');
+    assert.equal(await dialog.locator('[data-gate="L0"] .badge').innerText(),'旧规则曾建议不入库');
     assert.equal(await dialog.locator('[data-gate="L4"] .badge').innerText(),'人工通过');
     assert.equal(await dialog.locator('[data-gate="L2b"] .badge').innerText(),'未记录');
     assert.equal(await dialog.locator('[data-gate="Writer"] .badge').innerText(),'未记录');

@@ -129,6 +129,10 @@ test('review explains only an evidenced automatic result and preserves separate 
   const proposal = {gateVerdict:'reject',gateReason:'task_log',confidence:1,status:'approved',op:'update',
     review:{user_verdict:'edit_accept'},gateChain:[l0,{layer:'L4',verdict:'pass',confidence:1}]};
   assert.match(G.recommendation(proposal,false,false), /「解决办法」以「查看了」开头/);
+  assert.match(G.recommendation(proposal,false,false), /旧规则/);
+  const current = {...l0, meta:{task_log_basis:'outcomes'}, detail:'解决办法和可复用规则只记录了本次任务的处理情况。'};
+  const currentHtml = G.recommendation({...proposal,gateChain:[current]},false,false);
+  assert.match(currentHtml,/解决办法和可复用规则/);assert.doesNotMatch(currentHtml,/旧规则|以「查看了」开头/);
   assert.match(G.outcome(proposal), /人工修改后采纳.*经验已更新/);
   assert.doesNotMatch(G.recommendation(proposal,true,false), /查看了|建议不入库|1\.0/);
   const merge = {layer:'L1',verdict:'merge',reason_code:'duplicate',detail:'实际命中的已有经验 <A>',confidence:0.91};

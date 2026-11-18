@@ -65,7 +65,9 @@ def test_extract_prompt_limits_valid_json_and_l0_pass(pg_s3_migrated) -> None:
     assert estimate_tokens(EXTRACT_SYSTEM_PROMPT) <= 600
     assert "值得记" in EXTRACT_SYSTEM_PROMPT
     assert "不值得记" in EXTRACT_SYSTEM_PROMPT
-    assert "skip_reason" in EXTRACT_SYSTEM_PROMPT
+    template, _ = json.JSONDecoder().raw_decode(EXTRACT_SYSTEM_PROMPT[EXTRACT_SYSTEM_PROMPT.index("{"):])
+    assert template["skip_reason"] == ""
+    assert "禁「用户要求/询问/已完成」开头" not in EXTRACT_SYSTEM_PROMPT
     assert "tool_fumble" in EXTRACT_SYSTEM_PROMPT
     assert "apply_patch" in EXTRACT_SYSTEM_PROMPT
     assert "勿剧透" in EXTRACT_SYSTEM_PROMPT

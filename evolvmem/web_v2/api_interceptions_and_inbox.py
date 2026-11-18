@@ -9,7 +9,7 @@ from evolvmem.experience_v2.gate.review_inbox import (
     ReviewInboxService,
     VALID_TRACKS,
 )
-from evolvmem.experience_v2.gate.rules import task_log_trigger
+from evolvmem.experience_v2.gate.rules import outcomes_are_task_log, task_log_trigger
 from evolvmem.experience_v2.interception_rescue import rescue_intercepted_item
 from evolvmem.experience_v2.interception_store import (
     fetch_proposal_gate_chain,
@@ -209,10 +209,16 @@ def get_review_inbox(console: Any, policy: Any, session: Any, params: dict[str, 
                     if (step['layer'] == 'L0' and step.get('judge_model') == 'rule-l0'
                             and step.get('reason_code') == 'task_log' and step['verdict'] == 'reject'):
                         meta = step.get('meta') or {}
+                        if meta.get('task_log_basis') == 'outcomes':
+                            continue
+                        meta = dict(meta)
                         if not meta.get('task_log_trigger'):
                             trigger = task_log_trigger(item)
                             if trigger:
-                                step['meta'] = {**meta, 'task_log_trigger': {**trigger, 'basis': 'original_text'}}
+                                meta['task_log_trigger'] = {**trigger, 'basis': 'original_text'}
+                        if item.get('solution') and item.get('reusable_experience'):
+                            meta['current_task_log_check'] = 'task_log' if outcomes_are_task_log(item) else 'continue'
+                        step['meta'] = meta
                 item['llm_calls'] = chain['llm_calls']
                 if rev is not None:
                     item['gate_verdict'] = rev['gate_verdict']

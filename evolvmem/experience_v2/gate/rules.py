@@ -30,7 +30,7 @@ L0_LIMITS = {
 }
 
 _LINE_BREAKS_RE = re.compile(r'[\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029]')
-_TASK_LOG_RE = re.compile(
+_LEGACY_TASK_LOG_RE = re.compile(
     r'^(?:'
     r'用户(?:要求|询问|希望|让|指示|提到|请求|反馈了)|'
     r'帮用户|查看了|检查了|'
@@ -38,6 +38,23 @@ _TASK_LOG_RE = re.compile(
     r'本次(?:会话|对话|任务)|'
     r'(?:按照|根据)用户(?:要求|指示)'
     r')'
+)
+# A narrative introduction is allowed in every field. Only clear, one-off
+# reports in both outcome fields can stop a proposal before semantic review.
+_OUTCOME_CLAUSES = re.compile(r'[。.!?！？；;，,：:\n]+')
+_RECEIPT_FRAME = re.compile(
+    r'^(?:已|本次|这次|此次|本轮|今天|今日|按(?:照)?(?:用户)?(?:要求|指示|请求)|'
+    r'用户(?:要求|询问|希望|请求)|(?:查看|检查|核对|更新|同步|完成|处理)了)|'
+    r'(?:已完成|已结束|完毕|成功)$'
+)
+# Consume only stock reporting language. Any substantive or unfamiliar text,
+# even after “已完成”, leaves the decision to the downstream value check.
+_RECEIPT_WORDS = re.compile(
+    r'[（(](?:样本|工单|编号)\s*\d+[）)]|第?\d+次|\d+|\s+|'
+    r'本次|这次|此次|本轮|今日|今天|单次|相关|上述|已经|按照|用户|要求|指示|请求|询问|希望|'
+    r'任务|会话|对话|操作|场景|回执|日志|结果|配置|数据|库存|文件|报表|记录|'
+    r'完成|结束|完毕|成功|执行|处理|排查|检查|查看|核对|核查|盘点|修复|更新|同步|'
+    r'提交|上传|导出|输出|汇总|按|已|并|了|的'
 )
 _SECRET_RES = (
     re.compile(r'\b(?:sk|ghp|gho|xoxb|xoxp|AKIA)[A-Za-z0-9_-]{8,}\b'),
@@ -158,12 +175,22 @@ def _contains_secret(texts: list[str]) -> bool:
 
 
 def task_log_trigger(proposal: dict[str, Any]) -> dict[str, str] | None:
-    """Return only the rule's first matching field and literal prefix."""
+    """Explain a stored decision made by the old prefix-only rule."""
     for field in ('problem', 'reusable_experience', 'solution'):
-        match = _TASK_LOG_RE.match(str(proposal.get(field) or '').strip())
+        match = _LEGACY_TASK_LOG_RE.match(str(proposal.get(field) or '').strip())
         if match:
             return {'field': field, 'prefix': match.group()}
     return None
+
+
+def outcomes_are_task_log(proposal: dict[str, Any]) -> bool:
+    """Leave ambiguous clauses to the later value gate and the reviewer."""
+    for field in ('solution', 'reusable_experience'):
+        text = str(proposal.get(field) or '')
+        clauses = [part.strip() for part in _OUTCOME_CLAUSES.split(text) if part.strip()]
+        if not clauses or any(not _RECEIPT_FRAME.search(part) or _RECEIPT_WORDS.sub('', part) for part in clauses):
+            return False
+    return True
 
 
 def evaluate_l0_fields(
@@ -194,8 +221,8 @@ def evaluate_l0_fields(
     if _contains_secret([problem, solution, reusable, misbelief]):
         return 'reject', 'wrong', '检测到疑似密钥或凭据片段，已拦截'
 
-    if task_log_trigger(proposal):
-        return 'reject', 'task_log', '判定为单次会话任务日志而非可复用工程经验'
+    if outcomes_are_task_log(proposal):
+        return 'reject', 'task_log', '解决办法和可复用规则都只交代了本次任务的处理情况，没有写出下次可照做的办法。'
 
     norm_p = _WS_NORM_RE.sub(' ', problem).strip()
     norm_s = _WS_NORM_RE.sub(' ', solution).strip()
@@ -262,7 +289,7 @@ def run_l0_gate(
         'evidence_count': len(ev) if isinstance(ev, list) else 0,
     }
     if reason_code == 'task_log':
-        l0_meta['task_log_trigger'] = task_log_trigger(proposal)
+        l0_meta['task_log_basis'] = 'outcomes'
     decision_id = 'dec-l0-' + uuid.uuid4().hex[:20]
     with conn.transaction():
         conn.execute(
