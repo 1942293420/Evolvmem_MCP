@@ -20,7 +20,6 @@ import zlib
 
 from evolvmem.archive_storage import ArchiveStorage, BLOCK_SIZE, MAGIC, _BLOCK_AAD, _MANIFEST_AAD
 from evolvmem.conversation import clean_messages, render
-from evolvmem.codex_transcript import dialogue_messages, workspace_details
 from evolvmem.extraction_policy import redact_messages
 from evolvmem.stream_json import JsonReader, StringSink, ValueProbe
 
@@ -89,6 +88,7 @@ def authenticated_spool(config, archive, physical, output):
 
 
 def native_dialogue(transcript, session_id, policy, *, max_clean_bytes=MAX_CLEAN_BYTES):
+    from evolvmem.codex_transcript import dialogue_messages, workspace_details
     with transcript.open('rb') as stream:
         stream.seek(0,2)
         if not stream.tell(): raise ValueError('invalid_transcript')

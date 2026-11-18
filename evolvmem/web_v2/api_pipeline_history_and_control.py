@@ -11,6 +11,7 @@ from evolvmem.experience_v2 import handbook
 from evolvmem.experience_v2.gate import category_policy
 from evolvmem.experience_v2.interception_store import query_interception_funnel
 from evolvmem.history_pg.history_web_pg import dispatch_pg_history_api
+from evolvmem.history_pg.history_images import public_attachments
 from evolvmem.web_v2.api_pitfall_events import latest_events
 from evolvmem.web_v2.common import (
     V2ApiError,
@@ -344,6 +345,7 @@ def handle_history(console: Any, session: Any, method: str, params_or_body: dict
     is_manage = (method == 'POST')
     _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
         console, session, target, need_history=True, require_write=is_manage,
+        inspect=parse_bool_flag(params_or_body.get('inspect')),
     )
     env = {'EVOLVMEM_CONSOLE_OWNER_ID': owner_id, 'EVOLVMEM_HISTORY_CANDIDATE_NAMESPACE': owner_id}
 
@@ -389,6 +391,13 @@ def handle_history(console: Any, session: Any, method: str, params_or_body: dict
     try:
         # ACL already enforced by resolve_actor_and_library(need_history=True)
         status, payload = dispatch_pg_history_api('GET', path, params_or_body, {}, environ=env, owner_verified=True)
+        if view == 'turns' and status == 200 and payload.get('ok'):
+            for message in payload.get('messages', []):
+                message['attachments'] = public_attachments(
+                    message, owner_id=owner_id, block_id=blk, revision=payload.get('indexed_revision') or '',
+                    archives=payload.get('indexed_archive_ids') or [], inspect=parse_bool_flag(params_or_body.get('inspect')),
+                )
+                message.pop('archive_id', None)
         err = str((payload or {}).get('error') or '')
         if status == 400 and err.startswith(('unmapped_user_history_db', 'missing_history_pg_target', 'missing_console_owner_id')):
             return {

@@ -16,6 +16,7 @@ from evolvmem.history_pg.workspace_paths import normalize_workspace_path, worksp
 BLOCK_INDEX_PREFIX = 'workspace_projection:v1:block:'
 FOLDER_INDEX_PREFIX = 'workspace_projection:v1:folder:'
 _KEY_RE = re.compile(r'workspace-[0-9a-f]{32}')
+_THREAD_FIELDS = ('native_session_id', 'thread_kind', 'parent_session_id', 'parent_block_id', 'child_blocks', 'fork_parent_ordinal_exclusive')
 
 
 def _response_time(value: str, basis: str) -> str:
@@ -46,7 +47,7 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
             rows = conn.execute(
                 'SELECT b.block_id,b.title,b.adapter,b.message_count,b.turn_count,'
                 'b.observed_first_at,b.observed_last_at,b.attachment_recovered,m.value,f.value,'
-                'b.source_archive_ids,b.block_sha256,b.kind '
+                'b.source_archive_ids,b.block_sha256,b.kind,b.native_session_id,b.native_device_id '
                 'FROM em_history.blocks b '
                 'LEFT JOIN em_history.candidate_meta m ON m.key = %s || b.block_id '
                 'LEFT JOIN em_history.candidate_meta f ON f.key = %s || b.block_id '
@@ -54,6 +55,8 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
                 (BLOCK_INDEX_PREFIX, FOLDER_INDEX_PREFIX),
             ).fetchall()
         result = []
+        by_thread = {}
+        forks = []
         for row in rows:
             try:
                 metadata = json.loads(row[8] or '{}')
@@ -65,6 +68,9 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
             key = workspace_key(path)
             reason = str(metadata.get('reason') or 'unknown')
             current = metadata.get('source_archive_ids') == row[10] and metadata.get('block_sha256') == row[11]
+            native = metadata if current and metadata.get('version') == 1 and row[2] == 'codex' else {}
+            if native.get('reason') == 'subagent_session' or native.get('thread_kind') == 'subagent':
+                continue
             if (metadata.get('version') != 1 or reason != 'verified'
                     or not key or row[9] != key
                     or not current):
@@ -72,7 +78,7 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
                 if reason == 'verified':
                     reason = 'index_stale' if not current else 'invalid_workspace_index'
             time_basis = 'archive_fallback' if row[2] == 'dsh' and row[12] == 'live_session' else 'recorded'
-            result.append({
+            block = {
                 'block_id': str(row[0]), 'title': row[1], 'adapter': row[2],
                 'message_count': int(row[3] or 0), 'turn_count': int(row[4] or 0),
                 'observed_first_at': _response_time(row[5], time_basis),
@@ -80,7 +86,27 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
                 'attachment_count': int(row[7] or 0),
                 'workspace_path': path, 'projects': [key] if key else [],
                 'workspace_reason': 'verified' if key else reason,
-            })
+                'native_session_id': str(native.get('native_session_id') or row[13] or ''),
+                'thread_kind': native.get('thread_kind') or 'unknown',
+                'parent_session_id': native.get('parent_session_id') or '',
+                'fork_parent_ordinal_exclusive': native.get('fork_parent_ordinal_exclusive'),
+                'parent_block_id': '', 'child_blocks': [],
+            }
+            result.append(block)
+            device = native.get('native_device_id') or row[14]
+            if device and block['native_session_id'] and row[2] == 'codex' and reason not in (
+                    'session_mismatch', 'device_mismatch', 'conflicting_thread_metadata'):
+                by_thread.setdefault((device, block['native_session_id']), []).append(block)
+                if block['thread_kind'] == 'fork' and block['parent_session_id']:
+                    forks.append((device, block))
+        # Link only visible, unambiguous blocks from the same user's database
+        # and source device. Multiple stored portions of a parent remain intact.
+        for device, child in forks:
+            parents = by_thread.get((device, child['parent_session_id']), [])
+            if len(parents) == 1:
+                parent = parents[0]
+                child['parent_block_id'] = parent['block_id']
+                parent['child_blocks'].append({'block_id': child['block_id'], 'title': child['title']})
         if include_memberships and result:
             with self._cfg.connect(self._dbname, role_kind='reader') as conn:
                 memberships = conn.execute('SELECT block_id,project FROM em_history.block_projects WHERE block_id = ANY(%s)', ([b['block_id'] for b in result],)).fetchall()
@@ -151,19 +177,21 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
             block = next((b for b in self._blocks(apply_dates=False) if b['block_id'] == unquote(block_id)), None)
             if block is None:
                 return {'ok': False, 'error': 'block_not_found'}
-            result['block'].update({field: block[field] for field in ('projects', 'workspace_path', 'workspace_reason', 'observed_first_at', 'observed_last_at', 'time_basis')})
+            result['block'].update({field: block[field] for field in (*_THREAD_FIELDS, 'projects', 'workspace_path', 'workspace_reason', 'observed_first_at', 'observed_last_at', 'time_basis')})
             for message in result['messages']:
                 message['time_basis'] = block['time_basis']
                 message['recorded_at'] = _response_time(message['recorded_at'], block['time_basis'])
         return result
 
-    def block_turn_page(self, block_id: str, *, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        result = super().block_turn_page(block_id, offset=offset, limit=limit)
+    def block_turn_page(self, block_id: str, *, offset: int = 0, limit: int = 50,
+                        tail: bool = False, expected_revision: str | None = None) -> dict[str, Any]:
+        result = super().block_turn_page(block_id, offset=offset, limit=limit, tail=tail, expected_revision=expected_revision)
         if result.get('ok'):
             block = next((b for b in self._blocks(apply_dates=False) if b['block_id'] == unquote(block_id)), None)
             if block is None:
                 return {'ok': False, 'error': 'block_not_found'}
             result['time_basis'] = block['time_basis']
+            result.update({field: block[field] for field in _THREAD_FIELDS})
             for message in result['messages']:
                 message['time_basis'] = block['time_basis']
                 message['recorded_at'] = _response_time(message['recorded_at'], block['time_basis'])
@@ -181,7 +209,7 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
         hits = super().hybrid_search(query, query_vec=query_vec, limit=limit, block_ids=list(by_id))
         for hit in hits:
             block = by_id[hit['block_id']]
-            hit.update({field: block[field] for field in ('projects', 'workspace_path', 'workspace_reason',
+            hit.update({field: block[field] for field in (*_THREAD_FIELDS, 'projects', 'workspace_path', 'workspace_reason',
                 'observed_first_at', 'observed_last_at', 'turn_count', 'message_count', 'time_basis')})
         return hits
 

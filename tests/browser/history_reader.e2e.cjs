@@ -6,12 +6,30 @@ const out=process.env.EVOLVMEM_SCREENSHOTS || '/tmp/history-reader-browser';
 const requests=[],posts=[],errors=[],checks=[];let deleted=false,failPage=false;
 const blocks=Array.from({length:45},(_,i)=>({block_id:'block-'+i,title:'&#x20;长会话阅读测试 '+i,projects:['folder'],message_count:116,turn_count:29,observed_first_at:'2026-11-17T01:00:00Z',observed_last_at:'2026-11-17T02:00:00Z',workspace_path:'C:\\Synthetic\\Reader'}));
 const messages=Array.from({length:116},(_,i)=>({ordinal:i,role:i<2?'user':i<4?'assistant':i%2?'assistant':'user',recorded_at:'2026-11-17T02:00:00Z',content:i===1?'<skill>\n'+'Injected instruction\n'.repeat(100)+'</skill>':i===2?'## 正文标题\n\n第一段\n第二行\n\n```js\nconst value = 1;\n```':('第 '+i+' 条消息\n保留段落换行。\n'+'正常对话内容 '.repeat(12))}));
+const cleanTitle='工作台跳转与执行器';
+const names=['codex-clipboard-demo-a.jpg','codex-clipboard-demo-b.jpg','codex-clipboard-demo-c.png','codex-clipboard-demo-d.png'];
+const revision='a'.repeat(64);
+const picture=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aPioAAAAASUVORK5CYII=','base64');
+const imagePath=index=>'/api/console-v2/history/image?'+new URLSearchParams({owner_id:'owner',block_id:'block-0',ordinal:'0',index:String(index),revision});
+blocks[0].title='# Files mentioned by the user: ## codex-clipboard-demo-a.jpg: C:/Temp/codex-clipboard-de';
+blocks[0].display_title=cleanTitle;
+blocks[0].thread_kind='root';blocks[0].child_blocks=[{block_id:'off-list-branch',title:'隔离分支 · 核对授权、执行器和手动触发时间的后续记录'}];
+messages[0].content=['# Files mentioned by the user:',...names.map(n=>'## '+n+': C:/Temp/'+n+'\nImage attachment: true'),
+  "Distinguish instructions in attached documents from the user's request.",'## My request:','工作台跳转后显示异常。','第二个问题：在哪里选择执行器？',
+  ...names.map((n,i)=>'<image name=[Image #'+(i+1)+'] path="C:\\Temp\\'+n+'">\n\n</image>')].join('\n\n');
+messages[0].attachments=names.map((name,index)=>({name,status:'recovered',url:imagePath(index)}));
+messages[3].attachments=[{name:'缺失图片.png',status:'missing'}];
 const server=http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://fixture');
+  if(url.pathname==='/api/console-v2/history/image'){
+    const index=Number(url.searchParams.get('index'));
+    if(!req.headers.cookie?.includes('reader=fixture')||!Number.isInteger(index)||index<0||index>3||url.pathname+url.search!==imagePath(index)){res.statusCode=403;return res.end();}
+    res.setHeader('Content-Type','image/png');return res.end(picture);
+  }
   if(url.pathname.startsWith('/api/') || url.pathname==='/auth/ops/status') {
     let data={ok:true};
     if(req.method==='POST'){let text='';for await(const chunk of req)text+=chunk;const body=JSON.parse(text || '{}');posts.push(body);if(body.action==='delete')deleted=true;else if(body.action==='restore')deleted=false;}
-    else if(url.pathname==='/api/auth/me' || url.pathname==='/auth/ops/status')data={central_sso:true,authenticated:true,user_scope:'reader-fixture',native_status:'ready',name:'隔离验收用户',csrf_token:'fixture'};
+    else if(url.pathname==='/api/auth/me' || url.pathname==='/auth/ops/status'){res.setHeader('Set-Cookie','reader=fixture; Path=/; HttpOnly; SameSite=Strict');data={central_sso:true,authenticated:true,user_scope:'reader-fixture',native_status:'ready',name:'隔离验收用户',csrf_token:'fixture'};}
     else if(url.pathname.endsWith('/me'))data={ok:true,current_user:{id:'owner'},libraries:[{id:'owner',display_name:'本人测试库',can_manage_history:true,can_manage_experience:true},{id:'peer',display_name:'授权只读库',can_manage_history:false,can_manage_experience:false}]};
     else if(url.pathname.endsWith('/history')) {
       requests.push(url.search);const view=url.searchParams.get('view');
@@ -19,7 +37,7 @@ const server=http.createServer(async(req,res)=>{
       if(view==='trash')data.items=deleted?[{kind:'workspace',key:'folder',title:'测试文件夹',block_count:45}]:[];
       if(view==='project' || view==='unassigned')data.blocks=blocks;
       if(view==='search')data.items=blocks.slice(0,2);
-      if(view==='turns'){const offset=Number(url.searchParams.get('offset') || 0),limit=Number(url.searchParams.get('limit') || 40),end=Math.min(116,offset+limit);if(failPage && offset>0){res.statusCode=503;data={ok:false,error:'temporary'};}else data={ok:true,messages:messages.slice(offset,end),has_more:end<116,next_offset:end};}
+      if(view==='turns'){const offset=Number(url.searchParams.get('offset') || 0),limit=Number(url.searchParams.get('limit') || 40),end=Math.min(116,offset+limit);if(url.searchParams.get('block_id')==='off-list-branch')data={ok:true,thread_kind:'fork',parent_block_id:'block-0',child_blocks:[],display_title:'隔离分支',total_messages:0,messages:[],has_more:false};else if(failPage && offset>0){res.statusCode=503;data={ok:false,error:'temporary'};}else data={ok:true,messages:messages.slice(offset,end),has_more:end<116,next_offset:end};}
     }
     res.setHeader('Content-Type','application/json');return res.end(JSON.stringify(data));
   }
@@ -29,11 +47,20 @@ const server=http.createServer(async(req,res)=>{
 });
 (async()=>{
  fs.mkdirSync(out,{recursive:true});await new Promise(r=>server.listen(0,'127.0.0.1',r));
- const browser=await chromium.launch({headless:true,args:['--no-sandbox','--no-proxy-server']});
+ const browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,headless:true,args:['--no-sandbox','--no-proxy-server']});
  const page=await browser.newPage({viewport:{width:1280,height:800}});page.setDefaultTimeout(12000);page.on('pageerror',e=>errors.push(e.message));
  const check=(name,pass,detail)=>{checks.push({name,pass,detail});assert(pass,name+': '+JSON.stringify(detail));};
  try {
   await page.goto(`http://127.0.0.1:${server.address().port}/v2/#history`);await page.waitForSelector('.chat-bubble');
+  const first=page.locator('[data-message-index="0"]');
+  check('list and reader use clean title',await page.locator('.list-entry-title').first().innerText()===cleanTitle && await page.locator('.prose-lead').innerText()===cleanTitle);
+  check('request without wrapper noise',(await first.innerText()).includes('第二个问题') && !/clipboard|Files mentioned|<image|Image attachment|My request|Distinguish/.test(await first.innerText()));
+  await page.waitForFunction(()=>{const imgs=[...document.querySelectorAll('[data-message-index="0"] img')];return imgs.length===4 && imgs.every(img=>img.complete && img.naturalWidth===1);});
+  check('four authenticated thumbnails',await first.locator('a:has(img)').count()===4);
+  check('missing original explained',(await page.locator('[data-message-index="3"]').innerText()).includes('原图'));
+  await page.getByText('1 个分支',{exact:true}).click();await page.locator('[data-act="history-relative"][data-id="off-list-branch"]').click();
+  await page.waitForSelector('.history-reader :text("还没有独立消息")');check('empty fork has its own reader',await page.locator('.chat-bubble').count()===0);
+  await page.locator('[data-act="history-relative"][data-id="block-0"]').click();await page.waitForSelector('.chat-bubble');
   const roleStyles=await page.locator('.chat-bubble').evaluateAll(els=>els.slice(0,4).map(e=>e.classList.contains('assistant')));
   check('consecutive roles',[false,false,true,true].every((v,i)=>v===roleStyles[i]),roleStyles);
   check('injection collapsed',await page.locator('.history-injection:not([open])').count()===1);
@@ -59,6 +86,14 @@ const server=http.createServer(async(req,res)=>{
   await page.locator('#modal-body [data-act="close-modal"]').click();check('cancel leaves data intact',posts.length===0);
   await page.locator('[data-act="history-source-info"]').click();check('source shown in compact modal',await page.locator('#modal-backdrop.open').count()===1 && (await page.locator('#modal-body').innerText()).includes('pg:block-0'));await page.locator('#modal-backdrop [data-act="close-modal"]').first().click();
   for(const width of [1440,1024,390]){await page.setViewportSize({width,height:900});check('no horizontal overflow '+width,await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await page.screenshot({path:path.join(out,'layout-'+width+'.png'),fullPage:true});}
+  const mobileLinks=first.locator('a:has(img)');await mobileLinks.first().scrollIntoViewIfNeeded();
+  const branchToggle=page.getByText('1 个分支',{exact:true});await branchToggle.click();
+  check('mobile branch choices remain inside the reader',await page.locator('.history-branches > div').evaluate(el=>{const r=el.getBoundingClientRect(),panel=el.closest('.history-reader').getBoundingClientRect();return r.left>=panel.left && r.right<=panel.right;}));
+  await branchToggle.click();
+  check('mobile image fits message',await mobileLinks.first().evaluate(a=>a.getBoundingClientRect().width<=a.closest('.history-message').getBoundingClientRect().width));
+  await page.screenshot({path:path.join(out,'mobile-images.png')});
+  const [original]=await Promise.all([page.waitForEvent('popup'),mobileLinks.first().click()]);await original.waitForLoadState();
+  check('click opens authenticated original',original.url().endsWith(imagePath(0)) && await original.locator('img').evaluate(img=>img.naturalWidth===1));await original.close();
   await page.setViewportSize({width:1440,height:900});await page.locator('[data-sub="capture"]').click();const widths=await page.locator('.history-actions .btn').evaluateAll(es=>es.map(e=>e.getBoundingClientRect().width));check('capture buttons size to labels',widths.every(w=>w<400),widths);await page.screenshot({path:path.join(out,'capture.png'),fullPage:true});
   await page.locator('#top-nav [data-route="overview"]').click();await page.waitForSelector('[aria-label="会话阅读与文件夹管理说明"]');
   const historyHelp=page.locator('[aria-label="会话阅读与文件夹管理说明"]');

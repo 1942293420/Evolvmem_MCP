@@ -1,6 +1,7 @@
 """Idempotent materialization of uploaded CAS archives into em_history browse tables."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -11,7 +12,11 @@ from typing import Any
 
 from evolvmem.archive_storage import ArchiveStorage, MAGIC as ARCHIVE_MAGIC
 from evolvmem.config import Config
+from evolvmem.codex_transcript import parse_transcript_events
+from evolvmem.history_pg.codex_history import CodexThreadHistory
 from evolvmem.history_pg.config import PgHistoryConfig, PgHistoryPool
+from evolvmem.history_pg.history_images import MAX_IMAGES, codex_image_descriptors
+from evolvmem.history_pg.session_titles import history_session_title
 from evolvmem.transcript_formats import CODEX_FORMAT, adapter_name, parse_transcript, source_format, workspace_details
 
 _SKIP_PREFIXES = ('# AGENTS.md instructions', '<environment_context>', '<permissions instructions>', '<collaboration_mode>')
@@ -36,17 +41,20 @@ def _is_preamble(role: str, content: str) -> bool:
     return role == 'user' and any(content.lstrip().startswith(p) for p in _SKIP_PREFIXES)
 
 
-def _codex_timed_messages(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
-    msgs: list[dict[str, str]] = []
+def _codex_timed_messages(rows: Iterable[tuple[int, dict]]) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = []
     prev: tuple[str, str, str] | None = None
-    for row in rows:
+    for source_line, row in rows:
         pl = row.get('payload')
-        if not isinstance(pl, dict) or pl.get('channel') == 'analysis':
+        if not isinstance(pl, dict) or pl.get('channel') in ('analysis', 'summary'):
             continue
         role, content, rtype, kind = '', '', row.get('type'), pl.get('type')
+        images = []
         if rtype == 'response_item' and kind == 'message' and pl.get('role') in ('user', 'assistant'):
             role = str(pl['role'])
             parts = pl.get('content', [])
+            if role == 'user':
+                images = codex_image_descriptors(parts, source_line=source_line)
             if isinstance(parts, str):
                 content = parts
             elif isinstance(parts, list):
@@ -57,29 +65,45 @@ def _codex_timed_messages(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
         elif rtype == 'event_msg' and kind in ('user_message', 'agent_message'):
             role = 'user' if kind == 'user_message' else 'assistant'
             content = str(pl.get('message') or '')
-        if not role or not content.strip():
+            if role == 'user' and isinstance(pl.get('images'), list):
+                parts = [{'type': 'text', 'text': content}]
+                parts.extend({'type': 'input_image', 'image_url': value} for value in pl['images'][:MAX_IMAGES])
+                images = codex_image_descriptors(parts, source_line=source_line)
+        if not role or (not content.strip() and not images) or _is_preamble(role, content):
             continue
         marker = (role, content)
+        at = str(row.get('timestamp') or pl.get('timestamp') or '')
         if prev is not None and prev[:2] == marker and prev[2] != rtype:
+            if images and (rtype == 'response_item' or not msgs[-1].get('attachments')):
+                msgs[-1]['attachments'] = images
+                msgs[-1]['recorded_at'] = at
             prev = None
             continue
         prev = (*marker, str(rtype or ''))
-        if not _is_preamble(role, content):
-            msgs.append({'role': role, 'content': content, 'recorded_at': str(row.get('timestamp') or pl.get('timestamp') or '')})
+        message = {'role': role, 'content': content, 'recorded_at': at}
+        if images:
+            message['attachments'] = images
+        msgs.append(message)
     return msgs
 
 
 def _extract_timed_messages(
     raw: bytes, session_id: str, fmt: str, cutoff_ts: str = '',
-) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    rows, dialogue = parse_transcript(raw, session_id, fmt)
-    det = workspace_details(rows, fmt)
-    if det.get('subagent') or det.get('native_subagent') or det.get('attribution_reason') == 'subagent_session':
-        return [], {**det, 'skipped_subagent': True}
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     cutoff_dt = _parse_iso_dt(cutoff_ts)
     if source_format(fmt) == CODEX_FORMAT:
-        msgs = _codex_timed_messages(rows)
+        _, events = parse_transcript_events(raw, session_id, max_line_bytes=len(raw))
+        history = CodexThreadHistory(session_id)
+        msgs = _codex_timed_messages((n, row) for n, row in events if history.observe(row))
+        det = history.metadata()
+        det.update(cwd=det['workspace_path'], started_at=history.started_at, skipped_subagent=det['thread_kind'] == 'subagent')
+        if det['skipped_subagent'] or det['reason'] == 'session_mismatch':
+            return [], det
     else:
+        rows, dialogue = parse_transcript(raw, session_id, fmt)
+        det = workspace_details(rows, fmt)
+        if det.get('subagent') or det.get('native_subagent') or det.get('attribution_reason') == 'subagent_session':
+            return [], {**det, 'skipped_subagent': True}
         msgs = [
             {'role': str(m['role']), 'content': str(m['content']), 'recorded_at': str(m.get('recorded_at') or m.get('timestamp') or '')}
             for m in dialogue
@@ -201,13 +225,29 @@ def sync_session_archive_conn(
         return {'synced': False, 'reason': err_reason}
 
     cut_row = conn.execute(
-        "SELECT COALESCE(MAX(observed_last_at), '') FROM em_history.blocks WHERE native_session_id = %s AND block_id NOT LIKE 'live-%%'",
-        (session_id,),
+        "SELECT COALESCE(MAX(observed_last_at), '') FROM em_history.blocks WHERE native_session_id = %s "
+        "AND native_device_id = %s AND adapter = %s AND block_id NOT LIKE 'live-%%'",
+        (session_id, device_id, adapter_name(source_format_str or CODEX_FORMAT)),
     ).fetchone()
     msgs, det = _extract_timed_messages(raw, session_id, source_format_str or CODEX_FORMAT, str(cut_row[0] or '') if cut_row else '')
     if det.get('skipped_subagent'):
         return {'synced': False, 'reason': 'subagent_session'}
-    if not msgs:
+    if det.get('reason') == 'session_mismatch':
+        return {'synced': False, 'reason': 'session_mismatch'}
+    if det.get('unverified_inline_tail'):
+        return {'synced': False, 'reason': 'fork_boundary_unverified'}
+    # A newer upload may finish while this snapshot is being parsed. Pin the
+    # current head until its title, messages and image provenance are written.
+    head = conn.execute(
+        'SELECT sha256 FROM em_runtime.lan_session_heads WHERE device_id=%s AND session_id=%s FOR SHARE',
+        (device_id, session_id),
+    ).fetchone()
+    if head and head[0] != sha256:
+        return {'synced': False, 'reason': 'superseded_head'}
+    # A migrated block can already contain the entire archive. Only a genuinely
+    # empty user fork needs an empty live block.
+    empty_fork = not msgs and det.get('thread_kind') == 'fork' and not (cut_row and cut_row[0])
+    if not msgs and not empty_fork:
         conn.execute(
             'INSERT INTO em_history.candidate_meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value',
             (f'live_sync_covered:{session_id}', sha256),
@@ -217,22 +257,29 @@ def sync_session_archive_conn(
     proj = _resolve_history_project(conn, device_id=device_id, upload_proj=project, declared_proj=declared_project, cwd=str(det.get('cwd') or ''))
     block_id = f'live-{session_id}'
     user_msgs = [m for m in msgs if m['role'] == 'user']
-    title = ' '.join((user_msgs[0]['content'] if user_msgs else msgs[0]['content']).split())[:120] or f'Session {session_id[:8]}'
+    title = (history_session_title(msgs) if source_format(source_format_str or CODEX_FORMAT) == CODEX_FORMAT
+             else ' '.join((user_msgs[0]['content'] if user_msgs else msgs[0]['content']).split())[:120] or f'Session {session_id[:8]}')
+    if empty_fork:
+        title = '新分支（尚无新消息）'
     ts_list = [m['recorded_at'] for m in msgs if m['recorded_at']]
     now_iso = datetime.now(timezone.utc).isoformat()
-    fallback_ts = archive_created_at or now_iso
+    fallback_ts = (det.get('started_at') if empty_fork else '') or archive_created_at or now_iso
     first_at, last_at = (min(ts_list), max(ts_list)) if ts_list else (fallback_ts, fallback_ts)
-    msg_cnt, turn_cnt, adap = len(msgs), max(1, len(user_msgs)), adapter_name(source_format_str or CODEX_FORMAT)
+    msg_cnt, turn_cnt, adap = len(msgs), 0 if empty_fork else max(1, len(user_msgs)), adapter_name(source_format_str or CODEX_FORMAT)
 
+    attachments = [image for msg in msgs for image in msg.get('attachments', ())]
+    recovered = sum(image.get('status') == 'recovered' for image in attachments)
+    missing = sum(image.get('status') == 'missing' for image in attachments)
     conn.execute(
         'INSERT INTO em_history.blocks (block_id, adapter, kind, family_key, native_session_id, native_device_id, native_id_evidence, '
-        'title, message_count, turn_count, observed_first_at, observed_last_at, ended_at, coverage_state, source_archive_ids, projects, block_sha256, device_id) '
-        "VALUES (%s, %s, 'live_session', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'complete', %s, %s, %s, %s) "
+        'title, message_count, turn_count, attachment_recovered, attachment_missing, observed_first_at, observed_last_at, ended_at, coverage_state, source_archive_ids, projects, block_sha256, device_id) '
+        "VALUES (%s, %s, 'live_session', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'complete', %s, %s, %s, %s) "
         'ON CONFLICT (block_id) DO UPDATE SET adapter = EXCLUDED.adapter, title = EXCLUDED.title, message_count = EXCLUDED.message_count, '
+        'attachment_recovered = EXCLUDED.attachment_recovered, attachment_missing = EXCLUDED.attachment_missing, '
         'turn_count = EXCLUDED.turn_count, observed_first_at = EXCLUDED.observed_first_at, observed_last_at = EXCLUDED.observed_last_at, '
         'ended_at = EXCLUDED.ended_at, source_archive_ids = EXCLUDED.source_archive_ids, projects = EXCLUDED.projects, '
         'block_sha256 = EXCLUDED.block_sha256, device_id = EXCLUDED.device_id',
-        (block_id, adap, session_id, session_id, device_id, title[:80], title, msg_cnt, turn_cnt, first_at, last_at, last_at,
+        (block_id, adap, session_id, session_id, device_id, title[:80], title, msg_cnt, turn_cnt, recovered, missing, first_at, last_at, last_at,
          json.dumps([int(archive_id)]), json.dumps([proj], ensure_ascii=False), sha256, device_id),
     )
     old_projs = [str(r[0]) for r in conn.execute('SELECT project FROM em_history.block_projects WHERE block_id = %s AND project != %s', (block_id, proj)).fetchall()]
@@ -240,13 +287,18 @@ def sync_session_archive_conn(
         conn.execute('DELETE FROM em_history.block_projects WHERE block_id = %s AND project != %s', (block_id, proj))
     conn.execute("INSERT INTO em_history.block_projects (block_id, project, evidence) VALUES (%s, %s, 'live_sync') ON CONFLICT (block_id, project) DO NOTHING", (block_id, proj))
     conn.execute('DELETE FROM em_history.messages WHERE block_id = %s AND ordinal > %s', (block_id, msg_cnt))
-    msg_params = [(block_id, i, m['role'], m['content'], m['recorded_at'] or fallback_ts, int(archive_id), i - 1) for i, m in enumerate(msgs, 1)]
+    msg_params = [
+        (block_id, i, m['role'], m['content'], m['recorded_at'] or fallback_ts, int(archive_id), i - 1,
+         json.dumps(m.get('attachments') or [], ensure_ascii=False))
+        for i, m in enumerate(msgs, 1)
+    ]
     with conn.cursor() as cur:
         cur.executemany(
-            "INSERT INTO em_history.messages (block_id, ordinal, role, content, recorded_at, archive_id, message_index, attachments) VALUES (%s, %s, %s, %s, %s, %s, %s, '[]') "
+            'INSERT INTO em_history.messages (block_id, ordinal, role, content, recorded_at, archive_id, message_index, attachments) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) '
             'ON CONFLICT (block_id, ordinal) DO UPDATE SET role = EXCLUDED.role, content = EXCLUDED.content, recorded_at = EXCLUDED.recorded_at, '
-            'archive_id = EXCLUDED.archive_id, message_index = EXCLUDED.message_index '
-            'WHERE em_history.messages.content IS DISTINCT FROM EXCLUDED.content OR em_history.messages.recorded_at IS DISTINCT FROM EXCLUDED.recorded_at',
+            'archive_id = EXCLUDED.archive_id, message_index = EXCLUDED.message_index, attachments = EXCLUDED.attachments '
+            'WHERE (em_history.messages.role, em_history.messages.content, em_history.messages.recorded_at, em_history.messages.attachments) '
+            'IS DISTINCT FROM (EXCLUDED.role, EXCLUDED.content, EXCLUDED.recorded_at, EXCLUDED.attachments)',
             msg_params,
         )
     conn.execute(

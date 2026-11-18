@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from evolvmem.web_v2.api_handbook import handbook_request
+from evolvmem.web_v2.api_history_images import handle_history_image
 from evolvmem.web_v2.api_pitfall_events import binding_request
 
 from evolvmem.web_v2.api_effects import get_effects, post_gate_control
@@ -53,6 +54,8 @@ def _send_bytes(handler: Any, status: int, content_type: str, data: bytes) -> No
     handler.send_header('Content-Length', str(len(data)))
     handler.send_header('Cache-Control', 'no-store')
     handler.send_header('X-Content-Type-Options', 'nosniff')
+    if content_type.startswith('image/'):
+        handler.send_header('Cross-Origin-Resource-Policy', 'same-origin')
     handler.end_headers()
     handler.wfile.write(data)
 
@@ -211,6 +214,10 @@ def handle_web_v2_request(
 
     rel = unquote(path[len('/api/console-v2'):] or '/').rstrip('/') or '/'
     try:
+        if rel == '/history/image' and handler.command == 'GET':
+            mime, image = handle_history_image(ensure_control_plane_ready(), session, params)
+            _send_bytes(handler, 200, mime, image)
+            return True
         status, payload = _dispatch_api(ensure_control_plane_ready(), policy, handler.command, rel, params, session)
         handler._send_json(payload, status)
     except V2ApiError as exc:

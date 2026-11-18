@@ -422,7 +422,9 @@
     if(act === 'history-source-info') {
       const b=s.historyBlocks.find(x=>x.id===ds.id);if(!b)return false;
       const p=s.historyProjects.find(x=>x.key===b.project);
-      E.openModal('来源与记录信息',`<dl class="history-source-fields"><dt>文件夹</dt><dd>${esc(p?.title || '未归属')}</dd><dt>工作文件夹</dt><dd>${esc(b.workspacePath || p?.workspacePath || '没有可靠目录信息')}</dd><dt>归档指针</dt><dd class="mono">${esc(b.sourceRef || b.id)}</dd><dt>${b.timeBasis==='archive_fallback'?'归档入库时间':'记录开始'}</dt><dd>${esc(E.formatHistoryTime(b.firstAt))}</dd><dt>最近记录</dt><dd>${esc(E.formatHistoryTime(b.lastAt))}</dd></dl><p class="muted">${b.timeBasis==='archive_fallback'?'原对话时间未保留；入库时间不能代替发生时间。':'有明确时区的时间统一显示北京时间；未注明时区的来源保留原值。'}</p><p class="muted">当前接口未提供可核验的分项检索评分，此处只展示已读取的来源信息。</p>`);return false;
+      const lineage=[[ '原生会话 ID',b.nativeSessionId ],[ '父会话 ID',b.parentSessionId ]].filter(([,id])=>id)
+        .map(([label,id])=>`<dt>${label}</dt><dd class="mono">${esc(id)}</dd>`).join('');
+      E.openModal('来源与记录信息',`<dl class="history-source-fields"><dt>文件夹</dt><dd>${esc(p?.title || (b.relatedOnly?'关联记录未返回文件夹':'未归属'))}</dd><dt>工作文件夹</dt><dd>${esc(b.workspacePath || p?.workspacePath || '没有可靠目录信息')}</dd><dt>归档指针</dt><dd class="mono">${esc(b.sourceRef || b.id)}</dd>${lineage}<dt>${b.timeBasis==='archive_fallback'?'归档入库时间':'记录开始'}</dt><dd>${esc(E.formatHistoryTime(b.firstAt))}</dd><dt>最近记录</dt><dd>${esc(E.formatHistoryTime(b.lastAt))}</dd></dl><p class="muted">${b.timeBasis==='archive_fallback'?'原对话时间未保留；入库时间不能代替发生时间。':'有明确时区的时间统一显示北京时间；未注明时区的来源保留原值。'}</p><p class="muted">当前接口未提供可核验的分项检索评分，此处只展示已读取的来源信息。</p>`);return false;
     }
     if(act === 'history-load-more') {
       if(s.apiMode==='live' && E.api){const work=E.api.loadBlockTurns(ds.id,true);E.renderAll();work.then(()=>{if(current())E.renderAll();});}return false;
@@ -433,7 +435,16 @@
       if (s.apiMode === "live" && E.api) { E.api.loadHistory().then(function () { E.renderAll(); }); return true; }
       return true;
     }
-    if (act === "select-block") {
+    if (act === 'history-relative') {
+      const origin=s.historyBlocks.find(b=>b.id===s.selectedBlockId);
+      const target=origin && E.historyRelatives(origin).find(item=>item.id===ds.id);
+      if (!target) return false;
+      if (!s.historyBlocks.some(b=>b.id===target.id)) {
+        s.historyBlocks=s.historyBlocks.filter(b=>!b.relatedOnly);
+        s.historyBlocks.push({id:target.id,relatedOnly:true,title:target.label,sourceRef:'pg:'+target.id,transcript:[]});
+      }
+    }
+    if (act === "select-block" || act === 'history-relative') {
       s.selectedBlockId = ds.id;
       if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { E.renderAll(); });
       return true;

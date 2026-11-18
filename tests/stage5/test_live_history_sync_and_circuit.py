@@ -17,6 +17,7 @@ from evolvmem.experience_v2.schema import apply_experience_migrations
 from evolvmem.history_pg.candidate_reader import PgHistoryCandidateReader
 from evolvmem.history_pg.config import PgHistoryConfig
 from evolvmem.history_pg.live_history_sync import sync_session_archive_conn
+from evolvmem.history_pg.session_titles import repair_generated_titles
 from evolvmem.transcript_formats import CODEX_FORMAT
 from evolvmem.history_pg.schema import apply_history_schemas, ensure_databases_exist
 from evolvmem.web_v2.api_pipeline_history_and_control import post_control_action
@@ -201,3 +202,30 @@ def test_live_history_sync_materializes_and_updates_idempotently(tmp_path: Path)
     with PgHistoryCandidateReader(cfg, dbname=cfg.history_migration_db) as reader2:
         projs2 = reader2.projects()['projects']
         assert any(pr['project'] == '总控台' and pr['block_count'] >= 1 for pr in projs2)
+
+    img_sid = f'0199img-{uuid.uuid4().hex[:12]}'
+    wrapped = '# Files mentioned by the user:\n\n## shot.png: C:/Temp/shot.png\nImage attachment: true\n\n## My request:\n查看这张图'
+    rows = [json.loads(line) for line in _codex_jsonl(img_sid, cwd, [('2026-11-17T08:00:00Z', 'user', wrapped)]).splitlines()]
+    rows[1]['payload']['content'].append({
+        'type': 'input_image', 'image_url': 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aPN8AAAAASUVORK5CYII=',
+    })
+    raw = ('\n'.join(json.dumps(x, ensure_ascii=False) for x in rows) + '\n').encode()
+    image_path = cas_dir / 'image.jsonl'
+    image_path.write_bytes(raw)
+    materialize = dict(device_id='win-dev', session_id=img_sid, sha256=hashlib.sha256(raw).hexdigest(),
+                       archive_id=910005, payload_path=str(image_path), source_format_str=CODEX_FORMAT)
+    with cfg.connect(cfg.history_migration_db) as conn:
+        bid = sync_session_archive_conn(conn, **materialize)['block_id']
+        assert conn.execute('SELECT title, attachment_recovered FROM em_history.blocks WHERE block_id=%s', (bid,)).fetchone() == ('查看这张图', 1)
+        conn.execute("UPDATE em_history.messages SET attachments='[]' WHERE block_id=%s", (bid,))
+        sync_session_archive_conn(conn, **materialize)
+        stored = json.loads(conn.execute('SELECT attachments FROM em_history.messages WHERE block_id=%s', (bid,)).fetchone()[0])
+        assert len(stored) == 1 and stored[0]['status'] == 'recovered' and 'image_url' not in stored[0]
+        conn.execute('UPDATE em_history.blocks SET title=%s WHERE block_id=%s', ('# Files mentioned by the user: ## shot.png', bid))
+        assert repair_generated_titles(conn)['would_change'] >= 1
+        assert repair_generated_titles(conn, apply=True)['changed'] >= 1
+        assert conn.execute('SELECT title FROM em_history.blocks WHERE block_id=%s', (bid,)).fetchone()[0] == '查看这张图'
+        assert repair_generated_titles(conn, apply=True)['changed'] == 0
+        conn.execute('INSERT INTO em_runtime.lan_session_heads(device_id,session_id,sha256) VALUES (%s,%s,%s)',
+                     ('win-dev', img_sid, 'f' * 64))
+        assert sync_session_archive_conn(conn, **materialize) == {'synced': False, 'reason': 'superseded_head'}

@@ -15,7 +15,9 @@ from evolvmem.history_pg.config import PgHistoryConfig, load_pg_history_config
 
 _TRASH_PROJ_SQL = "COALESCE(NULLIF(tp.project, ''), tp.key)"
 _LEGACY_VISIBLE_BLOCK_SQL = (
-    "NOT EXISTS (SELECT 1 FROM em_history.management_trash t WHERE t.kind = 'block' AND t.key = b.block_id) "
+    "NOT EXISTS (SELECT 1 FROM em_history.candidate_meta agent WHERE agent.key = 'workspace_projection:v1:agent:' || b.block_id "
+    "AND agent.value = b.block_sha256 || ':' || b.source_archive_ids) "
+    "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash t WHERE t.kind = 'block' AND t.key = b.block_id) "
     "AND NOT ("
     "  EXISTS (SELECT 1 FROM em_history.block_projects bp WHERE bp.block_id = b.block_id) "
     "  AND NOT EXISTS ("
@@ -237,7 +239,7 @@ class PgHistoryCandidateReader:
             if tail:
                 start = max(0, total - size)
             msgs = conn.execute(
-                "SELECT ordinal, role, content, recorded_at, attachments "
+                "SELECT ordinal, role, content, recorded_at, attachments, archive_id "
                 "FROM em_history.messages WHERE block_id=%s ORDER BY ordinal LIMIT %s OFFSET %s",
                 (bid, size, start),
             ).fetchall()
@@ -248,7 +250,8 @@ class PgHistoryCandidateReader:
             "offset": start, "next_offset": end, "next_cursor": end if end < total else None,
             "previous_offset": max(0, start - size) if start else None, "has_more": end < total,
             "messages": [
-                {"ordinal": m[0], "role": m[1], "content": m[2], "recorded_at": m[3], "attachments": json.loads(m[4] or "[]")}
+                {"ordinal": m[0], "role": m[1], "content": m[2], "recorded_at": m[3],
+                 "attachments": json.loads(m[4] or "[]"), "archive_id": m[5]}
                 for m in msgs
             ],
         }
@@ -296,7 +299,7 @@ class PgHistoryCandidateReader:
                 for a in parsed
             ):
                 matching.append(mr)
-        if matching and not any(bool(mr[2]) for mr in matching):
+        if not any(bool(mr[2]) for mr in matching):
             return None
         resolved = self._resolve_attachment_file(row[3])
         if resolved is None:

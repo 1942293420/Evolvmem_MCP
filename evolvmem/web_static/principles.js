@@ -18,6 +18,11 @@
       <div class="diagram-node"><strong>分页阅读原文</strong><small>真实角色、段落、代码与注入折叠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认文件夹管理</strong><small>影响整个分组，核对完整数量后确认</small></div>
     </div><p class="muted">标题清理和正文排版只改变展示，不改写归档内容。来源信息展示真实归档指针与时间，不把未提供的评分包装成已核验结果。</p>
+    <h3>Codex 分支和图片怎样显示</h3><div class="diagram-flow" role="img" aria-label="核对会话来源，读取用户提问，打开有权查看的图片">
+      <div class="diagram-node"><strong>识别分支</strong><small>按 Codex 的父会话记录关联手动分支，普通列表隐藏后台子代理</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>阅读提问</strong><small>用实际问题作标题，在分支中查看新增消息</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>查看图片</strong><small>核对知识库权限，从这条消息的归档读取原图</small></div>
+    </div>
     <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="筛选经验、写出完整内容、核对交付回执">
       <div class="diagram-node"><strong>选中候选</strong><small>记录来源、会话、顺位和得分</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>写出完整经验</strong><small>保留最终进入响应或 Hook 上下文的条目</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

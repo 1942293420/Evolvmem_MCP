@@ -68,10 +68,26 @@
     return req(method, '/pitfall-binding', params, valid);
   }
 
+  function historyRelations(block) {
+    const meta={};
+    if (typeof block.display_title==='string' && block.display_title.trim()) meta.displayTitle=block.display_title;
+    if (block.thread_kind) meta.threadKind=block.thread_kind;
+    if ('parent_block_id' in block) meta.parentBlockId=block.parent_block_id;
+    if (typeof block.native_session_id==='string') meta.nativeSessionId=block.native_session_id;
+    if (typeof block.parent_session_id==='string') meta.parentSessionId=block.parent_session_id;
+    if (Array.isArray(block.child_blocks)) {
+      const seen=new Set();
+      meta.children=block.child_blocks.filter(child=>{
+        if (!child || typeof child.block_id!=='string' || !child.block_id || seen.has(child.block_id)) return false;
+        seen.add(child.block_id); return true;
+      }).map(child=>({id:child.block_id,title:child.display_title || child.title || ''}));
+    }
+    return meta;
+  }
   function historyMetadata(block) {
     const count = value => Number.isInteger(value) && value >= 0 ? value : null;
     return { firstAt: block.observed_first_at ?? null, lastAt: block.observed_last_at ?? null,
-      turns: count(block.turn_count), messageCount: count(block.message_count), timeBasis: block.time_basis || null };
+      turns: count(block.turn_count), messageCount: count(block.message_count), timeBasis: block.time_basis || null, ...historyRelations(block) };
   }
 
   function normalizeExp(n) {
@@ -370,6 +386,8 @@
           blk._turnsError="消息读取失败，已显示内容保留，请重试。";return;
         }
         const page=res.data.messages;
+        Object.assign(blk, historyRelations(res.data));
+        if (Number.isInteger(res.data.total_messages)) blk.messageCount=res.data.total_messages;
         blk.messages=offset?(blk.messages || []).concat(page):page;
         blk.timeBasis=res.data.time_basis || blk.timeBasis || null;
         blk.transcript=blk.messages.map(m=>(m.role==="assistant"?"助手":m.role==="user"?"用户":m.role || "消息")+"："+String(m.content || ""));

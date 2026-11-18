@@ -486,6 +486,8 @@ def test_pg_candidate_reader_relative_attachment_and_traversal_guard(tmp_path: P
 
     records[png_sha] = (records[png_sha][0], [("blk-del", json.dumps([{"sha256": png_sha}]), False)])
     assert handle_pg_history_view("GET", f"/history/attachment/{png_sha}", {}, owner_verified=True, environ=base_env, pg_config=cfg)[0] == 404
+    records[png_sha] = (records[png_sha][0], [])
+    assert handle_pg_history_view("GET", f"/history/attachment/{png_sha}", {}, owner_verified=True, environ=base_env, pg_config=cfg)[0] == 404
 
     st6, _, b6 = handle_pg_history_view("GET", f"/history/attachment/{tamper_sha}", {}, owner_verified=True, environ=base_env, pg_config=cfg)
     assert st6 == 409 and json.loads(b6)["error"] == "attachment_conflict"
