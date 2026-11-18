@@ -18,6 +18,7 @@ from .outcome_rules import Exposure, attribute
 from .pg_experience_store import open_experience_conn
 
 LOG = logging.getLogger(__name__)
+RULES_VERSION = 2
 
 
 class ArchiveSource:
@@ -102,7 +103,8 @@ def process_one(db, source):
             raise ArchiveIssue('archive_unavailable')
         archive, device, fmt, digest, path = head
         ref = dict(archive_id=archive, device_id=device, sha256=digest, format=fmt)
-        if any((record[-1] or {}).get('source') != ref for record in records):
+        if any(not prior or prior.get('source') != ref or prior.get('rules_version') != RULES_VERSION
+               for *_, prior in records):
             raw = source.read(path)
             if hashlib.sha256(raw).hexdigest() != digest:
                 raise ArchiveIssue('archive_hash_mismatch')
@@ -110,7 +112,7 @@ def process_one(db, source):
             with db.cursor() as cursor:
                 cursor.executemany("""UPDATE retrieval_impressions SET usage_result=%s
                               WHERE delivery_id=%s AND delivery_state='delivered'""",
-                              [(Jsonb({**outcome,'source':ref}), token) for token,outcome in outcomes.items()])
+                              [(Jsonb({**outcome,'source':ref,'rules_version':RULES_VERSION}), token) for token,outcome in outcomes.items()])
     except ArchiveIssue as exc:
         _update_unavailable(db,tokens,str(exc))
         return True

@@ -26,10 +26,19 @@ def command_key(command):
     if not isinstance(command, str):
         return ''
     cmd = command.strip()
-    if (len(cmd) > 400 or not _RUNNER.match(cmd) or not _TARGET.search(cmd) or _NONRUN.search(cmd)
-            or re.search(r'[\r\n;&|<>$\x60]', cmd)):
+    if len(cmd) > 400 or _NONRUN.search(cmd) or re.search(r'[\r\n;&|<>$\x60]',cmd):
         return ''
-    return hashlib.sha256(cmd.encode()).hexdigest()
+    digest = hashlib.sha256(cmd.encode()).hexdigest()
+    if _RUNNER.match(cmd) and _TARGET.search(cmd):
+        return digest
+    # Scoped diagnostic commands can establish recovery only when a matching
+    # earlier attempt failed. A first zero exit has no known business outcome.
+    probe = re.fullmatch(
+        r'(?:python(?:3)? (?:[\w./\\-]+[/\\])?(?:check|verify|validate|health)[\w.-]*\.py(?: .+)?'
+        r'|pg_isready .*(?:-d |-h |--dbname=|--host=)\S+.*'
+        r'|git -C \S+ diff --check(?: .+)?'
+        r'|docker compose -f \S+ config(?: --quiet|-q)?)', cmd)
+    return 'probe:'+digest if probe else ''
 
 
 def command_keys(solution):
@@ -246,6 +255,10 @@ def _closed(exp, siblings, events, close, following):
     for earlier, checked in matched[:-1]:
         if earlier.key == call.key:
             previous = checked
+    if call.key.startswith('probe:'):
+        if previous and previous.rc != 0:
+            return _decision('used','success','command_recovered',(previous,*pointers))
+        return _decision('used',reason='command_exit_zero_without_baseline',evidence=pointers)
     if previous and previous.rc != 0 and result.passed:
         return _decision('used','success','failed_then_passed',(previous,*pointers))
     if result.passed:

@@ -164,3 +164,16 @@ def test_dsh_native_scoped_test_result():
           dict(type='turn/end',time=tick+300,data={'reason':{'kind':'completed'}})]
     r=rules.attribute(rows,'dsh-session-jsonl-v1',[exposure()])[TOKEN]
     assert r['reason']=='verification_failed' and r['evidence'][1]['line']==3
+
+
+def test_non_test_validation_command_requires_verified_recovery_for_success():
+    cmd='python tools/check_service.py --target billing'
+    exp=rules.Exposure(TOKEN,NOTE,AT,tuple(rules.command_keys(cmd)))
+    def check(sec,rc,cid):
+        call,result=command(sec,rc,cmd,cid)
+        result['payload']['output']=f'Exit code: {rc}\nOutput:\nservice check'
+        return [call,result]
+    assert evaluate([row(0,'task_started'),*check(1,1,'first'),*check(4,0,'retry'),row(7,'task_complete')],[exp])['reason']=='command_recovered'
+    r=evaluate([row(0,'task_started'),*check(4,0,'only'),row(7,'task_complete')],[exp])
+    assert (r['adoption'],r['outcome'])==('used','unknown')
+    assert not rules.command_keys('echo billing')
