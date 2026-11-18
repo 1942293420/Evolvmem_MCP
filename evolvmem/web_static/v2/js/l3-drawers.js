@@ -300,8 +300,13 @@
     const d = ds || {};
     if (act === "open-diag") return E.openDiagDrawer();
     if (E.isProduction()) {
-      if (["open-capture-l3", "open-dr-l3", "open-handbook-l3", "open-errsig-l3"].includes(act)) {
-        return unavailable("功能来源说明", "捕获健康、灾备恢复、手册编译和报错触发尚未接入对应核验接口；没有实际执行或发布。");
+      if (act === "open-handbook-l3") {
+        const draft = s.ownerId && s.libraryCtx === s.ownerId ? s.handbookView?.draft : null;
+        return openD("常驻手册草稿", draft ? '<pre class="codebox">' + esc(draft.managed) + '</pre>' :
+          '<p>在常驻手册页面选择项目和文件，生成草稿后可查看来源、预算与差异。</p>');
+      }
+      if (["open-capture-l3", "open-dr-l3", "open-errsig-l3"].includes(act)) {
+        return unavailable("功能来源说明", "当前入口尚未取得对应的运行记录。");
       }
       if (act === "open-topo-l3") {
         const n = (s.topoNodes || []).find(function (x) { return x.id === d.id; });

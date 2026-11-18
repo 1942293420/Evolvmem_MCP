@@ -210,7 +210,7 @@
     skills:'浏览有权限访问的 Skill 目录',
     control:'查看成员、授权与当前配置',
     pipelines:'查看可读的流水线记录与调用汇总',
-    delivery:'查看常驻手册的接入状态'
+    delivery:'预览项目手册与发布记录'
   };
 
   function commandResults(value) {
@@ -437,7 +437,25 @@
       if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { E.renderAll(); });
       return true;
     }
+    if (act === "hb-preview" || act === "hb-confirm") return E.handbook.act(act);
     if (act === "reload-habits") { E.api.loadEvolutionAndSkills().then(() => { if (current()) E.renderAll(); }); return false; }
+    if (['force-gate-review','resume-gate-evaluation','confirm-gate-resume'].includes(act)) {
+      const data = s.liveEvolution?.effects?.gate_control;
+      if (!data || s.gateControlPending || s.apiMode !== 'live' || !s.ownerId || s.ownerId !== s.libraryCtx ||
+          s.liveEvolution.is_owner === false || !E.canWrite()) return false;
+      if (act === 'force-gate-review' && !data.force_review) E.api.setGateControl('force_review', data.revision);
+      if (act === 'resume-gate-evaluation' && data.force_review) {
+        E.openModal('恢复按规则评估', '<p>各组保持人工档。新增的可比人工样本达到原有门槛后，才会逐档晋升。</p>' +
+          '<div class="history-actions"><button type="button" class="btn" data-act="close-modal">保持人工审核</button>' +
+          '<button type="button" class="btn btn-primary" data-act="confirm-gate-resume" data-owner="' + esc(s.ownerId) +
+          '" data-version="' + esc(data.revision) + '">确认恢复评估</button></div>');
+      }
+      if (act === 'confirm-gate-resume' && data.force_review && ds.owner === s.ownerId && Number(ds.version) === data.revision) {
+        E.closeModal();
+        E.api.setGateControl('resume', data.revision);
+      }
+      return false;
+    }
     if (act === "create-explicit-habit" && E.canWrite() && s.libraryCtx === s.ownerId && s.apiMode === "live") {
       E.openExperienceEditor(null, false, true);
       return false;
@@ -459,7 +477,11 @@
         }).finally(() => { s.habitDecisionUid = null; if (current()) E.renderAll(); });
       return false;
     }
-    if (act === "evo-subtab") { s.evoSubtab = ds.sub; return true; }
+    if (act === "evo-subtab") {
+      s.evoSubtab = ds.sub;
+      if (s.apiMode === 'live' && ['metrics', 'errsig'].includes(ds.sub)) E.api.loadTab(s.route);
+      return true;
+    }
     if (act === "ctrl-subtab") { s.ctrlSubtab = ds.sub; return true; }
     if (act === "open-skill-detail") { s.selectedSkillId = ds.id; return true; }
     if (act === "close-skill-detail") { s.selectedSkillId = null; return true; }
@@ -741,6 +763,7 @@
       else if (t.id === "hist-search-range") {s.histSearchRange=t.value;s.historyBlocks=[];s.selectedBlockId=null;E.renderAll();if(s.apiMode==='live' && E.api)E.api.loadHistory().then(()=>E.renderAll());}
       else if (t.id === "hist-db-sel") { s.histDb = t.value; E.renderAll(); }
       else if (t.id === "hb-target") { s.handbookTarget = t.value; E.renderAll(); }
+      else if (t.id === "hb-project-live" || t.id === "hb-file-live") E.handbook.select(t.id === "hb-project-live" ? "project" : "filename", t.value);
       else if (t.classList.contains("hb-chk")) {
         const b = s.handbookBlocks.find(function (i) { return i.id === t.getAttribute("data-id"); });
         if (b) { b.selected = t.checked; E.renderAll(); }

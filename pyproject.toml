@@ -43,6 +43,7 @@ include = ["evolvmem*"]
 [tool.setuptools.package-data]
 "evolvmem.history_migration" = ["resources/*.json", "sql/*.sql"]
 evolvmem = [
+    "experience_v2/migrations/*.sql",
     "library_foundation/sql/*.sql",
     "library_foundation/sql/*.sql.in",
     "library_catalog/sql/*.sql",

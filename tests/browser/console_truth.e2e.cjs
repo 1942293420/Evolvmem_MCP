@@ -5,6 +5,13 @@ const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evo
 const output = process.env.EVOLVMEM_SCREENSHOTS || '/tmp/console-truth-browser';
 const me = { ok: true, current_user: { id: 'owner', is_admin: true }, libraries: [{ id: 'owner', display_name: '本人库', can_manage_history: true, can_manage_experience: true }, { id: 'peer', display_name: '授权库', can_read_history: true, can_read_experience: true }], policy: { experience_gate_mode: 'review' } };
 let mode = 'normal', posts = 0, lastReview = null;
+const hbTargets = {projects:[{project:'验收项目',directory:'/tmp/fixture-project'}],filenames:['AGENTS.md','CLAUDE.md'],
+  unconfigured_projects:1,unscoped_notes:1};
+let handbookReceipt = null;
+const hbDraft = {owner_id:'owner',project:'验收项目',filename:'AGENTS.md',preview_id:'a'.repeat(64),
+  sources:[{basis:'explicit',id:'note-explicit',rule:'检查代码前先读变更说明',revision:1}],
+  omitted:{budget:0,invalid_rule:0},token_upper_bound:108,token_limit:1500,
+  diff:'--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1,2 @@\n 手工规则\n+- 个人习惯 · 检查代码前先读变更说明\n'};
 const habits = {single_rules:1, active:[], rejected:[], pending:['one','two'].map((uid, i) => ({
   uid, rule:['先核对原表再计算利润','按项目保存测试结果'][i], project:'验收项目', count:2,
   evidence:['会话甲','会话乙'].map((sid,j) => ({session_id:sid,source:'archive:'+(30+j),event:7,quote:i?'不对，按项目保存测试结果':'不对，先核对原表再计算利润'}))
@@ -22,6 +29,8 @@ const reviewed = {
   ]
 };
 function api(url) {
+  if (url.pathname.endsWith('/handbook/preview')) return {ok:true,preview:{...hbDraft,changed:!handbookReceipt,
+    last_publication:handbookReceipt}};
   if (url.pathname === '/api/auth/me' || url.pathname === '/auth/ops/status') return { central_sso: true, authenticated: true, user_scope: 'fixture-owner', native_status: 'ready', name: '合成验收账号', csrf_token: 'fixture-csrf' };
   if (url.pathname.endsWith('/me')) return mode === 'restricted' ? { ...me, current_user: { id: 'owner', is_admin: false } } : me;
   if (url.pathname.endsWith('/overview')) return { ok: true, metrics: { active_notes: 0, pending_live: 0, pending_backfill: 0 }, recent_events: [] };
@@ -39,7 +48,10 @@ function api(url) {
   if (url.pathname.endsWith('/review-inbox/guidance')) return {ok:true, items:url.searchParams.get('proposal_uid')==='second' ? [
     {review_id:'real-review-fixture',proposal_uid:'prior',verdict:'reject',reason:'wrong_scope',note:'请写清适用平台',problem:'此前运单校验',solution:'按平台核对运费',reusable_experience:'逐单查运费',changed:{},check:'核对适用平台、环境或范围是否写清',reviewed_at:'2026-11-18T04:00:00Z'}] : []};
   if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
-  if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, personal_habits: habits, category_gates: {
+  if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, personal_habits: habits, handbook_targets:hbTargets,
+    pitfall_events: url.searchParams.get('include_pitfalls')==='1' ? ['delivered','offered','silent'].map((state,i)=>({
+      time:'2026-11-19T04:00:00Z',project:'数据核对',session:'check-'+i,kind:'code',state,note_id:null,problem:null
+    })) : null, category_gates: {
     enabled: true, thresholds: {partial:[20,80,75], auto:[50,90,85]},
     groups: ['live','backfill'].flatMap(source_track => ['前端经验','业务经验','系统环境经验','数据经验'].map(category => ({
       source_track, category, mode: 'review', reviewed: source_track==='live' && category==='业务经验'?54:0,
@@ -57,6 +69,13 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname.startsWith('/api/') || url.pathname === '/auth/ops/status') {
     if (req.method === 'POST') {
       posts++;
+      if (url.pathname.endsWith('/handbook/publish')) {
+        let raw=''; for await (const chunk of req) raw+=chunk;
+        assert.deepEqual(JSON.parse(raw), {owner_id:'owner',project:hbDraft.project,filename:hbDraft.filename,confirmed:true,preview_id:hbDraft.preview_id});
+        assert.equal(req.headers['x-csrf-token'],'fixture-csrf');
+        handbookReceipt={revision:1,published_at:'2026-11-19T10:00:00Z',file_matches:true,source_count:1,after_sha256:'b'.repeat(64)};
+        res.setHeader('Content-Type','application/json'); return res.end(JSON.stringify({ok:true,publication:handbookReceipt}));
+      }
       if (url.pathname.endsWith('/review-inbox/decide')) {
         let raw=''; for await (const chunk of req) raw+=chunk;
         lastReview=JSON.parse(raw);
@@ -180,14 +199,28 @@ const server = http.createServer(async (req, res) => {
     await page.screenshot({path:path.join(output,'11-personal-habits.png'),fullPage:true});
     checks.push('two distinct quotes, real confirmation and dismissal requests, explicit habit form and scoped read-back');
     await page.locator('[data-act="evo-subtab"][data-sub="handbook"]').click();
-    assert.equal(await page.getByRole('button', { name: '生成与发布手册 · 待开发', exact: true }).isDisabled(), true);
-    await page.screenshot({ path: path.join(output, '02-handbook-planned.png'), fullPage: true });
+    const writesBeforePreview = posts;
+    assert.equal(await page.getByRole('button',{name:'确认发布至 AGENTS.md'}).count(),0);
+    await page.getByRole('button',{name:'生成草稿与差异'}).click();
+    const diff = page.getByRole('region',{name:'文件差异'});
+    await diff.getByText('108 / 1500',{exact:false}).waitFor();
+    assert.match(await diff.locator('pre').innerText(),/\+- 个人习惯/);
+    assert.equal(posts,writesBeforePreview);
+    await page.screenshot({path:path.join(output,'02-handbook-preview.png'),fullPage:true});
+    await diff.getByRole('button',{name:'确认发布至 AGENTS.md'}).click();
+    await page.getByRole('region',{name:'最近发布'}).getByText('当前文件与发布回执一致。').waitFor();
+    assert.equal(posts,writesBeforePreview+1);
+    await page.getByRole('button',{name:'报错避坑',exact:true}).click();
+    const failures=page.locator('section').filter({has:page.getByRole('heading',{name:'报错避坑记录'})});
+    for(const status of ['已交付','已匹配，等待交付回执','未发提醒']) await failures.getByText(status,{exact:true}).waitFor();
+    await failures.screenshot({path:path.join(output,'13-pitfall-events.png')});
+    checks.push('observed tool failures display separate receipt states without exposing private note text');
     await page.locator('[data-act="goto-tab"][data-route="skills"]').first().click();
     await page.locator('[data-act="open-skill-detail"]').first().click();
     assert.equal(await page.getByRole('button', { name: '反事实评测 · 待开发', exact: true }).isDisabled(), true);
     assert.doesNotMatch(await page.locator('#workspace-main').innerText(), /已写入本地|Token 节省.*31|3 个达标/);
     await page.screenshot({ path: path.join(output, '03-skill-details.png'), fullPage: true });
-    checks.push('all primary routes render; planned handbook and Skill actions disabled');
+    checks.push('project handbook displays its diff and sources before one explicit write, verified receipt; planned Skill actions disabled');
     await page.locator('[data-act="goto-tab"][data-route="review-inbox"]').first().click();
     const proposal = page.locator('button[data-act="select-proposal"][data-uid="second"]');
     await proposal.waitFor({ timeout: 5000 });
@@ -272,7 +305,7 @@ const server = http.createServer(async (req, res) => {
     mode = 'normal'; await page.getByRole('button', { name: /重新加载|重新核对/ }).click();
     await page.getByRole('heading', { name: 'Skill 目录', exact: true }).waitFor();
     checks.push('HTTP failure shows error, never demo; retry recovers current page');
-    assert.equal(posts, 6); assert.deepEqual(errors, []);
+    assert.equal(posts, 7); assert.deepEqual(errors, []);
     fs.writeFileSync(path.join(output, 'browser-results.json'), JSON.stringify({ checks, posts, errors }, null, 2));
     console.log(JSON.stringify({ checks, posts, errors }));
   } finally { await browser.close(); server.close(); }

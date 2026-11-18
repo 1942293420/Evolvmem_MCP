@@ -21,6 +21,11 @@ $sourceInstructions = [IO.Path]::Combine($PSScriptRoot, 'AGENTS.evolvmem.md')
 if (-not $env:LOCALAPPDATA) { throw 'The local application data directory is unavailable.' }
 $installRoot = [IO.Path]::Combine($env:LOCALAPPDATA, 'EvolvMem', 'Codex')
 $installedClient = [IO.Path]::Combine($installRoot, 'evolvmem-codex.ps1')
+$installedPitfall = [IO.Path]::Combine($installRoot, 'pitfall_hook.py')
+$sourcePitfall = [IO.Path]::Combine($PSScriptRoot, 'pitfall_hook.py')
+if (-not [IO.File]::Exists($sourcePitfall)) {
+    $sourcePitfall = [IO.Path]::Combine($PSScriptRoot, '..', '..', 'evolvmem', 'pitfall_hook.py')
+}
 $installedLauncher = [IO.Path]::Combine($installRoot, 'evolvmem-sync.exe')
 $clientConfigPath = [IO.Path]::Combine($installRoot, 'config.json')
 $codexRoot = if ($env:CODEX_HOME) {
@@ -288,7 +293,9 @@ function Remove-ManagedHookHandlers($Hooks) {
         $groups = New-Object Collections.Generic.List[object]
         foreach ($group in @($event.Value)) {
             $remaining = @(@(Get-Value $group 'hooks' @()) | Where-Object {
-                ([string](Get-Value $_ 'command' '')) -notmatch [regex]::Escape($installedClient)
+                $candidate = [string](Get-Value $_ 'command' '')
+                $candidate -notmatch [regex]::Escape($installedClient) -and
+                    $candidate -notmatch [regex]::Escape($installedPitfall)
             })
             if ($remaining.Count -gt 0) {
                 $group.hooks = $remaining
@@ -299,15 +306,16 @@ function Remove-ManagedHookHandlers($Hooks) {
     }
 }
 
-function Add-HookGroup($Hooks, [string]$EventName, [string]$ActionName, [int]$Timeout, [string]$Matcher = '') {
+function Add-HookGroup($Hooks, [string]$EventName, [string]$ActionName, [int]$Timeout, [string]$Matcher = '', [string]$CommandOverride = '') {
     $command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
         $installedClient + '" -Action ' + $ActionName
+    if ($CommandOverride) { $command = $CommandOverride }
     $handler = [ordered]@{ type = 'command'; command = $command; timeout = $Timeout }
     if ($EventName -eq 'SessionStart') {
         $handler.statusMessage = 'Loading EvolvMem context'
         $handler.additionalContextLimit = 8000
     }
-    elseif ($EventName -eq 'UserPromptSubmit') { $handler.additionalContextLimit = 8000 }
+    elseif ($EventName -in @('UserPromptSubmit','PostToolUse')) { $handler.additionalContextLimit = 8000 }
     $group = [ordered]@{ hooks = @($handler) }
     if ($Matcher) { $group = [ordered]@{ matcher = $Matcher; hooks = @($handler) } }
     $property = $Hooks.PSObject.Properties[$EventName]
@@ -329,6 +337,10 @@ function Merge-Hooks($Document) {
     Remove-ManagedHookHandlers $Document.hooks
     Add-HookGroup $Document.hooks 'SessionStart' 'session-start' 12 'startup|resume|clear|compact'
     Add-HookGroup $Document.hooks 'UserPromptSubmit' 'prompt-submit' 12
+    if ($pitfallPython -and [IO.File]::Exists($installedPitfall)) {
+        $exe = if ($pitfallPython -match '\s') { '"' + $pitfallPython + '"' } else { $pitfallPython }
+        Add-HookGroup $Document.hooks 'PostToolUse' '' 2 '' ($exe + ' -I "' + $installedPitfall + '" --config "' + $clientConfigPath + '"')
+    }
     Add-HookGroup $Document.hooks 'Stop' 'snapshot' 3
     Add-HookGroup $Document.hooks 'PreCompact' 'snapshot' 3 'manual|auto'
     Add-HookGroup $Document.hooks 'SessionEnd' 'snapshot' 3
@@ -422,6 +434,7 @@ if ($Uninstall) {
     Set-MemoryInstructions $true
     if ([IO.File]::Exists($installedLauncher)) { Remove-Item -LiteralPath $installedLauncher -Force }
     if ([IO.File]::Exists($installedClient)) { Remove-Item -LiteralPath $installedClient -Force }
+    if ([IO.File]::Exists($installedPitfall)) { Remove-Item -LiteralPath $installedPitfall -Force }
     if ([IO.File]::Exists($clientConfigPath)) { Remove-Item -LiteralPath $clientConfigPath -Force }
     Write-Output 'EvolvMem Windows client configuration was removed. Existing hooks and encrypted local archive state were preserved.'
     exit 0
@@ -438,6 +451,15 @@ if (-not [IO.File]::Exists($sourceInstructions)) { throw 'AGENTS.evolvmem.md mus
 if ($script:RunningOnWindows -and -not [IO.File]::Exists($sourceLauncher)) { throw 'evolvmem-sync.cs must be next to this installer.' }
 
 $existingClient = Read-JsonFile $clientConfigPath
+$pitfallPython = if ($DecoderPython) { [IO.Path]::GetFullPath($DecoderPython) } else { [string](Get-Value $existingClient 'decoder_python' '') }
+if (-not $pitfallPython -or -not [IO.File]::Exists($pitfallPython)) {
+    $interpreter = Get-Command python.exe,python3 -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $pitfallPython = if ($interpreter) { $interpreter.Source } else { '' }
+}
+if ($pitfallPython -and [IO.File]::Exists($sourcePitfall)) {
+    & $pitfallPython -I -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)'
+    if ($LASTEXITCODE -ne 0) { $pitfallPython = '' }
+} else { $pitfallPython = '' }
 if ($null -ne $existingClient) {
     $identityChanged = [string](Get-Value $existingClient 'url' '') -cne $Url -or
         [string](Get-Value $existingClient 'expected_user' '') -cne $ExpectedUser -or
@@ -469,6 +491,10 @@ Ensure-Directory $codexRoot
 Install-Launcher
 Backup-File $installedClient
 Copy-Item -LiteralPath $sourceClient -Destination $installedClient -Force
+if ($pitfallPython) {
+    Backup-File $installedPitfall
+    Copy-Item -LiteralPath $sourcePitfall -Destination $installedPitfall -Force
+} else { Write-Warning 'PostToolUse requires Python 3.10+ and pitfall_hook.py. Other hooks are available.' }
 if ([IO.File]::Exists($sourceDecoder)) {
     $installedDecoder = [IO.Path]::Combine($installRoot, 'decode-transcript.py')
     Backup-File $installedDecoder
@@ -485,6 +511,7 @@ $strictValue = if ($PSBoundParameters.ContainsKey('StrictInjection')) {
 $clientConfig = [ordered]@{
     version = 1; url = $Url; token_env_var = $TokenEnvVar; expected_user = $ExpectedUser
     device_id = $deviceId; projects = $projects; strict_injection = $strictValue
+    pitfall_python = $pitfallPython
     decoder_python = if ($DecoderPython) { [IO.Path]::GetFullPath($DecoderPython) } else { [string](Get-Value $existingClient 'decoder_python' '') }
     codex_root = $codexRoot
     capture_since_utc = [string](Get-Value $existingClient 'capture_since_utc' ([DateTime]::UtcNow.ToString('o')))
@@ -508,7 +535,7 @@ Write-Output ('EvolvMem Windows client installed for expected user ' + $Expected
 if ($DeferWorkerStart) { Write-Output 'Background sync task is registered DISABLED; enable it only after server readiness is verified.' }
 Write-Output 'When enabled, windowless background sync runs every minute and after user logon. Complete persisted Codex records are queued locally and retried through MCP; AGENTS memory instructions are installed without replacing your rules.'
 Write-Output ('NO_PROXY includes the EvolvMem endpoint host ' + ([Uri]$Url).DnsSafeHost + '; existing bypass entries are preserved. Restart Codex from a process that has the updated user environment.')
-Write-Output 'Open Codex CLI in your project and use /hooks to review/trust the six EvolvMem hooks. Windows desktop may not show a review prompt. Then restart desktop Codex and verify a new session; self-test does not check hook trust or event delivery.'
+Write-Output 'Open Codex CLI in your project and use /hooks to review the installed EvolvMem hooks, including PostToolUse. Then restart desktop Codex and verify a new session; self-test checks configuration.'
 Write-Output ('Status: powershell.exe -NoProfile -File "' + $installedClient + '" -Action status')
 Write-Output ('Self-test: powershell.exe -NoProfile -File "' + $installedClient + '" -Action self-test')
 if ($RunSelfTest) {

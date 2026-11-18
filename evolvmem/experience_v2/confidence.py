@@ -11,11 +11,27 @@ MIN_SESSIONS = 3
 HALF_LIFE_DAYS = 90
 SLEEP_THRESHOLD = 0.45
 
+# The scorer and handbook must agree on what constitutes an attributable vote.
+# Each consumer applies its own owner, session, project and revision boundary.
+VERIFIED_USAGE = """
+    delivery_state='delivered' AND recipient_id IS NOT NULL AND session_id <> ''
+    AND delivered_at IS NOT NULL AND usage_result->>'adoption'='used'
+    AND usage_result->'source'->>'archive_id' IS NOT NULL
+    AND usage_result->'source'->>'sha256' ~ '^[a-f0-9]{64}$'
+    AND (
+        (usage_result->>'reason' IN ('user_reported_success','user_reported_failure','user_corrected_method')
+         AND usage_result @? '$.evidence[*] ? (@.kind == "user" && @.line.type() == "number" && @.line >= 1)')
+        OR (usage_result->>'reason' IN ('command_recovered','failed_then_passed','targeted_test_passed','verification_failed')
+         AND usage_result @? '$.evidence[*] ? (@.kind == "result" && @.line.type() == "number" && @.line >= 1)')
+    )
+    AND usage_result->>'outcome' IN ('success','failure')
+"""
+
 
 def posterior(db, owner, note):
     # A wake or content revision starts a new evaluation period. A corrected
     # archive replaces its old result in-place in retrieval_impressions.
-    rows = db.execute("""
+    rows = db.execute(f"""
         WITH boundary AS (
             SELECT max(created_at) AS at FROM experience_events
             WHERE owner_id=%s AND note_id=%s AND action IN ('wake','update','rollback')
@@ -23,19 +39,8 @@ def posterior(db, owner, note):
             SELECT DISTINCT ON (recipient_id,session_id)
                    usage_result->>'outcome' AS outcome, delivered_at
             FROM retrieval_impressions, boundary
-            WHERE owner_id=%s AND item_uid=%s AND delivery_state='delivered'
-              AND recipient_id IS NOT NULL AND session_id <> '' AND delivered_at IS NOT NULL
+            WHERE owner_id=%s AND item_uid=%s AND {VERIFIED_USAGE}
               AND (boundary.at IS NULL OR delivered_at > boundary.at)
-              AND usage_result->>'adoption'='used'
-              AND usage_result->'source'->>'archive_id' IS NOT NULL
-              AND usage_result->'source'->>'sha256' ~ '^[a-f0-9]{64}$'
-              AND (
-                  (usage_result->>'reason' IN ('user_reported_success','user_reported_failure','user_corrected_method')
-                    AND usage_result @? '$.evidence[*] ? (@.kind == "user" && @.line.type() == "number" && @.line >= 1)' )
-                  OR (usage_result->>'reason' IN ('command_recovered','failed_then_passed','targeted_test_passed','verification_failed')
-                    AND usage_result @? '$.evidence[*] ? (@.kind == "result" && @.line.type() == "number" && @.line >= 1)' )
-              )
-              AND usage_result->>'outcome' IN ('success','failure')
             ORDER BY recipient_id,session_id,delivered_at DESC,id DESC
         )
         SELECT count(*) FILTER (WHERE outcome='success'),

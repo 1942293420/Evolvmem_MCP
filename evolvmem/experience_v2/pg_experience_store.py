@@ -6,6 +6,7 @@ user_fast AdmissionTicket. Reads never fall back to SQLite when experience_v2 is
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -36,6 +37,7 @@ FIELDS = ('category', 'problem', 'solution', 'reusable_experience')
 PG_NOTE_ID = re.compile(r'(?:manual-[a-f0-9]{32}|exp-[0-9a-z]{26})\Z')
 _SCHEMA_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 _PROCESS_TICKET_SECRET = secrets.token_bytes(32)
+_ACTIVE_DATABASE = ContextVar('experience_database', default=None)
 _SELECT_MANUAL = (
     'id, category, problem, solution, reusable_experience, '
     'revision, deleted_at, created_at, updated_at'
@@ -182,7 +184,11 @@ def open_experience_conn(settings: PgExperienceSettings | None = None, *, role: 
         with conn:
             conn.execute(f'SET lock_timeout = {lock_ms}')
             conn.execute(f'SET statement_timeout = {stmt_ms}')
-            yield conn
+            token = _ACTIVE_DATABASE.set((conn, cfg, role))
+            try:
+                yield conn
+            finally:
+                _ACTIVE_DATABASE.reset(token)
     except PgExperienceUnavailableError:
         raise
     except (ExperienceWriteError, ValueError):
@@ -194,6 +200,20 @@ def open_experience_conn(settings: PgExperienceSettings | None = None, *, role: 
             conn.close()
         except Exception:
             pass
+
+
+@contextmanager
+def open_observation_conn(conn):
+    """Commit observed facts independently of the current candidate's eventual admission."""
+    binding = _ACTIVE_DATABASE.get()
+    if binding is None or binding[0] is not conn:
+        # A caller supplying its own handle controls the associated transaction.
+        yield conn
+        return
+    with open_experience_conn(binding[1], role=binding[2]) as journal:
+        journal.commit()
+        journal.autocommit = True
+        yield journal
 
 
 def check_available(settings: PgExperienceSettings | None = None) -> None:

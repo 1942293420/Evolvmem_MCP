@@ -115,8 +115,9 @@ def run_l1_dedupe(
                 """,
                 (decision_id, proposal_uid, best_sim, detail[:200], best_id, l1_meta),
             )
-            if category_policy.enabled():
-                mode = category_policy.admission_mode(conn, owner_id, track, category, proposal_uid)
+            mode = category_policy.admission_mode(conn, owner_id, track, category, proposal_uid,
+                                                  fixed_allows=_resolve_gate_mode(gate_mode, category) == 'auto')
+            if mode is not None:
                 refs = review_guidance.for_proposal(conn, owner_id, proposal_uid, freeze=True)
                 if (mode == 'review' or any(r['needs_check'] for r in refs) or (mode == 'partial' and best_sim < 0.95) or op != 'add'
                         or pinned or importance >= 8 or match[2] or match[3] >= 8):

@@ -9,10 +9,12 @@ import uuid
 
 from evolvmem.experience_v2.control.agent_identity import normalize_model_name
 from evolvmem.experience_v2.gate import category_policy, review_guidance
+from evolvmem.experience_v2.gate.dedupe import _resolve_gate_mode
 from evolvmem.experience_v2.gate.rules import L0_LIMITS
 from evolvmem.experience_v2.interception_store import update_decision_meta
 from evolvmem.experience_v2.llm_meter import BudgetConfig, estimate_tokens, metered_llm
 from evolvmem.experience_v2.writer import ExperienceWriter, Op, TicketIssuer
+from evolvmem.product_policy import load_policy
 
 RELATIONS: tuple[str, ...] = ('duplicate', 'refines', 'scope_split', 'outdated', 'refuted', 'contested')
 _FENCE_RE = re.compile(r'^\s*```(?:json)?\s*|\s*```\s*\Z', re.IGNORECASE)
@@ -368,9 +370,9 @@ def run_l3_reconcile_gate(
 
     meta_l3 = {'relation': rel, 'candidates_checked': judgment.get('candidates_checked', 0), 'incumbent_scope': judgment.get('incumbent_scope') or {}, 'challenger_scope': judgment.get('challenger_scope') or {}, 'tokens_used': judgment.get('tokens_used', 0)}
     with conn.transaction():
-        if category_policy.enabled():
-            mode = category_policy.admission_mode(conn, row_data['owner_id'], row_data['source_track'],
-                                                 row_data['category'], proposal_uid)
+        mode = category_policy.admission_mode(conn, row_data['owner_id'], row_data['source_track'],
+                                              row_data['category'], proposal_uid, fixed_allows=gate_mode == 'auto')
+        if mode is not None:
             incumbent = judgment.get('incumbent') or {}
             protected = (row_data['pinned'] or row_data['importance'] >= 8
                          or incumbent.get('pinned') or incumbent.get('importance', 0) >= 8)
@@ -557,6 +559,22 @@ def run_l3_reconcile_gate(
     }
 
 
+def _trial_can_promote(conn, owner, proposal_uid):
+    control = category_policy.locked_owner_control(conn, owner)
+    if control['force_review']:
+        return False
+    if not control['revision'] and not category_policy.enabled():
+        return True
+    group = conn.execute('SELECT source_track,category FROM experience_proposals WHERE uid=%s AND owner_id=%s',
+                         (proposal_uid, owner)).fetchone()
+    if not group:
+        return False
+    track, category = group
+    fixed_auto = _resolve_gate_mode(load_policy().experience_gate_mode, category) == 'auto'
+    mode = category_policy.admission_mode(conn, owner, track, category, proposal_uid, fixed_allows=fixed_auto)
+    return mode == 'auto'
+
+
 def record_challenger_outcome(
     conn,
     *,
@@ -580,6 +598,14 @@ def record_challenger_outcome(
         if row is None:
             raise ValueError(f'active_challenger_trial_not_found: {challenger_note_id}')
         trial_id, inc_id, rel, prop_uid, req_succ, succ_cnt, fail_cnt = row
+
+        if succeeded and int(succ_cnt) + 1 >= int(req_succ) and not _trial_can_promote(conn, owner_id, prop_uid):
+            # Keep the incoming observation. Only a subsequent eligible promotion may replace the incumbent.
+            new_succ = int(succ_cnt) + 1
+            conn.execute('UPDATE challenger_trials SET success_count=%s,updated_at=clock_timestamp() WHERE id=%s',
+                         (new_succ, trial_id))
+            return {'trial_id': trial_id, 'trial_status': 'trial', 'held_for_review': True,
+                    'success_count': new_succ, 'failure_count': int(fail_cnt)}
 
         dec_row = conn.execute(
             "SELECT decision_id FROM proposal_decisions WHERE proposal_uid = %s AND verdict IN ('pass', 'merge') ORDER BY created_at DESC LIMIT 1",

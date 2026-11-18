@@ -619,7 +619,9 @@ function Invoke-SessionStart($Config, $Event) {
         $receipt.status = 'success'
         $receipt.retrieved_utc = [DateTime]::UtcNow.ToString('o')
         $receipt.authenticated_user = [string]$response.authenticated_user
-        $receipt.project = [string]$injection.Arguments.project
+        $receipt.project = [string](Get-Value $response 'project' $injection.Arguments.project)
+        $receipt['pitfall_workspace'] = [string]$injection.Arguments.workspace_path
+        $receipt['pitfall_device_id'] = [string]$Config.device_id
         $receipt.selected_count = @(Get-Value $response 'selected_ids' @()).Count
         $receipt.memory_revision = Get-Value $response 'memory_revision'
         $receipt.continuation = Get-Value $response 'continuation'
@@ -923,7 +925,9 @@ function Invoke-PromptSubmit($Config, $Event) {
                 source = 'prompt-recovery'; status = 'success'; first_prompt_pending = $false
                 retrieved_utc = [DateTime]::UtcNow.ToString('o')
                 authenticated_user = [string]$response.authenticated_user
-                project = [string]$injection.Arguments.project
+                project = [string](Get-Value $response 'project' $injection.Arguments.project)
+                pitfall_workspace = [string]$injection.Arguments.workspace_path
+                pitfall_device_id = [string]$Config.device_id
                 selected_count = @(Get-Value $response 'selected_ids' @()).Count
                 memory_revision = Get-Value $response 'memory_revision'
                 continuation = Get-Value $response 'continuation'
@@ -2370,6 +2374,7 @@ function Invoke-SelfTest($Config) {
                 SessionStart = 'session-start'; UserPromptSubmit = 'prompt-submit'
                 Stop = 'snapshot'; PreCompact = 'snapshot'; SessionEnd = 'snapshot'; Interrupt = 'snapshot'
             }
+            if ([string](Get-Value $Config 'pitfall_python' '')) { $requirements.Add('PostToolUse','pitfall') }
             $scriptPattern = [regex]::Escape([string]$PSCommandPath)
             foreach ($entry in $requirements.GetEnumerator()) {
                 $matching = New-Object Collections.Generic.List[object]
@@ -2378,6 +2383,15 @@ function Invoke-SelfTest($Config) {
                     foreach ($group in @($eventProperty.Value)) {
                         foreach ($handler in @(Get-Value $group 'hooks' @())) {
                             $command = [string](Get-Value $handler 'command' '')
+                            if ($entry.Key -eq 'PostToolUse') {
+                                $pitfallPath = [IO.Path]::Combine($script:ClientHome,'pitfall_hook.py')
+                                if ([string](Get-Value $handler 'type' '') -eq 'command' -and
+                                    [IO.File]::Exists($pitfallPath) -and
+                                    $command.Contains($pitfallPath) -and $command.Contains([string]$Config.pitfall_python)) {
+                                    $matching.Add([pscustomobject]@{ Group = $group; Handler = $handler })
+                                }
+                                continue
+                            }
                             if ([string](Get-Value $handler 'type' '') -eq 'command' -and
                                 $command -match $scriptPattern -and
                                 $command -match ('(?i)(?:^|\s)-Action\s+' + [regex]::Escape($entry.Value) + '(?:\s|$)')) {

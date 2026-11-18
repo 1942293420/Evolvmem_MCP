@@ -5,15 +5,19 @@ import re
 from typing import Any
 
 from evolvmem.experience_v2.control.reputation_policy import ReputationPolicyConfig
+from evolvmem.experience_v2 import effect_metrics
 from evolvmem.experience_v2 import personal_habits
+from evolvmem.experience_v2 import handbook
 from evolvmem.experience_v2.gate import category_policy
 from evolvmem.experience_v2.interception_store import query_interception_funnel
 from evolvmem.history_pg.history_web_pg import dispatch_pg_history_api
+from evolvmem.web_v2.api_pitfall_events import latest_events
 from evolvmem.web_v2.common import (
     V2ApiError,
     iso,
     jval,
     open_exp_pg,
+    parse_bool_flag,
     resolve_actor_and_library,
     resolve_shadow_mode,
 )
@@ -401,11 +405,16 @@ def handle_history(console: Any, session: Any, method: str, params_or_body: dict
 
 def get_evolution_and_skills(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
-        console, session, params.get('owner_id'), need_experience=True,
+        console, session, params.get('owner_id'), need_experience=True, inspect=parse_bool_flag(params.get('inspect')),
     )
     with open_exp_pg(role='coordinator' if is_owner else 'reader') as (_settings, conn):
         habits = personal_habits.dashboard(conn, owner_id, is_owner)
-        category_gates = category_policy.dashboard(conn, owner_id)
+        handbook_targets = handbook.targets_for(conn, owner_id) if is_owner else {'restricted': True}
+        pitfall_events = (latest_events(conn, owner_id)
+                          if is_owner and str(params.get('include_pitfalls', '')) == '1' else None)
+        category_gates = category_policy.dashboard(conn, owner_id, own=is_owner)
+        effects = (effect_metrics.dashboard(conn, owner_id)
+                   if is_owner and str(params.get('include_effects', '')) == '1' else None)
         trials = []
         if is_owner:
             trials = [
@@ -480,11 +489,14 @@ def get_evolution_and_skills(console: Any, session: Any, params: dict[str, Any])
         'owner_id': owner_id,
         'is_owner': is_owner,
         'category_gates': category_gates,
+        'effects': effects,
         'trials': trials,
         'relations': relations,
         'impressions': impressions,
         'habit_and_skill_candidates': candidates,
         'personal_habits': habits,
+        'handbook_targets': handbook_targets,
+        'pitfall_events': pitfall_events,
         'skills_catalog': skills_payload,
     }
 

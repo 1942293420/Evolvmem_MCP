@@ -490,6 +490,13 @@ class PipelineScheduler:
         if session is None:
             return {'status': 'not_found', 'llm_calls': 0}
 
+        if self.track == 'backfill' and not shadow_mode:
+            from evolvmem.experience_v2.backfill import pitfall_observations
+            from evolvmem.experience_v2.pg_experience_store import open_observation_conn
+            with open_observation_conn(conn) as observations:
+                with observations.transaction():
+                    pitfall_observations.scan_session(observations, self.owner_id, session)
+
         if not shadow_mode and (self.track == 'backfill' or not source_ref.startswith('archive:')):
             from evolvmem.experience_v2 import personal_habits
             personal_habits.scan_session(conn, self.owner_id, session, self.track)

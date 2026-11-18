@@ -15,11 +15,11 @@
   E.MODULES = [
     { id: "overview", label: "M1 全景态势与拓扑", tab: "overview", stage: "Stage 1–7", status: "live", desc: "多智能体神经同步总线、系统总框架与实时动态" },
     { id: "review-inbox", label: "M2 L4 双轨审阅箱", tab: "review-inbox", stage: "Stage 2/3/BACK", status: "live", desc: "新会话与旧聊天独立队列、影子盲审与人工裁决" },
-    { id: "experiences", label: "M3 个人经验库 v2", tab: "experiences", sub: "list", stage: "Stage 2/4", status: "live", desc: "三分类经验浏览、手工快速录入与按模型回滚" },
+    { id: "experiences", label: "M3 个人经验库 v2", tab: "experiences", sub: "list", stage: "Stage 2/4", status: "live", desc: "四分类经验浏览、手工快速录入与按模型回滚" },
     { id: "pipelines", label: "M4 提取流水线与清洗", tab: "experiences", sub: "pipelines", stage: "Stage 3/4/BACK", status: "thin", desc: "双轨预算队列、五阶漏斗、LLM 计量账本与冷备档案" },
     { id: "history", label: "M5 PG 历史与捕获", tab: "history", stage: "Stage 5", status: "live", desc: "多端会话检索、原文对话阅读与跨端续接租约" },
-    { id: "evolution", label: "M6 进化与按类晋升", tab: "evolution", sub: "metrics", stage: "Stage 6", status: "plan", desc: "双轨 5 指标对比、按类渐进自动化与休眠调优" },
-    { id: "delivery", label: "M7 习惯·手册·避坑", tab: "evolution", sub: "handbook", stage: "Stage 6", status: "plan", desc: "个人习惯候选、<=1.5k tok 常驻手册发布与即时报错避坑" },
+    { id: "evolution", label: "M6 进化与按类晋升", tab: "evolution", sub: "metrics", stage: "Stage 6", status: "live", desc: "双轨 5 指标对比、按类渐进自动化与休眠调优" },
+    { id: "delivery", label: "M7 习惯·手册·避坑", tab: "evolution", sub: "handbook", stage: "Stage 6", status: "live", desc: "个人习惯候选、<=1.5k tok 常驻手册发布与即时报错避坑" },
     { id: "skills", label: "M8 Skill 结晶宫格", tab: "skills", stage: "Stage 2/7", status: "plan", desc: "宫格总览、独立二级详情、合规分发与反事实评测" },
     { id: "control", label: "M9 权限·信誉·PG 底座", tab: "control", stage: "Stage 1/5", status: "thin", desc: "成员跨库授权、Agent 四级信誉与 PG 灾备底座" }
   ];
@@ -296,7 +296,7 @@
         { id: "node-gate", title: "四层质量守卫 (L0–L3)", stage: "Stage 2 & 3", status: "thin", target: "review-inbox", summary: "硬规则过滤日志 -> 语义去重 -> 盲测 -> 关系对账", detail: "自动拦截任务日志禁词与无效证据引用，768 维余弦 >=0.88 自动合并相似卡片。", metrics: "40 条样本日志 100% 拦截 · v4 精准聚焦" },
         { id: "node-review", title: "L4 双轨人工审阅箱", stage: "Stage 2/3/BACK", status: "live", target: "review-inbox", summary: "新会话与旧聊天分栏排队，影子盲审校正一致率", detail: "裁决前隐藏系统闸门判断以验证真实人机一致率，通过后签发一次性 HMAC 入库票据。", metrics: "live 3 待审 / backfill 2 待审 · 一致率 87.5%" },
         { id: "node-exp", title: "个人经验库 v2 与回滚", stage: "Stage 2 & 4", status: "live", target: "experiences", sub: "list", summary: "三分类极简卡片、手工快速直通与按模型安全回滚", detail: "受单一原子写入口保护，容纳 39 条手工精品 + 707 条 Stage 4 迁入旧精华 + 增量经验。", metrics: "746 活跃基线 · 支持干跑 Dry-Run 两步回滚" },
-        { id: "node-evo", title: "进化闭环与即时交付", stage: "Stage 6", status: "plan", target: "evolution", sub: "metrics", summary: "按类自动晋升、<=1.5k 常驻手册与报错即时避坑", detail: "0-token 关联测试结果演化 Beta 置信度，低效转 dormant 休眠不删，常驻手册超预算拦截。", metrics: "规划预置 · 推进至少 1 类达半自动" },
+        { id: "node-evo", title: "进化闭环与即时交付", stage: "Stage 6", status: "live", target: "evolution", sub: "metrics", summary: "按类自动晋升、<=1.5k 常驻手册与报错即时避坑", detail: "0-token 关联测试结果演化 Beta 置信度，低效转 dormant 休眠不删，常驻手册超预算拦截。", metrics: "查看双轨近 30 天实际效果与证据" },
         { id: "node-skills", title: "Skill 自动结晶与评测", stage: "Stage 7", status: "plan", target: "skills", summary: "聚类经验+坑点生草稿，反事实历史回放评测上架", detail: "Linux 直写 ~/.claude/skills，Windows 坚持通过 MCP 按需拉取，绝不自动反向覆盖。", metrics: "规划预置 · 已正式发布 1 / 目标 3" }
       ],
       agents: [
@@ -491,6 +491,8 @@
   E.state = E.createInitialState();
   E.clearLiveData = function () {
     const s = E.state;
+    s.gateControlPending = null;
+    s.handbookView = null;
     s.histProjectQuery = ""; s.histProjectOpen = false; s.histProjectActiveIndex = -1;
     Object.keys(s).forEach(function (key) { if (Array.isArray(s[key]) && key !== "availableLibraries") s[key] = []; });
     ["liveMetrics", "liveEvolution", "livePipeline", "liveHistory", "liveControl"].forEach(function (key) { s[key] = null; });

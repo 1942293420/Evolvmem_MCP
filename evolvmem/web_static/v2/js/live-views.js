@@ -80,11 +80,12 @@
     if (!data) return start + '<p>尚未取得校准记录。</p></section>';
     if (!data.enabled) return start + '<p>当前使用固定入库策略。</p></section>';
     const time = stamp => esc(E.formatHistoryTime(stamp));
-    const reasons = { threshold_met: '人工样本与一致率达标', rolling_decline: '最近 20 条一致率跌破门槛', cumulative_decline: '累计样本或一致率低于门槛' };
+    const reasons = { threshold_met: '人工样本与一致率达标', rolling_decline: '最近 20 条一致率跌破门槛', cumulative_decline: '累计样本或一致率低于门槛', owner_downgrade: '本人将自动入库转为人工审核' };
     const warning = data.events.find(e => e.to_mode === 'review');
     const levels = data.thresholds;
     const stamps = data.groups.map(g => g.evaluated_at).filter(Boolean).sort();
     return start + '<p>审阅箱每提交一次人工决定，就重新计算该组。后台每五分钟复核一次。</p>' +
+      (data.sample_window_start ? '<p>本轮样本起于 ' + time(data.sample_window_start) + '（北京时间），每次恢复后按新增可比样本重新校准。</p>' : '') +
       (stamps.length ? '<p class="muted">最近评估于 ' + time(stamps[stamps.length - 1]) + '（北京时间）</p>' : '') +
       (warning ? '<div class="banner banner-warn" role="status">最近回退提醒 · ' + time(warning.created_at) + ' · ' +
         esc(gateTracks[warning.source_track]) + ' / ' + esc(warning.category) + ' 已退回人工审核。' +
@@ -105,21 +106,33 @@
         '<p class="muted">尚无档位变更记录。</p>') + '</section>';
   }
 
+  function pitfallLog(data, own) {
+    if (!own) return '<section class="panel"><h2>报错避坑记录</h2><p>工具调用记录仅本人可见。</p></section>';
+    if (!Array.isArray(data)) return '<section class="panel" role="status"><h2>报错避坑记录</h2><p>尚未读取报错记录。</p><button class="btn" data-act="evo-subtab" data-sub="errsig">重新读取</button></section>';
+    const help = '<section class="panel"><h2>报错避坑记录</h2><p>最近 30 次可识别的工具失败。相同报错和适用条件都匹配时，最多提醒一条。部分 Codex 版本不会上报 MCP 工具失败，这类调用可能缺少记录。</p>';
+    if (!data.length) return help + '<p role="status">启用后还没有记录到可识别的工具失败。</p></section>';
+    const kinds = { module: '缺少模块', code: '错误代码', mechanism: '错误原因', diagnostic: '诊断信息' };
+    const states = { silent: '未发提醒', offered: '已匹配，等待交付回执', delivered: '已交付' };
+    return help + '<div class="table-wrap"><table><thead><tr><th>时间</th><th>项目与会话</th><th>报错类型</th><th>提醒情况</th></tr></thead><tbody>' +
+      data.map(row => {
+        const note = row.note_id ? '<br><button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="' +
+          esc(row.note_id) + '">' + esc(row.problem || '查看经验原文') + '</button>' : '';
+        return '<tr><td>' + esc(new Date(row.time).toLocaleString('zh-CN',{hour12:false})) + '</td><td>' +
+          esc(row.project || '项目未绑定') + '<br><small>' + esc(row.session) + '</small></td><td>' +
+          esc(kinds[row.kind] || '其他') + '</td><td>' + esc(states[row.state] || '交付待核实') + note + '</td></tr>';
+      }).join('') + '</tbody></table></div></section>';
+  }
+
   E.views.evolution = function () {
     if (!E.isProduction()) return preview.evolution();
     const s = E.state, tabs = [['metrics', '进化指标'], ['habits', '个人习惯'], ['handbook', '常驻手册'], ['errsig', '报错避坑']];
     let html = head('进化工坊', '查看经验的实际交付和采用情况。') +
       '<div class="subtabs">' + tabs.map(function (t) { return '<button type="button" class="subtab ' + (s.evoSubtab === t[0] ? 'active' : '') + '" data-act="evo-subtab" data-sub="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>';
     if (s.evoSubtab === 'habits') return html + personalHabits(s.liveEvolution?.personal_habits, E.canWrite() && s.libraryCtx === s.ownerId);
-    if (s.evoSubtab === 'handbook') return html + E.unavailablePanel('常驻手册', '尚未生成手册草稿或发布差异。确认发布能力接通前，不会改写 AGENTS.md 或 CLAUDE.md。') + E.plannedButton('生成与发布手册');
-    if (s.evoSubtab === 'errsig') return html + E.unavailablePanel('工具报错即时避坑', '工具事件监听、报错签名匹配及实际推送尚未接入。') + E.plannedButton('运行报错匹配');
-    return html + '<section class="panel"><h2>经验采用情况</h2><p>每次交付单独记录采用情况和效果。点击经验标题可查看原文。</p>' +
+    if (s.evoSubtab === 'handbook') return html + E.handbook.render();
+    if (s.evoSubtab === 'errsig') return html + pitfallLog(s.liveEvolution?.pitfall_events, E.canWrite() && s.libraryCtx === s.ownerId);
+    return html + E.effectMetrics.render() + '<section class="panel"><h2>经验采用情况</h2><p>每次交付单独记录采用情况和效果。点击经验标题可查看原文。</p>' +
       '<button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看曝光与采用记录</button></section>' + categoryGates(s.liveEvolution?.category_gates) +
-      '<section class="panel"><div class="panel-head"><h2>双轨效果指标</h2><span class="badge">待开发</span></div>' +
-      '<div class="table-wrap"><table><thead><tr><th>指标</th><th>新会话</th><th>历史回填</th></tr></thead><tbody>' +
-      ['重复纠正率', '重复踩坑率', '注入有效使用率', '可归因的单条入库成本'].map(function (label) {
-        return '<tr><td>' + label + '</td><td>尚未接入</td><td>尚未接入</td></tr>';
-      }).join('') + '</tbody></table></div></section>' +
       '<section class="panel"><h2>置信度与休眠</h2><p>后台每五分钟核对一次。同一条经验在同一用户的同一会话最多计一次可信效果。至少有三个会话可计分、稳定度低于 45% 时，系统暂停主动推荐。置顶经验保留主动推荐。</p>' +
       (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="view-dormant">查看休眠经验</button>' : '') + '</section>';
   };

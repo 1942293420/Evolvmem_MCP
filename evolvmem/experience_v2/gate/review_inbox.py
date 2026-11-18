@@ -368,7 +368,7 @@ class ReviewInboxService:
             'UPDATE experience_proposals SET state = %s, updated_at = now() WHERE uid = %s',
             (new_state, proposal_uid),
         )
-        if category_policy.enabled():
+        if category_policy.uses_calibration(conn, owner_id):
             category_policy.evaluate_group(conn, owner_id, source_track, category)
         return {
             'ok': True,
@@ -425,7 +425,7 @@ class ReviewInboxService:
             raise ReviewInboxError('invalid_proposal_uids', 400)
         if user_verdict == 'edit_accept':
             raise ReviewInboxError('batch_edit_not_supported', 400)
-        if category_policy.enabled():
+        if category_policy.uses_calibration(conn, owner_id):
             ordered = conn.execute("""SELECT uid FROM experience_proposals WHERE owner_id=%s AND uid=ANY(%s)
                 ORDER BY source_track, category, uid FOR UPDATE""", (owner_id, proposal_uids)).fetchall()
             if len(ordered) != len(proposal_uids):

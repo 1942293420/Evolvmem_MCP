@@ -6,12 +6,13 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
-import time
 from typing import Any, Callable, Literal
 import urllib.error
 import urllib.request
 
 VALID_TRACKS = frozenset({'live', 'backfill'})
+
+
 _PROVIDER_DEFAULTS = {
     'deepseek': ('https://api.deepseek.com/chat/completions', 'deepseek-v4-flash'),
     'mimo': ('https://token-plan-cn.xiaomimimo.com/v1/chat/completions', 'mimo-v2.6-flash'),
@@ -159,12 +160,13 @@ def default_http_transport(
         msg = choice.get('message') if isinstance(choice, dict) else {}
         text = str((msg or {}).get('content') or '')
         usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
-        in_tok = int(usage.get('prompt_tokens') or estimate_tokens(messages))
-        out_tok = int(usage.get('completion_tokens') or estimate_tokens(text))
+        in_tok = int(usage['prompt_tokens']) if usage.get('prompt_tokens') is not None else estimate_tokens(messages)
+        out_tok = int(usage['completion_tokens']) if usage.get('completion_tokens') is not None else estimate_tokens(text)
         return {
             'text': text,
             'input_tokens': in_tok,
             'output_tokens': out_tok,
+            'usage_reported': all(type(usage.get(k)) is int and usage[k] >= 0 for k in ('prompt_tokens','completion_tokens')),
             'cost_estimate': round((in_tok + out_tok) * 1e-6, 6),
         }
 
@@ -261,37 +263,29 @@ def metered_llm(
         budget=cfg,
     )
 
-    started = time.monotonic()
-    try:
-        raw = transport(model, messages, max_output_tokens)
-    except BudgetDeferred:
-        raise
-    except Exception as exc:
-        err_tok = max(0, estimated_in)
-        conn.execute(
-            """
-            INSERT INTO llm_calls(track, stage, model, session_id, input_tokens, output_tokens, cost_estimate, outcome, proposal_uid, is_shadow)
-            VALUES (%s, %s, %s, %s, %s, 0, 0, %s, %s, %s)
-            """,
-            (track, stage, model, session_id, err_tok, f'error:{type(exc).__name__}', proposal_uid, bool(is_shadow)),
-        )
-        raise LlmTransportError(type(exc).__name__) from None
-    _ = started
-
-    text = str(raw.get('text') or '')
-    in_tok = max(0, int(raw.get('input_tokens') if raw.get('input_tokens') is not None else estimated_in))
-    out_tok = max(0, int(raw.get('output_tokens') if raw.get('output_tokens') is not None else estimate_tokens(text)))
-    cost = float(raw.get('cost_estimate') if raw.get('cost_estimate') is not None else round((in_tok + out_tok) * 1e-6, 6))
-    outcome = str(raw.get('outcome') or 'ok')
-
-    row = conn.execute(
-        """
-        INSERT INTO llm_calls(track, stage, model, session_id, input_tokens, output_tokens, cost_estimate, outcome, proposal_uid, is_shadow)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        RETURNING id
-        """,
-        (track, stage, model, session_id, in_tok, out_tok, cost, outcome, proposal_uid, bool(is_shadow)),
-    ).fetchone()
+    from .pg_experience_store import open_observation_conn
+    with open_observation_conn(conn) as journal:
+        # Receipt before dispatch: a terminated worker or a missing provider reply leaves a visible gap.
+        row = journal.execute("""INSERT INTO llm_calls(track,stage,model,session_id,input_tokens,outcome,proposal_uid,is_shadow,owner_id)
+            VALUES (%s,%s,%s,%s,%s,'awaiting_usage',%s,%s,%s) RETURNING id""",
+            (track, stage, model, session_id, estimated_in, proposal_uid, bool(is_shadow), owner_id or None)).fetchone()
+        try:
+            raw = transport(model, messages, max_output_tokens)
+            text = str(raw.get('text') or '')
+            in_tok = max(0, int(raw.get('input_tokens') if raw.get('input_tokens') is not None else estimated_in))
+            out_tok = max(0, int(raw.get('output_tokens') if raw.get('output_tokens') is not None else estimate_tokens(text)))
+            reported = (raw.get('usage_reported', True) is True and
+                        all(type(raw.get(k)) is int and raw[k] >= 0 for k in ('input_tokens','output_tokens')))
+            cost = float(raw.get('cost_estimate') if raw.get('cost_estimate') is not None else round((in_tok + out_tok) * 1e-6, 6))
+            outcome = str(raw.get('outcome') or 'ok')
+        except BudgetDeferred:
+            journal.execute("UPDATE llm_calls SET outcome='budget_deferred',input_tokens=0 WHERE id=%s", (row[0],))
+            raise
+        except Exception as exc:
+            journal.execute('UPDATE llm_calls SET outcome=%s WHERE id=%s', ('error:'+type(exc).__name__, row[0]))
+            raise LlmTransportError(type(exc).__name__) from None
+        journal.execute('UPDATE llm_calls SET input_tokens=%s,output_tokens=%s,cost_estimate=%s,outcome=%s,usage_reported=%s WHERE id=%s',
+                        (in_tok, out_tok, cost, outcome, reported, row[0]))
     return LlmResult(
         call_id=int(row[0]),
         track=track,

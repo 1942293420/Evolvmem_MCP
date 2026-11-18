@@ -69,12 +69,15 @@ test('unimplemented actions cannot mutate live state or claim success even when 
   }
 });
 
-test('planned evolution pages contain no fabricated outcome rates or enabled write controls', () => {
+test('empty live evolution pages do not offer a previewless write or claim demonstration results', () => {
   const E = client(); E.state.apiMode = 'live';
-  for (const sub of ['metrics', 'habits', 'handbook', 'errors']) {
+  E.state.ownerId = E.state.libraryCtx = 'owner';
+  for (const [sub, empty] of [['metrics',/尚未取得/],['habits',/尚未读到/],
+    ['handbook',/尚未读到项目目录/],['errsig',/尚未|没有|暂无|未取得|未读取/]]) {
     E.state.evoSubtab = sub;
     const html = E.views.evolution();
-    assert.match(html, /待开发|尚未接入/);
+    assert.match(html, empty);
+    assert.doesNotMatch(html, /data-act="hb-confirm"/);
     assert.doesNotMatch(html, /6\.2%|68\.5%|87\.5%|持续下降|已推进/);
     for (const button of html.matchAll(/<button\b[^>]*data-act="(?:promote-cat|publish-handbook|toggle-dormant|habit-confirm)"[^>]*>/g)) {
       assert.match(button[0], /disabled/);

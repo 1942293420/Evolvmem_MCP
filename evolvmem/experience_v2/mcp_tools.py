@@ -7,6 +7,7 @@ import time
 from typing import Any, Sequence
 
 from evolvmem.experience_v2.delivery import HOOK_SURFACES
+from evolvmem.pitfall_hook import EVENT_KEY_RE, SIGNATURE_RE
 from evolvmem.experience_v2.changes_sync import changes_since, recall_pg_experiences
 from evolvmem.experience_v2.gate.dedupe import _encode_text, _resolve_gate_mode, run_l1_dedupe
 from evolvmem.experience_v2.gate.rules import SqliteHistoryEvidenceVerifier, run_l0_gate
@@ -99,6 +100,10 @@ EXPERIENCE_RECALL_SPEC = {
                 "additionalProperties": {"type": "string", "maxLength": 1000}},
             "mode": {"type": "string", "enum": ["hook", "full"]},
             "surface": {"type": "string", "enum": list(HOOK_SURFACES), "description": "Hook delivery entry point; omit for direct MCP calls."},
+            "event_key": {"type": "string", "pattern": "^[0-9a-f]{64}$",
+                          "description": "Instant trigger only. Digest of the native tool call ID; query must be its normalized error fingerprint."},
+            "workspace_key": {"type":"string", "pattern":"^[0-9a-f]{32}$",
+                              "description":"Instant trigger only. Existing device/workspace fingerprint for a verified project lookup."},
             "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 1800},
             "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "workstream_id": {"type": "string", "maxLength": 128,
@@ -116,6 +121,15 @@ def valid_experience_recall_args(args):
     if not isinstance(args.get("session_id"), str) or not args["session_id"].strip():
         return False
     if "surface" in args and (args.get("mode") != "hook" or args["surface"] not in HOOK_SURFACES):
+        return False
+    if args.get("surface") == "instant-trigger":
+        if (not isinstance(args.get("event_key"), str) or not EVENT_KEY_RE.fullmatch(args["event_key"])
+                or not isinstance(args.get("query"), str) or not SIGNATURE_RE.fullmatch(args["query"])):
+            return False
+        if "workspace_key" in args and (not isinstance(args["workspace_key"], str)
+                or len(args["workspace_key"]) != 32 or any(c not in "0123456789abcdef" for c in args["workspace_key"])):
+            return False
+    elif "event_key" in args or "workspace_key" in args:
         return False
     query = args["query"]
     if (not isinstance(query, str) or not query.strip() or len(query) > 4000
@@ -288,6 +302,13 @@ def call_pg_experience_recall(
         return {'error': 'invalid_arguments'}
     try:
         with open_experience_deadline(settings, role='coordinator', deadline=until) as conn:
+            if args.get('surface') == 'instant-trigger':
+                from evolvmem.experience_v2.pitfall_trigger import recall_pitfall
+                return recall_pitfall(conn, owner_id=owner_id, authorized_owner_ids=authorized_owner_ids,
+                    signature=args['query'], event_key=args['event_key'], session_id=session_id,
+                    project=args.get('project', ''), constraints=args.get('constraints', {}),
+                    agent_client=attribution.client if attribution else '', model=attribution.model if attribution else '',
+                    deadline=until)
             return recall_pg_experiences(
                 conn, owner_id=owner_id, query=args.get('query'),
                 project=str(args.get('project') or ''), constraints=args.get('constraints'),

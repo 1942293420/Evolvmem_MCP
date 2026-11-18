@@ -21,6 +21,7 @@ const output=process.env.EVOLVMEM_SCREENSHOTS||'/tmp/evolvmem-console-screenshot
   assert.deepEqual(await page.locator('.main-nav a').evaluateAll(links=>links.map(a=>a.dataset.nav)),
     ['libraries','sync','evolution','experiences','review-inbox','history','skills','users','principles']);
   await go('#principles');await page.getByRole('heading',{name:'候选经验怎样审阅'}).waitFor();
+  for(const name of ['常驻手册怎样发布','工具报错时怎样提醒','效果面板的数字从哪里来']) await page.getByRole('heading',{name}).waitFor();
   await page.getByText('候选经验怎样审阅').scrollIntoViewIfNeeded();await shot('00-review-principles');await go('#history');
   assert.equal(await page.locator('script[src*="extraction"],script[src*="galaxy"],script[src*="organization"]').count(),0);
   for(const old of ['/api/projects','/api/memories','/api/knowledge/organization','/api/history-candidate/projects'])assert.equal((await json(old)).status,410,old);

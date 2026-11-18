@@ -19,7 +19,7 @@
   }
 
   function viewKey() { return E.state.libraryCtx + ":" + (E.state.libraryEpoch || 0); }
-  let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0;
+  let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0, evolutionEpoch = 0;
   function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
   function historyDateQuery(){return {date_from:E.state.histDateFrom || "",date_to:E.state.histDateTo || ""};}
   function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
@@ -294,6 +294,7 @@
     },
 
     async loadReviewGuidance(uid) {
+      if (typeof uid !== "string" || !uid) return;
       const ctx=requestContext(), p=E.state.proposals.find(x=>x.uid===uid);
       if (!p || p.guidance || !E.canWrite()) return;
       const res=await req("GET","/review-inbox/guidance"+qs({proposal_uid:uid}));
@@ -492,10 +493,14 @@
     async loadEvolutionAndSkills() {
       const requestScope=requestContext();
       if (E.state.apiMode !== "live") return;
+      const epoch = ++evolutionEpoch;
+      const valid = () => currentRequest(requestScope) && epoch === evolutionEpoch;
       const s = E.state;
       const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
-      const res = await req("GET", "/evolution-and-skills" + qs({ owner_id: oid }));
-      if(!currentRequest(requestScope))return null;
+      const effects = s.ownerId && !oid && s.route === "evolution" && s.evoSubtab === "metrics";
+      const pitfalls = s.ownerId && !oid && s.route === "evolution" && s.evoSubtab === "errsig";
+      const res = await req("GET", "/evolution-and-skills" + qs({ owner_id: oid, include_effects: effects ? 1 : undefined, include_pitfalls: pitfalls ? 1 : undefined }), undefined, valid);
+      if(!valid())return null;
       if (res.status === 200 && res.data.ok) {
         s.liveEvolution = res.data;
         const cat = res.data.skills_catalog || {};
@@ -517,9 +522,51 @@
         return true;
       }
       s.liveEvolution = null;
+      if (effects && res.status === 503 && String(res.data.error || '').startsWith('pg_')) {
+        s.apiError = '暂时无法读取 PostgreSQL 中的个人效果指标（' + res.data.error + '）。请重新加载。';
+        E.renderAll();
+      }
       return false;
     },
 
+    async setGateControl(action, revision) {
+      const scope = requestContext(), s = E.state;
+      if (s.apiMode !== 'live' || !E.canWrite() || !s.ownerId || s.ownerId !== s.libraryCtx || s.gateControlPending) return;
+      const data = s.liveEvolution?.effects?.gate_control;
+      if (!data || revision !== data.revision || (action === 'force_review') === data.force_review) return;
+      const pending = {};
+      s.gateControlPending = pending;
+      E.renderAll();
+      try {
+        const payload = {action, expected_revision:revision, owner_id:s.ownerId};
+        if (action === 'resume') payload.confirm_resume = true;
+        const result = await req("POST", "/evolution/gate-control", payload);
+        if (!currentRequest(scope)) return;
+        const desired = action === 'force_review';
+        const receipt = result.data.gate_control;
+        const acknowledged = result.status === 200 && result.data.ok && result.data.owner_id === s.ownerId &&
+          receipt?.force_review === desired;
+        const fresh = await this.loadEvolutionAndSkills();
+        if (!currentRequest(scope)) return;
+        const readback = fresh && s.liveEvolution?.effects?.gate_control;
+        const verified = acknowledged && readback?.force_review === desired && readback.revision === receipt.revision;
+        let message = '更改未获确认，请核对当前状态。';
+        if (verified) message = desired ? '已强制人工审核。' : '已恢复评估，各组从人工档开始。';
+        else if (acknowledged) message = readback ? '更改已记录，当前设置又有变更。' : '更改已记录，当前状态读取失败。';
+        else if (result.status === 409) message = '设置已有变更，请核对当前状态。';
+        E.toast(message, verified ? 'info' : 'warn');
+      } finally {
+        if (s.gateControlPending === pending) s.gateControlPending = null;
+        if (currentRequest(scope)) E.renderAll();
+      }
+    },
+
+    handbookPreview(params, valid) {
+      return req("GET", "/handbook/preview" + qs(params), undefined, valid, {preserveOnError:true});
+    },
+    handbookPublish(params, valid) {
+      return req("POST", "/handbook/publish", params, valid);
+    },
     async loadControl() {
       const requestScope=requestContext();
       if (E.state.apiMode !== "live") return;

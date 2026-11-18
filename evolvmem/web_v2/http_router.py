@@ -6,6 +6,9 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
+from evolvmem.web_v2.api_handbook import handbook_request
+
+from evolvmem.web_v2.api_effects import get_effects, post_gate_control
 from evolvmem.web_v2.api_experiences import (
     get_experience_trace,
     list_delivery_records,
@@ -126,6 +129,14 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
         return int(out.pop('http_status', 200)), out
     if method == 'GET' and rel == '/evolution-and-skills':
         return 200, get_evolution_and_skills(console, session, params)
+    if method == 'GET' and rel == '/evolution/metrics':
+        return 200, get_effects(console, session, params)
+    if method == 'POST' and rel == '/evolution/gate-control':
+        return 200, post_gate_control(console, session, params)
+    if method == 'GET' and rel == '/handbook/preview':
+        return 200, handbook_request(console, session, params)
+    if method == 'POST' and rel == '/handbook/publish':
+        return 200, handbook_request(console, session, params, publish=True)
     if method == 'GET' and rel == '/control':
         return 200, get_control(console, policy, session, params)
     if method == 'POST' and rel == '/control/action':

@@ -36,6 +36,19 @@
     <h3>候选入库的人工审核比例</h3><p>每个用户按新会话、历史回填以及四类经验分成八组。系统把明确的入库建议与你在审阅箱的决定逐条比较。累计可比样本达到 20 条、累计一致率达到 80%、最近 20 条达到 75%，该组可升为部分自动。达到 50 条、90%、85% 后可再升为自动处理。跌破当前档位门槛就退回人工审核。</p>
     <p>部分自动可放行高置信的新经验或合并高度相似的证据，两种自动档都保留约十分之一的人工抽查。进化工坊的「按类别自动晋升与回退」列出各组样本、档位和变更原因。</p>
     <p>在进化工坊打开「查看曝光与采用记录」，可逐次核对采用情况和效果，点击问题标题可阅读经验库原文。</p>
+    <h3>常驻手册怎样发布</h3>
+    <div class="diagram-flow" role="img" aria-label="按本人项目筛选来源、预览变更、由本人确认发布">
+      <div class="diagram-node"><strong>选取来源</strong><small>本项目已生效的个人习惯，以及在不同会话反复验证成功的经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>核对草稿和差异</strong><small>预览受管段的增删及来源，最多 1,500 tokens</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>本人确认发布</strong><small>写入所选 Linux 项目的 AGENTS.md 或 CLAUDE.md，保留手写内容，记录发布版本</small></div></div>
+    <h3>工具报错时怎样提醒</h3>
+    <div class="diagram-flow" role="img" aria-label="核对工具失败、按报错和适用条件匹配、最多发送一条">
+      <div class="diagram-node"><strong>核实失败</strong><small>从一次工具调用取得失败证据，提取可识别的错误特征</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>筛选避坑经验</strong><small>核对阅读权限、项目、环境和同一错误特征</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>最多提醒一条</strong><small>匹配充分才发出，实际交付后按回执记录曝光</small></div></div>
+    <h3>效果面板的数字从哪里来</h3>
+    <p>进化工坊按新会话、历史回填分别统计最近 30 天的数据。展开指标可核对数据库来源、分子、分母和时间范围。展示内容包括重复纠正率、重复踩坑率、注入使用率、单条入库的 token 成本和模型通过率。</p>
+    <p>本人可以把全部类别切到人工审核。恢复按规则评估后，从人工档重新累计晋升所需的新增样本。</p>
     <h3>桌面会话如何保存</h3><p>Codex 和 DSH 在聊天时先保存本机原文，后台定时检查并上传，不必关闭会话。断网时保留待传内容，恢复后继续。归档回执确认服务器已收到该版本。MCP 按项目定位聊天后，可以从末尾读原文或分页向后读。原文页的索引版本与归档版本相同时，才能确认读到该次上传。</p>
     <div class="diagram-flow" role="img" aria-label="桌面聊天先落盘，本机加密保存待传内容，后台上传并核对完整归档回执，再按需整理项目历史；自动整理暂停不影响原文上传">
       <div class="diagram-node"><strong>聊天落盘</strong><small>Codex / DSH 原生会话</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

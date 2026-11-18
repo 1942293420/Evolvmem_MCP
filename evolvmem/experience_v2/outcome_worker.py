@@ -163,7 +163,7 @@ def start_worker(settings, capture):
                 except Exception as exc:
                     LOG.warning('Experience confidence retry (%s)',type(exc).__name__)
                     next_confidence = time.monotonic() + 30
-            if category_policy.enabled() and not stop.is_set() and time.monotonic() >= next_calibration:
+            if not stop.is_set() and time.monotonic() >= next_calibration:
                 try:
                     checked, changed = category_policy.refresh_library(settings(), stop)
                     if next_calibration == 0 or changed:

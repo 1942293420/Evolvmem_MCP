@@ -182,6 +182,28 @@ class UnifiedMcpHost:
         except Exception:
             return [user_id], "acl_unavailable_self_only"
 
+    def _pitfall_workspace_project(self, user_id, workspace_key, deadline):
+        from evolvmem.experience_v2.deadline_pg import connect_with_deadline
+        until = min(deadline - .25, time.monotonic() + .2)
+        try:
+            cfg = self.pg_config
+            cfg.validate_non_prod_target()
+            dsn = cfg.dsn_for_role(cfg.resolve_user_history_db(user_id), role_kind="reader")
+            with connect_with_deadline(dsn, deadline=until) as conn:
+                rows = conn.execute("""WITH bindings AS (
+                    SELECT project FROM em_runtime.context_project_workspace_bindings
+                    WHERE workspace_fingerprint=%s AND state='active'
+                    UNION
+                    SELECT f.project FROM em_runtime.continuity_focus f
+                    JOIN em_runtime.continuity_workstreams w ON w.id=f.workstream_id AND w.project=f.project
+                    WHERE f.workspace_fingerprint=%s AND w.workspace_fingerprint=f.workspace_fingerprint AND w.status='open')
+                    SELECT project FROM bindings b WHERE btrim(b.project) <> '' AND NOT EXISTS (
+                    SELECT 1 FROM em_history.management_trash t WHERE t.kind='project'
+                    AND COALESCE(NULLIF(t.project,''),t.key)=b.project) LIMIT 2""", (workspace_key,workspace_key)).fetchall()
+            return rows[0][0] if len(rows) == 1 else ""
+        except (TimeoutError, psycopg.Error, ValueError):
+            return ""
+
     def _resolve_user_id(self, identity: RequestIdentity, *, deadline=None) -> str:
         if deadline is not None:
             try:
@@ -273,6 +295,8 @@ class UnifiedMcpHost:
             attr = resolve_mcp_client_info(None, actor=user_id, default_client="unified-mcp")
             until = deadline if deadline is not None else time.monotonic() + min(timeout_ms, 1800)/1000
             owners, acl_reason = self._experience_owners(user_id, until)
+            if args.get("surface") == "instant-trigger" and not args.get("project") and args.get("workspace_key"):
+                args = {**args, "project":self._pitfall_workspace_project(user_id, args["workspace_key"], until)}
             res = exp_v2_mcp.call_pg_experience_recall(args, owner_id=user_id, attribution=attr,
                 settings=exp_settings, deadline=until, authorized_owner_ids=owners)
             if acl_reason and isinstance(res, dict):
