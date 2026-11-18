@@ -31,6 +31,9 @@ def test_wheel_includes_nested_redesign_page(tmp_path):
         assert asset_v2 in built.namelist(), "production fact views must be packaged"
         assert built.read(asset_v2) == (root / asset_v2).read_bytes()
 
+        gates = "evolvmem/web_static/v2/js/review-gates.js"
+        assert built.read(gates) == (root / gates).read_bytes()
+
         picker = "evolvmem/web_static/v2/js/history-project-picker.js"
         assert picker in built.namelist()
         assert built.read(picker) == (root / picker).read_bytes()

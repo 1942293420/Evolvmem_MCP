@@ -214,7 +214,7 @@ def test_review_inbox_http_routes_auth_csrf_and_fail_closed(pg_exp_schema, tmp_p
         # Static assets & HTML shell include review inbox
         s_js, body_js = _http(port, '/review-inbox.js')
         s_css, _ = _http(port, '/review-inbox.css')
-        s_html, body_html = _http(port, '/')
+        s_html, body_html = _http(port, '/v1')
         assert s_js == 200 and 'review-inbox' in body_js
         assert s_css == 200
         assert s_html == 200 and 'review-inbox.js' in body_html

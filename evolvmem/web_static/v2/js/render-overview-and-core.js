@@ -212,6 +212,7 @@
     const evalNum = curStats.evaluable_total != null ? curStats.evaluable_total : curStats.total;
     const rate = evalNum ? ((agreedNum / evalNum) * 100).toFixed(1) + "%" : "尚无可评估样本";
     const hideGate = sel && s.shadowMode && sel.status === "pending";
+    const blindTest = sel && !hideGate && E.reviewGates.lastStep(sel.gateChain, d => d.layer === "L2a" || d.layer === "L2b");
     const isEdit = sel && s.editingUid === sel.uid;
 
     return `
@@ -255,7 +256,7 @@
             ${list.length === 0 ? `<div style="padding:28px" class="muted">当前队列暂无条目。</div>` : list.map(function (p) {
               const checked = s.selectedProposalUids.indexOf(p.uid) >= 0;
               const isAct = sel && p.uid === sel.uid;
-              const stTag = p.status === "approved" ? '<span class="badge badge-ok">已入库</span>'
+              const stTag = p.status === "approved" ? '<span class="badge badge-ok">已采纳</span>'
                 : p.status === "rejected" ? '<span class="badge badge-danger">已驳回</span>'
                 : '<span class="badge badge-warn">待审阅</span>';
               return `<div class="list-entry review-item ${isAct ? "active" : ""}">
@@ -281,20 +282,12 @@
               <div class="tag-row">
                 <span class="badge badge-brand">${esc(sel.category)}</span>
                 <span class="badge">${esc(E.KIND_ZH[sel.kind] || sel.kind)}</span>
-                ${sel.status === "approved" ? `<span class="badge badge-ok">已签发入库</span>`
-                  : sel.status === "rejected" ? `<span class="badge badge-danger">已驳回 · ${esc(sel.rejectReason)}</span>`
-                  : `<span class="badge badge-warn">等待人工裁决</span>`}
+                <span class="badge ${sel.status === "approved" ? "badge-ok" : sel.status === "rejected" ? "badge-danger" : "badge-warn"}">${esc(E.reviewGates.outcome(sel))}</span>
               </div>
               <span class="muted" style="font-size:13px">${sel.track === "live" ? "新会话增量提炼" : "旧聊天夜间回填"}</span>
             </div>
 
-            ${sel.l0Warnings.length ? `<div class="banner banner-danger">质量守卫告警：该条目存在过程性流水账风险或原文证据不可回查，建议仔细核实或驳回。</div>` : ""}
-
-            ${hideGate
-              ? `<div class="banner banner-info"><span>🔒 <b>盲审保护已开启：</b>为防止先入为主，系统自动评估结论将在您点击「通过」或「驳回」后揭晓。</span></div>`
-              : `<div class="banner ${sel.gateVerdict === "pass" ? "badge-ok" : "banner-danger"}" style="border-width:1px">
-                  <span>系统质量闸门评估：<b>${sel.gateVerdict === "pass" ? "建议保留入库" : "建议拦截拒绝"}</b>（置信度 ${(sel.confidence * 100).toFixed(0)}%）</span>
-                </div>`}
+            ${E.reviewGates.recommendation(sel, hideGate, true)}
 
             ${isEdit ? `
               <div style="display:flex;flex-direction:column;gap:12px">
@@ -321,11 +314,11 @@
               </div>
               ${sel.misbelief ? `<div class="prose-section"><h3>常见认知误区</h3><p class="prose-body secondary">${esc(sel.misbelief)}</p></div>` : ""}
               <div class="tag-row"><span class="muted" style="font-size:13px">适用范围：</span>${E.scopeTags(sel.scope)}</div>
-              ${!hideGate && sel.gateChain && sel.gateChain.some(function (d) { return d && (d.layer === "L2a" || d.layer === "L2b"); }) && E.renderL2BlindComparison ? E.renderL2BlindComparison({
+              ${blindTest && E.renderL2BlindComparison ? E.renderL2BlindComparison({
                 chain: sel.gateChain,
-                finalLayer: "L2b",
-                isRejected: sel.gateVerdict === "reject",
-                reasonCode: sel.gateLayer,
+                finalLayer: blindTest.layer,
+                isRejected: blindTest.verdict === "reject",
+                reasonCode: blindTest.reason_code,
                 problem: sel.problem,
                 solution: sel.solution,
                 reusable: sel.reusable,
@@ -355,11 +348,7 @@
             ` : ""}
 
             <div class="l3-bar">
-              <span class="muted" style="font-size:13px">需要核对原始会话或闸门底层日志？</span>
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <button type="button" class="btn btn-sm" data-act="open-evidence" data-uid="${esc(sel.uid)}">📄 查看原文对话证据 (L3)</button>
-                <button type="button" class="btn btn-sm" data-act="open-prop-meta" data-uid="${esc(sel.uid)}">🔬 查看闸门与技术明细 (L3)</button>
-              </div>
+              <button type="button" class="btn btn-sm" data-act="open-evidence" data-uid="${esc(sel.uid)}">查看原始对话证据</button>
             </div>
           `}
         </section>

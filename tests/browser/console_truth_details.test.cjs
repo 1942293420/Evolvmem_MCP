@@ -20,7 +20,7 @@ function setup(protocol = 'http:') {
     openDrawer:(title,body,sub)=>{drawer={title,body,sub};},matchPostToolUse:()=>({sig:'fake',note:null})
   };
   const context = vm.createContext({EvolvMemV2:E,location:{protocol},console});
-  for (const file of ['history-time.js','history-content.js','render-pipeline-and-history.js','l3-drawers.js','render-interceptions.js']) vm.runInContext(fs.readFileSync(path.join(jsRoot,file),'utf8'),context,{filename:file});
+  for (const file of ['history-time.js','history-content.js','render-pipeline-and-history.js','review-gates.js','l3-drawers.js','render-interceptions.js']) vm.runInContext(fs.readFileSync(path.join(jsRoot,file),'utf8'),context,{filename:file});
   return {E,context,drawer:()=>drawer};
 }
 
@@ -108,6 +108,27 @@ test('HTTP experience trace preserves actual gate evidence without inventing mis
 });
 
 function deferred() { let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject}; }
+
+test('review explains only an evidenced automatic result and preserves separate human outcomes', () => {
+  const {E} = setup();
+  const G = E.reviewGates;
+  const l0 = {layer:'L0',verdict:'reject',reason_code:'task_log',judge_model:'rule-l0',confidence:1,
+    meta:{task_log_trigger:{field:'solution',prefix:'查看了',basis:'original_text'}}};
+  const proposal = {gateVerdict:'reject',gateReason:'task_log',confidence:1,status:'approved',op:'update',
+    review:{user_verdict:'edit_accept'},gateChain:[l0,{layer:'L4',verdict:'pass',confidence:1}]};
+  assert.match(G.recommendation(proposal,false,false), /「解决办法」以「查看了」开头/);
+  assert.match(G.outcome(proposal), /人工修改后采纳.*经验已更新/);
+  assert.doesNotMatch(G.recommendation(proposal,true,false), /查看了|建议不入库|1\.0/);
+  const merge = {layer:'L1',verdict:'merge',reason_code:'duplicate',detail:'实际命中的已有经验 <A>',confidence:0.91};
+  const html = G.recommendation({gateVerdict:'merge',gateReason:'duplicate',confidence:0.91,gateChain:[merge]},false,false);
+  assert.match(html,/建议合并到已有经验/);assert.match(html,/&lt;A&gt;/);
+  assert.doesNotMatch(html,/建议不入库|<A>/);
+  const unknown = G.recommendation({gateChain:[l0],confidence:null},false,false);
+  assert.match(unknown,/尚无系统建议/);assert.doesNotMatch(unknown,/0%|拒绝|查看了/);
+  assert.doesNotMatch(G.recommendation({...proposal,gateChain:[]},false,false),/固定规则|查看了|L2b/);
+  assert.doesNotMatch(G.recommendation({...proposal,confidence:0},false,false),/固定规则|查看了/);
+  assert.match(G.renderStages([], {proposal:{status:'rejected',review:{user_verdict:'reject'}}}),/人工驳回/);
+});
 async function flush() { for(let n=0;n<8;n++) await Promise.resolve(); }
 function asyncDrawerFixture() {
   const f=setup();const body={innerHTML:''};f.context.document={getElementById:id=>id==='drawer-body'?body:null};

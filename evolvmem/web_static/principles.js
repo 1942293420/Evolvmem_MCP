@@ -47,6 +47,11 @@
       <div class="diagram-node"><strong>整理一条经验</strong><small>网页新增或编辑，或在会话中明确要求记住</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>保存和维护</strong><small>正文和向量一同保存；失败保留输入，他人按授权只读</small></div>
     </div>
+    <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="系统建议、人工决定与最终写入">
+      <div class="diagram-node"><strong>系统给建议</strong><small>审阅箱标出有记录的环节和原因。L0 固定规则的 1.0 表示规则已给出结果。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>人工作决定</strong><small>核对候选原文和依据，可采纳、修改后采纳或驳回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>执行写入</strong><small>获准后新增、更新或退役经验。审阅箱分别展示自动建议和人工处理结果。</small></div>
+    </div>
     <h3>查找经验</h3><p>搜索会在获授权的完整经验库中匹配关键词，并由常驻中文模型查找相似问题。先核对适用范围和相似程度，再合并结果；没有合适经验时可以为空。向量服务暂不可用时仍可查关键词。</p>
     <div class="diagram-flow" role="img" aria-label="选择获授权的经验库，输入关键词或问题，合并原文和语义结果，再按分类展示">
       <div class="diagram-node"><strong>确定经验库</strong><small>按用户授权读取当前经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

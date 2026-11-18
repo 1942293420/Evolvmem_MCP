@@ -5,12 +5,22 @@ const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evo
 const output = process.env.EVOLVMEM_SCREENSHOTS || '/tmp/console-truth-browser';
 const me = { ok: true, current_user: { id: 'owner', is_admin: true }, libraries: [{ id: 'owner', display_name: '本人库', can_manage_history: true, can_manage_experience: true }, { id: 'peer', display_name: '授权库', can_read_history: true, can_read_experience: true }], policy: { experience_gate_mode: 'review' } };
 let mode = 'normal', posts = 0;
+const reviewed = {
+  uid: 'reviewed', op: 'create', source_track: 'live', category: '业务经验', kind: 'procedure',
+  problem: '用户要求按仓别同步库存', solution: '先核对仓别映射，再同步对应库存。',
+  reusable_experience: '跨仓同步前要核对仓别映射。', gate_verdict: 'reject', gate_confidence: 1, gate_reason: 'task_log',
+  review: { user_verdict: 'accept' }, gate_chain: [
+    { layer: 'L0', verdict: 'reject', reason_code: 'task_log', confidence: 1, judge_model: 'rule-l0',
+      meta: { task_log_trigger: { field: 'problem', prefix: '用户要求', basis: 'original_text' } } },
+    { layer: 'L4', verdict: 'pass', confidence: 1, judge_model: 'human_review' }
+  ]
+};
 function api(url) {
   if (url.pathname === '/api/auth/me' || url.pathname === '/auth/ops/status') return { central_sso: true, authenticated: true, user_scope: 'fixture-owner', native_status: 'ready', name: '合成验收账号', csrf_token: 'fixture-csrf' };
   if (url.pathname.endsWith('/me')) return mode === 'restricted' ? { ...me, current_user: { id: 'owner', is_admin: false } } : me;
   if (url.pathname.endsWith('/overview')) return { ok: true, metrics: { active_notes: 0, pending_live: 0, pending_backfill: 0 }, recent_events: [] };
   if (url.pathname.endsWith('/experiences')) return { ok: true, items: [], interception_funnel: { layers: {}, total_intercepted: 0, rescued_total: 0 } };
-  if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: ['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
+  if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
   if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, skills_catalog: mode === 'restricted' ? { restricted: true, skills: [] } : { rows: [{ id: 'real-skill', name: 'actual-catalog-entry', description: '真实目录说明', file_count: 3, source: 'fixture' }] } };
   if (url.pathname.endsWith('/pipeline')) return { ok: true, circuits: [], segments: [], llm_usage: [], backfill_cursors: [], backfill_job_stats: [], legacy_cleanups: [] };
   if (url.pathname.endsWith('/control')) return { ok: true, users: [], grants: [], model_reputation: [] };
@@ -71,6 +81,33 @@ const server = http.createServer((req, res) => {
     assert.equal(await proposal.evaluate(el => el === document.activeElement), true);
     await page.locator('.prop-check[data-uid="first"]').check();
     assert.equal(await page.evaluate(() => EvolvMemV2.state.selectedProposalUid), 'second');
+    await page.getByRole('button', {name: '查看各环节'}).click();
+    const dialog = page.locator('.drawer[role="dialog"]');
+    await dialog.getByText('基础规则检查', {exact:false}).first().waitFor();
+    assert.equal(await dialog.locator('.gate-step .badge').allTextContents().then(labels => labels.every(x => x === '盲审中')), true);
+    assert.doesNotMatch(await dialog.innerText(), /rule-l0|建议不入库|1\.0/);
+    await page.keyboard.press('Escape');
+    await page.locator('[data-act="select-proposal"][data-uid="reviewed"]').click();
+    await page.getByText('人工已采纳 · 已入库', {exact:true}).waitFor();
+    const summary = page.getByRole('region', {name: '系统建议'});
+    assert.match(await summary.innerText(), /建议不入库[\s\S]*L0[\s\S]*「问题与触发场景」以「用户要求」开头/);
+    assert.match(await summary.innerText(), /固定规则[\s\S]*1\.0/);
+    await page.locator('#drawer-backdrop').waitFor({state:'hidden'});
+    await page.screenshot({path:path.join(output,'06-review-reason.png'),animations:'disabled'});
+    await page.getByRole('button', {name:'查看各环节'}).click();
+    assert.equal(await dialog.locator('.gate-step').count(),10);
+    assert.equal(await dialog.locator('[data-gate="L0"] .badge').innerText(),'建议不入库');
+    assert.equal(await dialog.locator('[data-gate="L4"] .badge').innerText(),'人工通过');
+    assert.equal(await dialog.locator('[data-gate="L2b"] .badge').innerText(),'未记录');
+    assert.equal(await dialog.locator('[data-gate="Writer"] .badge').innerText(),'未记录');
+    await page.screenshot({path:path.join(output,'07-review-stages.png'),animations:'disabled'});
+    await page.setViewportSize({width:390,height:844});
+    assert.equal(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1),true);
+    await dialog.getByText('技术信息', {exact:true}).click();
+    await dialog.getByText('提议编号', {exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({width:1440,height:1000});
+    checks.push('rule score, original field, manual outcome, missing L2b and blind results are shown correctly');
     await page.locator('#ctx-lib-sel').selectOption('peer');
     await page.getByText('审阅队列只在本人库开放。', { exact: false }).waitFor({ timeout: 5000 });
     assert.equal(await page.locator('.prop-check').count(), 0);

@@ -92,8 +92,8 @@
       problem: p.problem, solution: p.solution, reusable: p.reusable_experience || "",
       misbelief: p.misbelief || "", scope: p.scope || {},
       evidence: { ref: ev.ref || "", event: 0, snippet: ev.quote || "" },
-      gateVerdict: p.gate_verdict, gateLayer: p.gate_reason || "",
-      confidence: p.gate_confidence != null ? p.gate_confidence : 0,
+      op: p.op, gateVerdict: p.gate_verdict, gateReason: p.gate_reason || "",
+      confidence: p.gate_confidence ?? null,
       gateChain: p.gate_chain || null, review: p.review || null,
       l0Warnings: [], status: p.review ? (p.review.user_verdict === "reject" ? "rejected" : "approved") : "pending",
       rejectReason: p.review ? p.review.user_reason : null

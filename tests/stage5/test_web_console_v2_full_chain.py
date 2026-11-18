@@ -332,6 +332,38 @@ def v2_live_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         )
 
 
+def test_historical_l0_explains_the_original_text_after_review(v2_live_server: dict) -> None:
+    port = v2_live_server['port']
+    uid = v2_live_server['seeds']['prop_live_pending']
+    args = {'options': f"-c search_path={v2_live_server['schema']},public"}
+    with psycopg.connect(v2_live_server['dsn'], **args) as conn:
+        conn.execute("UPDATE experience_proposals SET problem = '用户要求核对分仓规则' WHERE uid = %s", (uid,))
+        conn.execute(
+            """UPDATE proposal_decisions SET layer = 'L0', verdict = 'reject', reason_code = 'task_log',
+               confidence = 1, judge_model = 'rule-l0', meta_json = '{}'::jsonb WHERE proposal_uid = %s""", (uid,),
+        )
+
+    def read_item():
+        status, _, raw = _http_req(port, 'GET', '/api/console-v2/review-inbox?include_decided=1', cookie='tok-owner-v2')
+        assert status == 200
+        return next(p for p in json.loads(raw)['items'] if p['uid'] == uid)
+
+    assert read_item()['gate_chain'] is None
+    status, _, _ = _http_req(port, 'POST', '/api/console-v2/review-inbox/decide',
+                             cookie='tok-owner-v2', csrf=OWNER_CSRF,
+                             body={'proposal_uid': uid, 'user_verdict': 'edit_accept',
+                                   'edited_payload': {'problem': '怎样核对分仓规则'}})
+    assert status == 200
+    item = read_item()
+    assert (item['gate_verdict'], item['gate_confidence'], item['review']['user_verdict']) == ('reject', 1, 'edit_accept')
+    assert [s['layer'] for s in item['gate_chain']] == ['L0', 'L4']
+    assert item['gate_chain'][0]['meta']['task_log_trigger'] == {
+        'field': 'problem', 'prefix': '用户要求', 'basis': 'original_text',
+    }
+    with psycopg.connect(v2_live_server['dsn'], **args) as conn:
+        assert conn.execute("SELECT meta_json FROM proposal_decisions WHERE proposal_uid = %s AND layer = 'L0'", (uid,)).fetchone()[0] == {}
+
+
 def test_web_console_v2_static_api_interceptions_rescue_shadow_and_acl(v2_live_server: dict) -> None:
     port = v2_live_server['port']
     seeds = v2_live_server['seeds']
@@ -345,7 +377,7 @@ def test_web_console_v2_static_api_interceptions_rescue_shadow_and_acl(v2_live_s
     for static_path in ('/', '/v2'):
         st, hdrs, raw = _http_req(port, 'GET', static_path, cookie='tok-owner-v2')
         html = raw.decode('utf-8')
-        assert st == 200 and '<base href="/v2/">' in html and 'EvolvMem Neural Matrix' in html
+        assert st == 200 and '<base href="/v2/">' in html and '<script src="./js/review-gates.js">' in html
         assert hdrs.get('cache-control') == 'no-store' and hdrs.get('x-content-type-options') == 'nosniff'
 
     st_v1, _, raw_v1 = _http_req(port, 'GET', '/v1', cookie='tok-owner-v2')

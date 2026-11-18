@@ -7,7 +7,6 @@
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   };
 
-  const GATE_STAGES = ["Moments", "Extract", "Quota", "L0", "L1", "L2a", "L2b", "L3", "L4", "Writer"];
   let requestEpoch = 0;
 
   function byId(id) {
@@ -56,67 +55,6 @@
     const m = Math.floor((n % 3600) / 60);
     const s = n % 60;
     return h + "h " + m + "m " + s + "s";
-  }
-
-  function renderGateStepper(chain, finalLayer, isRescued) {
-    const byLayer = {};
-    (chain || []).forEach(function (step) {
-      if (step && step.layer) byLayer[step.layer] = step;
-    });
-    const hitIdx = GATE_STAGES.indexOf(finalLayer);
-    return `
-      <div class="prose-section"><h3>全链路门控步进链 (Gate Stepper)</h3></div>
-      <div class="gate-stepper">
-        ${GATE_STAGES.map(function (st, idx) {
-          const step = byLayer[st];
-          let cls = "skip";
-          let label = E.isProduction() ? "未记录" : "未触达";
-          let detail = "";
-          if (step) {
-            const v = String(step.verdict || "").toLowerCase();
-            if (v === "pass" || v === "accept" || v === "write" || v === "rescued") {
-              cls = "pass";
-              label = "通过";
-            } else if (v === "merge" || v === "downgrade" || v === "trial" || v === "shadow" || v === "warn") {
-              cls = "warn";
-              label = step.verdict;
-            } else {
-              cls = "fail";
-              label = step.verdict || "拦截";
-            }
-            detail = [step.reason_code, step.judge_model, step.latency_ms != null ? step.latency_ms + "ms" : ""]
-              .filter(Boolean).join(" · ");
-            const stepMeta = (step.meta && typeof step.meta === "object") ? step.meta : {};
-            const predPreview = (st === "L2a" || st === "L2b") && stepMeta.model_prediction
-              ? String(stepMeta.model_prediction) : "";
-            return `<div class="gate-step ${cls}">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                <strong>${esc(st)}</strong>
-                <span class="badge ${cls === "pass" ? "badge-ok" : cls === "fail" ? "badge-danger" : cls === "warn" ? "badge-warn" : ""}">${esc(label)}</span>
-              </div>
-              ${detail ? `<div class="muted mono" style="font-size:11.5px;margin-top:4px">${esc(detail)}</div>` : ""}
-              ${step.detail ? `<div class="secondary" style="font-size:12.5px;margin-top:4px">${esc(step.detail)}</div>` : ""}
-              ${predPreview ? `<div class="muted" style="font-size:12px;margin-top:4px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">模型盲猜：${esc(predPreview)}</div>` : ""}
-            </div>`;
-          } else if (finalLayer === st) {
-            cls = (st === "L1" || st === "L3") ? "warn" : "fail";
-            label = "在此拦截";
-          } else if (isRescued && st === "Writer") {
-            cls = "pass";
-            label = "救回入库";
-          } else if (hitIdx > idx && !E.isProduction()) {
-            cls = "pass";
-            label = "已通过";
-          }
-          return `<div class="gate-step ${cls}">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-              <strong>${esc(st)}</strong>
-              <span class="badge ${cls === "pass" ? "badge-ok" : cls === "fail" ? "badge-danger" : cls === "warn" ? "badge-warn" : ""}">${esc(label)}</span>
-            </div>
-            ${detail ? `<div class="muted mono" style="font-size:11.5px;margin-top:4px">${esc(detail)}</div>` : ""}
-          </div>`;
-        }).join("")}
-      </div>`;
   }
 
   function renderLlmCallsTable(calls) {
@@ -195,7 +133,7 @@
         ${kvCell("经验分类/类型", esc(x.category + " / " + x.kind), false)}${kvCell("来源渠道 / 模型", esc(x.origin + " · " + x.model), true)}
         ${kvCell("证据支撑次数", x.evidenceCount == null ? "未返回" : x.evidenceCount + " 次", true)}${kvCell("Beta(α, β) 分布", E.isProduction() ? "效果归因尚未接入" : "(" + x.betaA + ", " + x.betaB + ")", true)}
       </div>
-      ${chain.length ? renderGateStepper(chain, "Writer", rescued) : `<div class="muted" style="font-size:13px">${t._loading ? "正在读取 PG 完整 L0–L4 门控链与历史事件…" : "手动写入或他人只读视角不展示私有提议门控细节。"}</div>`}
+      ${chain.length ? E.reviewGates.renderStages(chain, {rescued}) : `<div class="muted" style="font-size:13px">${t._loading ? "正在读取 PG 完整 L0–L4 门控链与历史事件…" : "手动写入或他人只读视角不展示私有提议门控细节。"}</div>`}
       <div class="prose-section" style="margin-top:10px"><h3>生命周期事件轨迹 (${evs.length})</h3></div>
       ${evs.length ? evs.map(function (ev) {
         const actLabel = ev.action || ev.event_type || "-";
@@ -224,7 +162,7 @@
         <span class="badge">${esc(it.reason_code)}</span>
         <span class="badge">${esc(it.track || "live")}</span>
       </div>
-      ${renderGateStepper(chain, it.layer, !!it.rescued_note_id)}
+      ${E.reviewGates.renderStages(chain, {interceptedAt: it.layer, rescued: !!it.rescued_note_id})}
       <div class="prose-section" style="margin-top:10px"><h3>LLM Token 与调用明细 (${calls.length})</h3>${renderLlmCallsTable(calls)}</div>
       <div class="prose-section" style="margin-top:10px"><h3>完整诊断元数据 (meta_json)</h3><div class="codebox">${esc(JSON.stringify(meta, null, 2))}</div></div>`;
   }
@@ -346,15 +284,14 @@
       const p = s.proposals.find(function (x) { return x.uid === (d.uid || d.id); });
       if (!p) return;
       const blind = s.shadowMode && p.status === "pending";
-      return openD("提议底层元数据与 L0–L4 闸门检验", `
-        <div class="kv-grid">
-          ${kvCell("Proposal UID", esc(p.uid), true)}${kvCell("所属轨道", esc(p.track), true)}
-          ${kvCell("来源 Agent / 模型", esc(p.agent + " · " + p.model), true)}
-          ${kvCell("系统闸门判断", blind ? "🔒 盲审保护中（提交裁决后揭晓）" : esc(p.gateLayer + " · " + (p.confidence * 100).toFixed(0) + "%"), false)}
-        </div>
-        ${!blind && p.gateChain ? renderGateStepper(p.gateChain, p.gateVerdict === "pass" ? "L4" : "L2b", false) : ""}
-        ${p.l0Warnings && p.l0Warnings.length ? `<div class="banner banner-danger">L0 硬规则：${esc(p.l0Warnings.join("；"))}</div>` : ""}
-        <div><div class="muted" style="font-size:12.5px;margin-bottom:4px">scope 约束 JSON：</div><div class="codebox">${esc(JSON.stringify(p.scope || {}, null, 2))}</div></div>`);
+      return openD("这条经验的审阅依据", `
+        ${E.reviewGates.recommendation(p, blind, false)}
+        <p class="gate-human"><strong>人工处理</strong> ${esc(E.reviewGates.outcome(p))}</p>
+        ${E.reviewGates.renderStages(p.gateChain, {blind, proposal: p})}
+        <details class="gate-metadata"><summary>技术信息</summary><div class="kv-grid">
+          ${kvCell("提议编号", esc(p.uid), true)}${kvCell("来源", esc(p.track), true)}
+          ${kvCell("提议客户端 / 模型", esc(p.agent + " · " + p.model), true)}
+        </div><div class="codebox">${esc(JSON.stringify(p.scope || {}, null, 2))}</div></details>`, "经验审阅");
     }
     if (act === "open-agent-l3") {
       const a = s.agents.find(function (x) { return x.agent === d.name; }) || s.agents[0];

@@ -14,6 +14,18 @@ from evolvmem.experience_v2.schema import apply_experience_migrations
 FIXTURE_PATH = Path(__file__).parent / 'fixtures' / 'real_40_anonymized_samples.json'
 
 
+def test_task_log_explanation_uses_the_matching_field_and_literal_prefix():
+    from evolvmem.experience_v2.gate.rules import task_log_trigger
+
+    original = {'problem': '  用户要求同步两座仓库', 'solution': '检查了同步结果', 'reusable_experience': '本次会话已结束'}
+    assert task_log_trigger(original) == {'field': 'problem', 'prefix': '用户要求'}
+    original['problem'] = '按用户要求执行时，要怎样分仓？'
+    assert task_log_trigger(original) == {'field': 'reusable_experience', 'prefix': '本次会话'}
+    original['reusable_experience'] = '按仓编码区分库存'
+    assert task_log_trigger(original) == {'field': 'solution', 'prefix': '检查了'}
+    assert task_log_trigger({}) is None
+
+
 def _make_history_db(db_path: Path) -> Path:
     conn = sqlite3.connect(db_path)
     try:
@@ -186,5 +198,9 @@ def test_l0_rejects_100_percent_task_logs_across_40_anonymized_real_samples(pg_e
         if s['is_task_log']:
             assert verdict['verdict'] == 'reject', f"Task log slipped through L0: {s['sample_id']}"
             assert verdict['reason_code'] == 'task_log'
+            score, meta = conn.execute('SELECT confidence, meta_json FROM proposal_decisions WHERE proposal_uid = %s', (uid,)).fetchone()
+            assert float(score) == 1.0
+            trigger = meta['task_log_trigger']
+            assert s[trigger['field']].strip().startswith(trigger['prefix'])
         else:
             assert verdict['verdict'] == 'pass', f"Valid rule unexpectedly rejected: {s['sample_id']} -> {verdict}"

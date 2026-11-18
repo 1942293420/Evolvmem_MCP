@@ -9,6 +9,7 @@ from evolvmem.experience_v2.gate.review_inbox import (
     ReviewInboxService,
     VALID_TRACKS,
 )
+from evolvmem.experience_v2.gate.rules import task_log_trigger
 from evolvmem.experience_v2.interception_rescue import rescue_intercepted_item
 from evolvmem.experience_v2.interception_store import (
     fetch_proposal_gate_chain,
@@ -202,6 +203,16 @@ def get_review_inbox(console: Any, policy: Any, session: Any, params: dict[str, 
                     scope=(item.get('scope') if isinstance(item.get('scope'), dict) else {}),
                 )
                 item['gate_chain'] = chain['decisions']
+                # Older decisions only stored the reason. Recheck the original
+                # proposal for display, without changing the recorded decision.
+                for step in item['gate_chain']:
+                    if (step['layer'] == 'L0' and step.get('judge_model') == 'rule-l0'
+                            and step.get('reason_code') == 'task_log' and step['verdict'] == 'reject'):
+                        meta = step.get('meta') or {}
+                        if not meta.get('task_log_trigger'):
+                            trigger = task_log_trigger(item)
+                            if trigger:
+                                step['meta'] = {**meta, 'task_log_trigger': {**trigger, 'basis': 'original_text'}}
                 item['llm_calls'] = chain['llm_calls']
                 if rev is not None:
                     item['gate_verdict'] = rev['gate_verdict']

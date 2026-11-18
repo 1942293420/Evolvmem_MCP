@@ -10,7 +10,7 @@ const output=process.env.EVOLVMEM_SCREENSHOTS||'/tmp/evolvmem-console-screenshot
  await context.addCookies([{name:'evolvmem_session',value:process.env.OWNER_COOKIE||'test-owner-cookie',url:base}]);
  const page=await context.newPage(),errors=[],checks=[];page.setDefaultTimeout(12000);page.on('pageerror',e=>errors.push(e.message));
  const shot=async name=>page.screenshot({path:path.join(output,name+'.png'),fullPage:true});
- const go=async suffix=>{await page.goto(base+'/'+suffix);await page.waitForFunction(()=>!document.querySelector('#actor-name')?.textContent.includes('正在'));};
+ const go=async suffix=>{await page.goto(base+'/v1'+suffix);await page.waitForFunction(()=>!document.querySelector('#actor-name')?.textContent.includes('正在'));};
  const json=async url=>page.evaluate(async u=>{const r=await fetch(u,{cache:'no-store'});return {status:r.status,data:await r.json()};},url);
  const root='/api/knowledge-console';
  try{
@@ -18,10 +18,13 @@ const output=process.env.EVOLVMEM_SCREENSHOTS||'/tmp/evolvmem-console-screenshot
   const me=(await json(root+'/me')).data,owner=me.current_user.id,member='kane';
   assert.equal(await page.evaluate(()=>isSecureContext),false,'must test ordinary HTTP');
   assert.equal(await page.evaluate(()=>typeof crypto.randomUUID),'undefined');
-  assert.equal(await page.locator('.main-nav a').count(),6);assert.match(await page.locator('.main-nav').innerText(),/历史.*经验.*用户知识库.*Skill 库.*用户与权限.*工作原理/s);
+  assert.deepEqual(await page.locator('.main-nav a').evaluateAll(links=>links.map(a=>a.dataset.nav)),
+    ['libraries','sync','evolution','experiences','review-inbox','history','skills','users','principles']);
+  await go('#principles');await page.getByRole('heading',{name:'候选经验怎样审阅'}).waitFor();
+  await page.getByText('候选经验怎样审阅').scrollIntoViewIfNeeded();await shot('00-review-principles');await go('#history');
   assert.equal(await page.locator('script[src*="extraction"],script[src*="galaxy"],script[src*="organization"]').count(),0);
   for(const old of ['/api/projects','/api/memories','/api/knowledge/organization','/api/history-candidate/projects'])assert.equal((await json(old)).status,410,old);
-  checks.push('ordinary HTTP, five new entries, legacy scripts and APIs closed');
+  checks.push('ordinary HTTP, navigation and current review diagram; legacy scripts and APIs closed');
   await page.locator('#history-list .history-entry').first().click();await page.waitForFunction(()=>document.querySelector('#history-main')?.textContent.includes('项目摘要'));
   assert.match(await page.locator('#history-main').innerText(),/项目摘要/);await shot('01-history');
   await go('#experiences');await page.waitForSelector('#experience-filters');
@@ -47,7 +50,7 @@ const output=process.env.EVOLVMEM_SCREENSHOTS||'/tmp/evolvmem-console-screenshot
   checks.push('self delete and restore over insecure HTTP with UUID fallback');
   for(const width of [390,768,1024,1440]){await page.setViewportSize({width,height:1000});for(const tab of ['history','experiences','libraries','users','users/grants','principles']){await go('#'+tab);await page.waitForTimeout(120);assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+2),`overflow ${tab} ${width}`);}if(width===390)await shot('06-mobile-principles');if(width===1440)await shot('07-principles');}
   checks.push('six pages at four widths, updated architecture diagram');
-  const memberContext=await browser.newContext({viewport:{width:1200,height:950}});await memberContext.addCookies([{name:'evolvmem_session',value:process.env.MEMBER_COOKIE||'test-member-cookie',url:base}]);const mp=await memberContext.newPage();mp.on('pageerror',e=>errors.push(e.message));await mp.goto(base+'/#history');await mp.waitForSelector('#history-list .history-entry');assert.equal(await mp.locator('#admin-nav').isVisible(),false);assert.equal(await mp.locator('#history-manage').isVisible(),true);
+  const memberContext=await browser.newContext({viewport:{width:1200,height:950}});await memberContext.addCookies([{name:'evolvmem_session',value:process.env.MEMBER_COOKIE||'test-member-cookie',url:base}]);const mp=await memberContext.newPage();mp.on('pageerror',e=>errors.push(e.message));await mp.goto(base+'/v1#history');await mp.waitForSelector('#history-list .history-entry');assert.equal(await mp.locator('#admin-nav').isVisible(),false);assert.equal(await mp.locator('#history-manage').isVisible(),true);
   const deny=await mp.evaluate(async([r,o])=>{const result={};for(const p of ['/users','/grants','/libraries?inspect=1',`/libraries/${o}/history/projects`,`/libraries/${o}/experiences`])result[p]=(await fetch(r+p)).status;return result;},[root,owner]);assert.ok(Object.values(deny).every(s=>s===403),JSON.stringify(deny));await memberContext.close();checks.push('member own history, admin UI hidden, private and inspect APIs denied');
   assert.deepEqual(errors,[]);fs.writeFileSync(path.join(output,'browser-results.json'),JSON.stringify({checks,errors},null,2));console.log(JSON.stringify({checks,errors},null,2));
  }catch(e){await shot('failure');console.error('Completed checks:',checks,'page errors:',errors);throw e;}

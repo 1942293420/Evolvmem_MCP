@@ -157,11 +157,13 @@ def _contains_secret(texts: list[str]) -> bool:
     return False
 
 
-def _is_task_log(problem: str, solution: str, reusable: str) -> bool:
-    for field_val in (problem, reusable, solution):
-        if _TASK_LOG_RE.search(field_val.strip()):
-            return True
-    return False
+def task_log_trigger(proposal: dict[str, Any]) -> dict[str, str] | None:
+    """Return only the rule's first matching field and literal prefix."""
+    for field in ('problem', 'reusable_experience', 'solution'):
+        match = _TASK_LOG_RE.match(str(proposal.get(field) or '').strip())
+        if match:
+            return {'field': field, 'prefix': match.group()}
+    return None
 
 
 def evaluate_l0_fields(
@@ -192,7 +194,7 @@ def evaluate_l0_fields(
     if _contains_secret([problem, solution, reusable, misbelief]):
         return 'reject', 'wrong', '检测到疑似密钥或凭据片段，已拦截'
 
-    if _is_task_log(problem, solution, reusable):
+    if task_log_trigger(proposal):
         return 'reject', 'task_log', '判定为单次会话任务日志而非可复用工程经验'
 
     norm_p = _WS_NORM_RE.sub(' ', problem).strip()
@@ -244,16 +246,12 @@ def run_l0_gate(
         raise ValueError(f'proposal_not_found: {proposal_uid}')
 
     ev = row[6] if not isinstance(row[6], str) else json.loads(row[6])
+    proposal = {
+        'category': row[0], 'kind': row[1], 'problem': row[2], 'solution': row[3],
+        'reusable_experience': row[4], 'misbelief': row[5], 'evidence': ev,
+    }
     verdict, reason_code, detail = evaluate_l0_fields(
-        {
-            'category': row[0],
-            'kind': row[1],
-            'problem': row[2],
-            'solution': row[3],
-            'reusable_experience': row[4],
-            'misbelief': row[5],
-            'evidence': ev,
-        },
+        proposal,
         evidence_verifier=evidence_verifier,
         require_evidence=require_evidence,
     )
@@ -263,6 +261,8 @@ def run_l0_gate(
         'require_evidence': bool(require_evidence),
         'evidence_count': len(ev) if isinstance(ev, list) else 0,
     }
+    if reason_code == 'task_log':
+        l0_meta['task_log_trigger'] = task_log_trigger(proposal)
     decision_id = 'dec-l0-' + uuid.uuid4().hex[:20]
     with conn.transaction():
         conn.execute(

@@ -12,7 +12,7 @@
     const total = m.pending_live == null || m.pending_backfill == null ? null : m.pending_live + m.pending_backfill;
     const flow = [
       ['原文采集与上传', '客户端上传会话原文', 'history'], ['原文归档与阅读', '选择文件夹、关键词和日期 → 分页阅读完整原文 → 核对来源', 'history'],
-      ['候选提炼与门禁', '实时与历史回填分轨处理', 'pipelines'], ['人工审阅', '核对内容与原始证据', 'review-inbox'],
+      ['候选提炼与门禁', '实时与历史回填分轨处理', 'pipelines'], ['人工审阅', '核对系统建议、命中原因和原文，决定是否采纳', 'review-inbox'],
       ['正式经验', '保留有效经验及来源', 'experiences'], ['按需检索', '供后续任务查询与使用', 'experiences']
     ];
     const library = (s.availableLibraries || []).find(function (item) { return item.id === s.libraryCtx; });

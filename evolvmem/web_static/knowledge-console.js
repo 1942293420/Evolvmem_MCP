@@ -20,7 +20,7 @@
   }
   function notice(text,bad=false){const el=$('console-notice');el.hidden=!text;el.textContent=text;el.classList.toggle('error',bad);}
   function heading(title,desc,action=''){return `<header class="page-head"><div><p class="eyebrow">EVOLVMEM / 知识管理</p><h1>${esc(title)}</h1><p class="muted">${esc(desc)}</p></div>${action}</header>`;}
-  function libraryURL(id,kind,inspection=inspect){return `/?user=${encodeURIComponent(id)}${inspection?'&inspect=1':''}#${kind}`;}
+  function libraryURL(id,kind,inspection=inspect){return `${location.pathname}?user=${encodeURIComponent(id)}${inspection?'&inspect=1':''}#${kind}`;}
   function sourceState(lib,kind){return !lib[`can_read_${kind}`]?'未授权':!lib[`${kind==='history'?'history':'experience'}_connected`]?'数据尚未接入':'已接入';}
   function libraryBase(){return `${ROOT}/libraries/${encodeURIComponent(state.owner.id)}`;}
   function ownerAllowed(kind){return Boolean(state.owner?.[`can_read_${kind}`]);}
@@ -404,7 +404,7 @@
         onJumpMemory(raw){
           if(raw&&raw.manualId){
             const catParam=raw.category?`&category=${encodeURIComponent(raw.category)}`:'';
-            location.href=`/?user=${encodeURIComponent(state.me.current_user.id)}${catParam}#experiences/${encodeURIComponent(raw.manualId)}`;
+            location.href=`${location.pathname}?user=${encodeURIComponent(state.me.current_user.id)}${catParam}#experiences/${encodeURIComponent(raw.manualId)}`;
           }else{
             if(raw&&raw.evoId)state.selectedEvoId=raw.evoId;
             location.hash='#evolution';

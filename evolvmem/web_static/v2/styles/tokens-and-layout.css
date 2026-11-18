@@ -559,6 +559,21 @@ tr:last-child td { border-bottom: 0; }
 .gate-step.hit-reject, .gate-step.hit-merge, .gate-step.fail { border-color: var(--danger-border); background: var(--danger-soft); }
 .gate-step.warn { border-color: var(--warn-border); background: var(--warn-soft); }
 .gate-step.hit-pass, .gate-step.pass { border-color: var(--ok-border); }
+.gate-recommendation { padding:14px 16px; border:1px solid var(--line); border-inline-start:3px solid var(--brand); border-radius:10px; background:var(--bg-subtle); }
+.gate-recommendation.caution { border-inline-start-color:var(--warn); }
+.gate-summary-head, .gate-summary-head > div, .gate-row-head { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; }
+.gate-summary-head, .gate-row-head { justify-content:space-between; }
+.gate-summary-head strong { font-size:17px; }
+.gate-kicker, .gate-source, .gate-technical { color:var(--ink-secondary); font-size:12px; }
+.gate-recommendation p, .gate-purpose, .gate-result { margin:4px 0 0; line-height:1.6; overflow-wrap:anywhere; }
+.gate-footnote, .gate-purpose, .gate-legend { color:var(--ink-secondary); font-size:13px; }
+.gate-human { margin:0; display:flex; gap:10px; flex-wrap:wrap; }
+.gate-stages h3, .gate-legend { margin:0 0 6px; }
+.gate-stages .gate-stepper { margin:12px 0 0; padding:0; list-style:none; }
+.gate-row-head strong small { margin-inline-start:4px; font-size:12px; font-weight:500; color:var(--ink-secondary); }
+.gate-purpose { margin:0; }
+.gate-result { font-size:14px; white-space:pre-wrap; }
+.gate-metadata summary { cursor:pointer; padding:8px 0; font-weight:600; }
 .check-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
 .check-item {
   padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg-subtle);
