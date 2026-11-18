@@ -37,9 +37,18 @@ def prepare_projection(conn, op, before, client):
     note = target_note(op, before)
     if note is None:
         return None
-    if op.action not in ('create', 'import_manual', 'update', 'restore', 'reconcile_state', 'rollback', 'reembed'):
+    if op.action == 'wake':
+        current = conn.execute('''SELECT embedding IS NOT NULL AND retrieval_embedding IS NOT NULL
+            AND retrieval_embedding_content_sha256=%s AND (NOT p.required OR retrieval_embedding_contract=p.retrieval_contract_id)
+            FROM experience_notes CROSS JOIN experience_embedding_policy p
+            WHERE id=%s AND owner_id=%s AND p.singleton''', (content_sha256(note),op.note_id,op.owner_id)).fetchone()
+        if current and current[0]:
+            return None
+    if op.action not in ('wake', 'create', 'import_manual', 'update', 'restore', 'reconcile_state', 'rollback', 'reembed'):
         return None
     status = (op.status if op.action in ('create', 'import_manual', 'reconcile_state') else note.get('status', 'active'))
+    if op.action == 'wake':
+        status = 'active'
     deleted = (op.deleted_at if op.action in ('create', 'import_manual') else
                None if op.action == 'restore' else note.get('deleted_at'))
     if op.action != 'reembed' and (status != 'active' or deleted is not None):

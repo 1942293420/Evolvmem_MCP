@@ -37,13 +37,14 @@ def _format_note_row(row: tuple[Any, ...]) -> dict[str, Any]:
         nid, category, kind, problem, solution, reusable, misbelief,
         scope, evidence, status, origin, src_agent, src_model,
         occ, imp, pinned, rev, valid_from, valid_until,
-        last_used, created_at, updated_at,
+        last_used, created_at, updated_at, confidence_a, confidence_b, stability,
     ) = row
     ev_list = jval(evidence, [])
     return {
         'id': nid,
         'category': category,
         'kind': kind or 'pitfall',
+        'confidence_a': confidence_a, 'confidence_b': confidence_b, 'stability': stability,
         'problem': problem,
         'solution': solution,
         'reusable_experience': reusable,
@@ -164,7 +165,7 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
                 limit=limit, offset=offset)
             columns = ('id category kind problem solution reusable_experience misbelief scope evidence '
                        'status origin source_agent source_model occurrence_count importance pinned revision '
-                       'valid_from valid_until last_used_at created_at updated_at').split()
+                       'valid_from valid_until last_used_at created_at updated_at confidence_a confidence_b stability').split()
             items = []
             for note in searched['items']:
                 item = _format_note_row(tuple(note.get(k) for k in columns))
@@ -178,7 +179,7 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
                 SELECT id, category, kind, problem, solution, reusable_experience, misbelief,
                        scope, evidence, status, origin, source_agent, source_model,
                        occurrence_count, importance, pinned, revision, valid_from, valid_until,
-                       last_used_at, created_at, updated_at
+                       last_used_at, created_at, updated_at, confidence_a, confidence_b, stability
                 FROM experience_notes
                 WHERE {where_sql}
                 ORDER BY pinned DESC, updated_at DESC, id ASC
@@ -259,7 +260,7 @@ def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[
             SELECT id, category, kind, problem, solution, reusable_experience, misbelief,
                    scope, evidence, status, origin, source_agent, source_model,
                    occurrence_count, importance, pinned, revision, valid_from, valid_until,
-                   last_used_at, created_at, updated_at
+                   last_used_at, created_at, updated_at, confidence_a, confidence_b, stability
             FROM experience_notes
             WHERE owner_id = %s AND id = %s{extra_filter}
             """,
@@ -352,14 +353,14 @@ def write_experience(console: Any, session: Any, body: dict[str, Any]) -> dict[s
         console, session, body.get('owner_id'), need_experience=True, require_write=True,
     )
     action = str(body.get('action') or '').strip().lower()
-    if action not in ('create', 'update', 'retire', 'delete'):
+    if action not in ('create', 'update', 'retire', 'delete', 'wake', 'sleep'):
         raise V2ApiError('invalid_experience_action', 400)
     req_id = str(body.get('request_id') or f'v2-manual-{uuid.uuid4().hex[:16]}').strip()
     note_id = str(body.get('note_id') or body.get('id') or '').strip() or None
     if action != 'create' and not note_id:
         raise V2ApiError('note_id_required', 400)
     expected_revision = body.get('expected_revision')
-    if action == 'update' and expected_revision is None:
+    if action in ('update', 'wake', 'sleep') and expected_revision is None:
         raise V2ApiError('expected_revision_required', 400)
     if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
         raise V2ApiError('invalid_expected_revision', 400)

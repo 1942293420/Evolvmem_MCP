@@ -37,7 +37,7 @@
 
   E.KIND_ZH = { pitfall: "避坑提示", procedure: "标准做法", decision: "架构决策", env_fact: "环境事实", preference: "工程偏好", habit: "工程习惯" };
   E.ORIGIN_ZH = { manual: "手工录入", legacy: "Stage 4 精华迁入", pipeline: "新会话提炼", backfill: "旧聊天回填", agent: "Agent 提议" };
-  E.STATUS_ZH = { active: "生效中", probation: "试用观察", retired: "已退役", contested: "存在争议", challenger: "试用观察", dormant: "已退役", trash: "已撤销" };
+  E.STATUS_ZH = { active: "生效中", probation: "试用观察", retired: "已退役", contested: "存在争议", challenger: "试用观察", dormant: "已休眠", trash: "已撤销" };
   E.LAYER_META = [
     { key: "all", label: "全部拦截", desc: "全链路未入库或挂起记录" },
     { key: "Moments", label: "Moments 初筛", desc: "0-LLM 片段过滤" },

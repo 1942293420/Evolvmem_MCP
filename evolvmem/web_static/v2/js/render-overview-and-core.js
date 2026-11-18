@@ -446,6 +446,7 @@
           <select id="exp-f-status" ${w ? "" : "disabled"}>
             <option value="active" ${effectiveStatus === "active" ? "selected" : ""}>生效中 (Active)</option>
             ${w ? `<option value="probation" ${effectiveStatus === "probation" ? "selected" : ""}>试用观察 (Probation)</option>
+            <option value="dormant" ${effectiveStatus === "dormant" ? "selected" : ""}>已休眠</option>
             <option value="retired" ${effectiveStatus === "retired" ? "selected" : ""}>已退役 (Retired)</option>
             <option value="all" ${effectiveStatus === "all" ? "selected" : ""}>全部状态</option>` : ""}
           </select>
@@ -482,12 +483,19 @@
                 <span class="badge ${sel.status === "active" ? "badge-ok" : sel.status === "probation" ? "badge-warn" : ""}">${esc(E.STATUS_ZH[sel.status] || sel.status)}</span>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
+              ${w && s.apiMode === 'live' && ['active','dormant'].includes(sel.status)
+                ? '<button type="button" class="btn btn-sm" data-act="change-recommendation" data-id="'+esc(sel.id)+'" data-rev="'+esc(sel.revision)+'" data-target="'+(sel.status==='active'?'sleep':'wake')+'">'+(sel.status==='active'?'暂停主动推荐':'唤醒经验')+'</button>' : ''}
               ${E.canEditManualExperience && E.canEditManualExperience(sel) ? `<button type="button" class="btn btn-primary btn-sm" data-act="edit-manual-exp" data-id="${esc(sel.id)}">编辑手工经验</button>` : ""}
               ${sel.status !== "retired"
                 ? `<button type="button" class="btn btn-danger btn-sm" data-act="trash-exp" data-id="${esc(sel.id)}" ${w ? "" : "disabled"}>退役 / 撤销经验</button>`
                 : `<button type="button" class="btn btn-ok btn-sm" data-act="restore-exp" data-id="${esc(sel.id)}" ${w ? "" : "disabled"}>恢复为生效状态</button>`}
               </div>
             </div>
+            ${s.apiMode==='live' ? '<div class="prose-section"><h3>置信度与休眠</h3><p>'+
+              (Number.isFinite(sel.betaA) && Number.isFinite(sel.betaB) && sel.betaA+sel.betaB>2
+               ? '可信成功 '+(sel.betaA-1)+' 次，失败 '+(sel.betaB-1)+' 次。置信度 '+Math.round(100*sel.betaA/(sel.betaA+sel.betaB))+'%。稳定度 '+(sel.stability==null?'待核对':Math.round(100*sel.stability)+'%')+'。'
+               : '暂无可计分的效果反馈。')+'</p>'+
+              (sel.status==='dormant'?'<p>主动推荐已暂停。唤醒后重新累计反馈，历史记录可继续查看。</p>':'')+'</div>' : ''}
             <div class="prose-section">
               <h3>遇到的核心问题</h3>
               <h2 class="prose-lead">${esc(sel.problem)}</h2>

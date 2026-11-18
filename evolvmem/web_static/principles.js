@@ -27,6 +27,12 @@
       <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对实际使用</strong><small>核对具体测试、同一校验命令的失败与恢复，或用户明确反馈</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>保存证据</strong><small>记录采用情况、成功或失败、归档版本与行号；证据不足时保留未知</small></div></div>
+    <h3>可信反馈怎样影响主动推荐</h3>
+    <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
+      <div class="diagram-node"><strong>核对结果</strong><small>有归档依据的成功或失败，同一会话最多一票</small></div><span class="diagram-arrow">→</span>
+      <div class="diagram-node"><strong>更新分数</strong><small>置信度为（成功数＋1）÷（成功数＋失败数＋2）。稳定度自最近一次可信交付起每 90 天减半。</small></div><span class="diagram-arrow">→</span>
+      <div class="diagram-node"><strong>休眠与唤醒</strong><small>至少三个会话有可信结果且稳定度低于 45% 才自动休眠，置顶条目豁免。本人可在经验库搜索休眠经验，唤醒后重新计分。</small></div>
+    </div>
     <p>在进化工坊打开「查看曝光与采用记录」，可逐次核对采用情况和效果，点击问题标题可阅读经验库原文。</p>
     <h3>桌面会话如何保存</h3><p>Codex 和 DSH 在聊天时先保存本机原文，后台定时检查并上传，不必关闭会话。断网时保留待传内容，恢复后继续。归档回执确认服务器已收到该版本。MCP 按项目定位聊天后，可以从末尾读原文或分页向后读。原文页的索引版本与归档版本相同时，才能确认读到该次上传。</p>
     <div class="diagram-flow" role="img" aria-label="桌面聊天先落盘，本机加密保存待传内容，后台上传并核对完整归档回执，再按需整理项目历史；自动整理暂停不影响原文上传">

@@ -192,6 +192,9 @@
 
   function renderExpTraceHtml(x, tr) {
     const t = tr || {};
+    const a = E.isProduction() ? t.note?.confidence_a : x.betaA;
+    const b = E.isProduction() ? t.note?.confidence_b : x.betaB;
+    const beta = Number.isFinite(a) && Number.isFinite(b) && a >= 1 && b >= 1 ? '('+a+', '+b+')' : '暂无可信反馈数据';
     const evs = t.events || x.events || [];
     const rels = t.relations || x.relations || [];
     const imps = t.impressions || [];
@@ -206,12 +209,12 @@
       <div class="kv-grid">
         ${kvCell("经验 ID", esc(x.id), true)}${kvCell("版本号 / 状态", "rev." + x.revision + " · " + esc(x.status), true)}
         ${kvCell("经验分类/类型", esc(x.category + " / " + x.kind), false)}${kvCell("来源渠道 / 模型", esc(x.origin + " · " + x.model), true)}
-        ${kvCell("证据支撑次数", x.evidenceCount == null ? "未返回" : x.evidenceCount + " 次", true)}${kvCell("Beta(α, β) 分布", E.isProduction() ? "效果归因尚未接入" : "(" + x.betaA + ", " + x.betaB + ")", true)}
+        ${kvCell("证据支撑次数", x.evidenceCount == null ? "未返回" : x.evidenceCount + " 次", true)}${kvCell("Beta(α, β) 分布", beta, true)}
       </div>
       ${chain.length ? E.reviewGates.renderStages(chain, {rescued}) : `<div class="muted" style="font-size:13px">${t._loading ? "正在读取 PG 完整 L0–L4 门控链与历史事件…" : "手动写入或他人只读视角不展示私有提议门控细节。"}</div>`}
       <div class="prose-section" style="margin-top:10px"><h3>生命周期事件轨迹 (${evs.length})</h3></div>
       ${evs.length ? evs.map(function (ev) {
-        const actLabel = ev.action || ev.event_type || "-";
+        const actLabel = ({feedback_score:"可信反馈与稳定度更新",sleep:"手动休眠",wake:"手动唤醒"})[ev.action] || ev.action || ev.event_type || "-";
         const actorLabel = ev.actor_id || ev.actor || "";
         const detLabel = ev.detail || [ev.agent_client, ev.model, ev.proposal_uid].filter(Boolean).join(" · ");
         return `<div class="callout-box" style="margin-bottom:6px"><b>${esc(actLabel)}</b> <span class="muted mono">${esc((ev.created_at || "").slice(0, 19))} · ${esc(actorLabel)}</span>${detLabel ? `<div class="secondary">${esc(detLabel)}</div>` : ""}</div>`;

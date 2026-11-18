@@ -5,7 +5,9 @@ import hashlib
 import io
 import json
 import logging
+import sys
 import threading
+import time
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -134,6 +136,8 @@ def start_worker(settings, capture):
     source = ArchiveSource(capture)
 
     def run():
+        first_sweep = True
+        next_confidence = 0.0
         while not stop.is_set():
             try:
                 for _ in range(32):
@@ -145,6 +149,18 @@ def start_worker(settings, capture):
             except Exception as exc:
                 # Never log transcript contents, connection strings or raw tool output.
                 LOG.warning('Experience attribution retry (%s)',type(exc).__name__)
+            if not stop.is_set() and time.monotonic() >= next_confidence:
+                try:
+                    from .confidence import refresh_library
+                    checked, changed = refresh_library(settings(), stop)
+                    if not stop.is_set() and (first_sweep or changed):
+                        print(f'Experience confidence sweep completed: checked={checked} changed={changed}',
+                              file=sys.stderr, flush=True)
+                        first_sweep = False
+                    next_confidence = time.monotonic() + 300
+                except Exception as exc:
+                    LOG.warning('Experience confidence retry (%s)',type(exc).__name__)
+                    next_confidence = time.monotonic() + 30
             stop.wait(15)
     threading.Thread(target=run,daemon=True,name='experience-usage-results').start()
     return stop

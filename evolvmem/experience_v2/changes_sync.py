@@ -105,6 +105,8 @@ def changes_since(
         LEFT JOIN experience_notes AS n
           ON n.owner_id = e.owner_id AND n.id = e.note_id
         WHERE e.owner_id = %s AND e.seq > %s
+          AND (e.action <> 'feedback_score' OR
+               (e.before_json->>'status') IS DISTINCT FROM (e.after_json->>'status'))
         ORDER BY e.seq ASC
         LIMIT %s
         """,
@@ -113,12 +115,12 @@ def changes_since(
 
     has_more = len(rows) > safe_limit
     page = rows[:safe_limit]
-    next_cursor = int(page[-1][0]) if page else safe_cursor
+    next_cursor = int(page[-1][0]) if has_more else max(safe_cursor, latest_seq, int(page[-1][0]) if page else 0)
     changes: list[dict[str, Any]] = []
     for row in page:
         seq, event_id, action, note_id, agent_client, model, after_json, created_at = row[:8]
         n_status, n_deleted_at, n_cat, n_prob, n_sol, n_reusable, n_rev = row[8:]
-        tombstone = bool(n_deleted_at is not None or n_status == 'retired' or action in ('delete', 'retire'))
+        tombstone = bool(n_deleted_at is not None or n_status in ('retired', 'dormant') or action in ('delete', 'retire'))
         changes.append({
             'seq': int(seq),
             'event_id': event_id,

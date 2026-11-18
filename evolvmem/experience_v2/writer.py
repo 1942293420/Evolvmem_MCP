@@ -51,7 +51,7 @@ class AdmissionTicket:
 
 @dataclass(frozen=True)
 class Op:
-    action: Literal['create', 'update', 'delete', 'retire', 'restore', 'merge_evidence', 'import_manual', 'rollback', 'reconcile_state', 'reembed']
+    action: Literal['create', 'update', 'delete', 'retire', 'restore', 'merge_evidence', 'import_manual', 'rollback', 'reconcile_state', 'reembed', 'feedback_score', 'wake', 'sleep']
     owner_id: str
     actor_id: str
     request_id: str
@@ -188,6 +188,8 @@ class ExperienceWriter:
             raise TicketVerificationError('invalid_ticket_signature')
         if op.action in ('create', 'update', 'delete', 'retire', 'merge_evidence', 'reconcile_state') and op.origin in ('agent', 'pipeline') and ticket.lane != 'gated':
             raise TicketVerificationError('automated_write_requires_gated_ticket')
+        if op.action == 'feedback_score' and (ticket.issued_by != 'confidence-worker' or op.actor_id != 'confidence-worker'):
+            raise TicketVerificationError('invalid_confidence_worker')
         if ticket.lane == 'gated':
             row = conn.execute(
                 """
@@ -337,6 +339,11 @@ class ExperienceWriter:
                 if op.action == 'restore' and before_note['deleted_at'] is None:
                     raise ExperienceWriteError('experience_state_conflict', 409)
 
+                if op.action in ('wake', 'sleep') and (
+                    op.actor_id != op.owner_id or op.expected_revision is None or before_note['deleted_at'] is not None
+                    or before_note['status'] != ('dormant' if op.action == 'wake' else 'active')
+                ):
+                    raise ExperienceWriteError('experience_state_conflict', 409)
                 if op.action == 'reembed' and (op.expected_revision is None or not op.expected_content_sha256):
                     raise ExperienceWriteError('experience_reembed_precondition_required', 400)
                 if op.expected_content_sha256 is not None and content_sha256(before_note) != op.expected_content_sha256:
@@ -415,6 +422,31 @@ class ExperienceWriter:
                             target_id,
                         ),
                     )
+                elif op.action == 'feedback_score':
+                    from .confidence import MIN_SESSIONS, SLEEP_THRESHOLD, posterior
+                    status = before_note['status']
+                    if status not in ('active', 'dormant') or before_note['deleted_at'] is not None:
+                        return {'ok': True, 'changed': False}
+                    a, b, stability = posterior(conn, op.owner_id, target_id)
+                    if (status == 'active' and not before_note['pinned'] and a + b - 2 >= MIN_SESSIONS
+                            and stability < SLEEP_THRESHOLD):
+                        status = 'dormant'
+                    prior = before_note['stability']
+                    if (before_note['confidence_a'] == a and before_note['confidence_b'] == b
+                            and before_note['status'] == status
+                            and (prior == stability or (prior is not None and stability is not None
+                                                       and abs(prior - stability) < 0.0000001))):
+                        return {'ok': True, 'changed': False}
+                    conn.execute('''UPDATE experience_notes SET confidence_a=%s,confidence_b=%s,stability=%s,
+                        updated_at=CASE WHEN status<>%s THEN %s ELSE updated_at END,
+                        revision=revision+CASE WHEN status<>%s THEN 1 ELSE 0 END,status=%s
+                        WHERE owner_id=%s AND id=%s''', (a,b,stability,status,now,status,status,op.owner_id,target_id))
+                elif op.action in ('wake', 'sleep'):
+                    waking = op.action == 'wake'
+                    reset = ', confidence_a=1, confidence_b=1, stability=NULL' if waking else ''
+                    conn.execute(f'''UPDATE experience_notes SET status=%s,revision=revision+1,updated_at=%s
+                        {reset}{projection_sql} WHERE owner_id=%s AND id=%s''',
+                        ('active' if waking else 'dormant',now,*projection_values,op.owner_id,target_id))
                 elif op.action == 'reembed':
                     # Vector-only repair preserves the authored revision and timestamps.
                     conn.execute(f'UPDATE experience_notes SET id = id{projection_sql} WHERE owner_id = %s AND id = %s',

@@ -342,6 +342,22 @@
       if (s.apiMode === "live" && E.api) E.api.loadTab(s.route);
       return true;
     }
+    if (act === "view-dormant" && E.canWrite()) {
+      Object.assign(s.expFilters,{category:"all",origin:"all",q:"",status:"dormant"});
+      s.expOffset=0;
+      return E.applyAction("goto-tab",{route:"experiences",sub:"list"});
+    }
+    if (act === "change-recommendation" && E.canWrite() && s.apiMode === "live") {
+      const note=s.experiences.find(x=>x.id===ds.id);
+      if (!note || note.revision!==Number(ds.rev) ||
+          !((ds.target==="wake" && note.status==="dormant") || (ds.target==="sleep" && note.status==="active"))) return false;
+      const payload={action:ds.target,note_id:note.id,owner_id:s.ownerId,expected_revision:note.revision,
+        request_id:"web-confidence-"+ds.target+"-"+note.id+"-"+note.revision};
+      E.api.writeExperience(payload).then(r=>{
+        if(r?.ok) E.toast(ds.target==="wake"?"经验已唤醒，开始新一轮反馈。":"已暂停主动推荐。");
+      });
+      return false;
+    }
     if (act === "exp-page") { s.expOffset = Number(ds.offset) || 0; if (E.api) E.api.loadExperiences().then(() => E.renderAll()); return false; }
     if (act === "exp-cat") {
       s.expFilters.category = ds.val; s.expOffset = 0;

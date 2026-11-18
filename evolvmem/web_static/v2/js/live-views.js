@@ -51,7 +51,9 @@
       ['重复纠正率', '重复踩坑率', '注入有效使用率', '可归因的单条入库成本', '自动化校准一致率'].map(function (label) {
         return '<tr><td>' + label + '</td><td>尚未接入</td><td>尚未接入</td></tr>';
       }).join('') + '</tbody></table></div></section>' +
-      E.unavailablePanel('自动晋升与休眠', '按类别自动切换、反馈置信度与可逆休眠尚未接入实际执行。') + E.plannedButton('调整自动化策略');
+      '<section class="panel"><h2>置信度与休眠</h2><p>后台每五分钟核对一次。同一条经验在同一用户的同一会话最多计一次可信效果。至少有三个会话可计分、稳定度低于 45% 时，系统暂停主动推荐。置顶经验保留主动推荐。</p>' +
+      (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="view-dormant">查看休眠经验</button>' : '') + '</section>' +
+      E.unavailablePanel('自动晋升', '按类别自动切换仍待接入。') + E.plannedButton('调整自动化策略');
   };
 
   E.views.skills = function () {

@@ -116,7 +116,7 @@ test('HTTP experience trace preserves actual gate evidence without inventing mis
   f.E.state.experiences=[{id:'actual-note',category:'业务经验',kind:'pitfall',origin:'manual',model:'model',revision:1,evidenceCount:1,betaA:99,betaB:0,scope:{},gate_chain:{decisions:[{layer:'L2b',verdict:'pass',detail:'actual judge explanation',meta:{model_prediction:'actual blind answer'}}]}}];
   f.E.openL3Drawer('open-exp-trace',{id:'actual-note'});const html=f.drawer().body;
   assert.match(html,/actual judge explanation/);assert.match(html,/actual blind answer/);
-  assert.doesNotMatch(html,/\(99, 0\)|>已通过</);assert.match(html,/效果归因尚未接入/);
+  assert.doesNotMatch(html,/\(99, 0\)|>已通过</);assert.match(html,/暂无可信反馈数据/);
 });
 
 function deferred() { let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject}; }

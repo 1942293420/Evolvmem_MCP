@@ -5,6 +5,8 @@ const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evo
 const output = process.env.EVOLVMEM_SCREENSHOTS || '/tmp/console-truth-browser';
 const me = { ok: true, current_user: { id: 'owner', is_admin: true }, libraries: [{ id: 'owner', display_name: '本人库', can_manage_history: true, can_manage_experience: true }, { id: 'peer', display_name: '授权库', can_read_history: true, can_read_experience: true }], policy: { experience_gate_mode: 'review' } };
 let mode = 'normal', posts = 0;
+const lifecycleNote = {id:'confidence-note',problem:'核对发货规则',solution:'检查验证记录',reusable_experience:'先核对反馈',category:'业务经验',
+  confidence_a:1,confidence_b:4,stability:.2,revision:5,status:'dormant',origin:'manual'};
 const reviewed = {
   uid: 'reviewed', op: 'create', source_track: 'live', category: '业务经验', kind: 'procedure',
   problem: '用户要求按仓别同步库存', solution: '先核对仓别映射，再同步对应库存。',
@@ -19,7 +21,7 @@ function api(url) {
   if (url.pathname === '/api/auth/me' || url.pathname === '/auth/ops/status') return { central_sso: true, authenticated: true, user_scope: 'fixture-owner', native_status: 'ready', name: '合成验收账号', csrf_token: 'fixture-csrf' };
   if (url.pathname.endsWith('/me')) return mode === 'restricted' ? { ...me, current_user: { id: 'owner', is_admin: false } } : me;
   if (url.pathname.endsWith('/overview')) return { ok: true, metrics: { active_notes: 0, pending_live: 0, pending_backfill: 0 }, recent_events: [] };
-  if (url.pathname.endsWith('/experiences')) return { ok: true, items: [], interception_funnel: { layers: {}, total_intercepted: 0, rescued_total: 0 } };
+  if (url.pathname.endsWith('/experiences')) return { ok: true, items: url.searchParams.get('status')===lifecycleNote.status ? [lifecycleNote] : [], interception_funnel: { layers: {}, total_intercepted: 0, rescued_total: 0 } };
   if (url.pathname.endsWith('/experience-deliveries')) {
     const common = {note_id:'test-delivery-note', problem:'如何核对运单？', has_note:true, session_id:'chat-fixture',
       channel:'prompt-submit', agent_client:'unified-mcp', model:'unknown', hits:3, delivered_at:'2026-11-18T14:11:12+08:00', check_status:'checked'};
@@ -37,10 +39,23 @@ function api(url) {
   if (url.pathname.endsWith('/history')) return { ok: true, projects: [], items: [], blocks: [] };
   return { ok: false, error: 'not_found' };
 }
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (url.pathname.startsWith('/api/') || url.pathname === '/auth/ops/status') {
-    if (req.method === 'POST') posts++;
+    if (req.method === 'POST') {
+      posts++;
+      if (url.pathname.endsWith('/experiences/write')) {
+        let raw=''; for await (const chunk of req) raw+=chunk;
+        const data=JSON.parse(raw);
+        assert.equal(data.note_id,lifecycleNote.id);
+        assert.equal(data.expected_revision,lifecycleNote.revision);
+        assert.equal(data.action,lifecycleNote.status==='dormant' ? 'wake' : 'sleep');
+        assert.ok(data.request_id);
+        lifecycleNote.status=data.action==='wake'?'active':'dormant';
+        lifecycleNote.revision++;
+        return res.end(JSON.stringify({ok:true,note:lifecycleNote}));
+      }
+    }
     res.setHeader('Content-Type', 'application/json');
     if (mode === 'failed') { res.statusCode = 503; return res.end(JSON.stringify({ ok: false, error: 'fixture_unavailable' })); }
     return res.end(JSON.stringify(api(url)));
@@ -73,6 +88,15 @@ const server = http.createServer((req, res) => {
       assert.doesNotMatch(text, /68\.5%|87\.5%|6\.2%|74\/74|2\/2|全量在线|在线健康/);
     }
     await page.locator('[data-act="goto-tab"][data-route="evolution"]').first().click();
+    await page.getByRole('button',{name:'查看休眠经验'}).click({timeout:3500});
+    await page.getByText('可信成功 0 次，失败 3 次',{exact:false}).waitFor();
+    await page.getByRole('button',{name:'唤醒经验'}).click();
+    await page.waitForFunction(()=>!EvolvMemV2.state.expLoading && !EvolvMemV2.state.experiences.length);
+    await page.locator('#exp-f-status').selectOption('active');
+    await page.getByRole('button',{name:'暂停主动推荐'}).click();
+    await page.waitForFunction(()=>!EvolvMemV2.state.expLoading && !EvolvMemV2.state.experiences.length);
+    checks.push('Chinese confidence details, dormant search, reversible owner wake and sleep use revisioned writes');
+    await page.locator('#top-nav [data-route="evolution"]').click();
     await page.getByRole('button', {name:'查看曝光与采用记录'}).click();
     const usage = page.locator('.drawer[role="dialog"]');
     await usage.getByText('等待本轮结束', {exact:true}).waitFor();
@@ -171,7 +195,7 @@ const server = http.createServer((req, res) => {
     mode = 'normal'; await page.getByRole('button', { name: /重新加载|重新核对/ }).click();
     await page.getByRole('heading', { name: 'Skill 目录', exact: true }).waitFor();
     checks.push('HTTP failure shows error, never demo; retry recovers current page');
-    assert.equal(posts, 0); assert.deepEqual(errors, []);
+    assert.equal(posts, 2); assert.deepEqual(errors, []);
     fs.writeFileSync(path.join(output, 'browser-results.json'), JSON.stringify({ checks, posts, errors }, null, 2));
     console.log(JSON.stringify({ checks, posts, errors }));
   } finally { await browser.close(); server.close(); }
