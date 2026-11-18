@@ -6,12 +6,12 @@ import time
 import uuid
 
 from evolvmem.pitfall_hook import EVENT_KEY_RE, SIGNATURE_RE, error_signature
-from .hybrid_search import _budget
+from .hybrid_search import _SHA, _budget
 from .outcome_rules import command_keys
 
 # Provenance metadata attached to historical imports has no applicability meaning.
 _METADATA = {"legacy_id", "source_ref", "error_signature"}
-_ACTIVE = """owner_id = ANY(%s::text[]) AND kind='pitfall' AND status='active'
+_ACTIVE_SCOPE = """owner_id = ANY(%s::text[]) AND status='active'
              AND deleted_at IS NULL AND confidence_a >= confidence_b
              AND (valid_from IS NULL OR valid_from <= CURRENT_TIMESTAMP)
              AND (valid_until IS NULL OR valid_until > CURRENT_TIMESTAMP)
@@ -19,25 +19,48 @@ _ACTIVE = """owner_id = ANY(%s::text[]) AND kind='pitfall' AND status='active'
              AND lower(btrim(COALESCE(scope->>'project',''))) IN ('',lower(btrim(%s)))
              AND lower(btrim(COALESCE(scope->>'repo',''))) IN ('',lower(btrim(%s)))"""
 
+ACTIVE_PITFALL_FILTER = "kind='pitfall' AND " + _ACTIVE_SCOPE
+BINDABLE_NOTE_FILTER = "(kind='pitfall' OR (origin='manual' AND kind IS NULL)) AND " + _ACTIVE_SCOPE
 
-def scope_specificity(scope, project, observed):
-    """A missing/unsupported requirement abstains; generic notes can match known facts."""
+
+def scope_requirements(scope):
     if not isinstance(scope, dict) or not isinstance(scope.get("constraints", {}), dict):
         return None
     requirements = [(k, v) for k, v in scope.items() if k not in _METADATA | {"constraints"}]
     requirements.extend(scope.get("constraints", {}).items())
-    matched = set()
+    parsed = {}
     for name, wanted in requirements:
-        if not isinstance(wanted, str):
+        if not isinstance(name, str) or not isinstance(wanted, str):
             return None
-        if not wanted.strip():
-            continue
         key = name.strip().casefold()
         if key in ("project", "repo", "项目"):
-            key, actual = "project", project
-        else:
-            actual = observed.get(key)
-        if not isinstance(actual, str) or wanted.strip().casefold() != actual.strip().casefold():
+            key = "project"
+        if wanted.strip():
+            value = wanted.strip()
+            if key in parsed and parsed[key].casefold() != value.casefold():
+                return None
+            parsed[key] = value
+    return list(parsed.items())
+
+
+def project_requirements(scope, project):
+    """Conditions the owner is connecting to. Every stored project restriction must agree."""
+    requirements = scope_requirements(scope)
+    if requirements is None or any(wanted.casefold() != project.strip().casefold()
+                                   for key, wanted in requirements if key == "project"):
+        return None
+    return requirements
+
+
+def scope_specificity(scope, project, observed):
+    """A missing/unsupported requirement abstains; generic notes can match known facts."""
+    requirements = project_requirements(scope, project)
+    if requirements is None:
+        return None
+    matched = set()
+    for key, wanted in requirements:
+        actual = project if key == "project" else observed.get(key)
+        if not isinstance(actual, str) or wanted.casefold() != actual.strip().casefold():
             return None
         matched.add(key)
     return len(matched)
@@ -48,6 +71,26 @@ def _matches(problem, scope, signature):
     return isinstance(source, str) and (source == signature or error_signature(source) == signature)
 
 
+def without_signature(scope):
+    cleaned = dict(scope) if isinstance(scope, dict) else {}
+    cleaned.pop("error_signature", None)
+    constraints = cleaned.get("constraints")
+    if isinstance(constraints, dict) and "error_signature" in constraints:
+        cleaned["constraints"] = {key: value for key, value in constraints.items() if key != "error_signature"}
+    return cleaned
+
+
+def reconciled_scope(original, suggested):
+    """Keep verified conditions on their original note when a judge suggests a scope split."""
+    updated = without_signature(suggested)
+    if not isinstance(original, dict) or not original.get("error_signature"):
+        return updated
+    if isinstance(original.get("constraints"), dict) and isinstance(updated.get("constraints"), dict):
+        additions = {**updated["constraints"], **original["constraints"]}
+        return {**updated, **original, "constraints": additions}
+    return {**updated, **original}
+
+
 def _choose(conn, owners, project, observed, signature, recipient, deadline):
     # Read the narrow partial index by owner; no embedding, model, global
     # top-k cap or stale client cache. Stream candidates in bounded batches.
@@ -55,7 +98,14 @@ def _choose(conn, owners, project, observed, signature, recipient, deadline):
     _budget(conn, deadline)
     with conn.cursor(name="instant_pitfalls") as cur:
         cur.execute(f"""SELECT id,owner_id,problem,scope,revision,pinned,importance,confidence_a,confidence_b
-                        FROM experience_notes WHERE {_ACTIVE}""", (owners, project, project))
+                        FROM experience_notes n WHERE {ACTIVE_PITFALL_FILTER}
+                        AND (origin NOT IN ('pipeline','agent') OR (origin='pipeline' AND scope->>'error_signature'=%s AND EXISTS (
+                          SELECT 1 FROM jsonb_array_elements(
+                            CASE WHEN jsonb_typeof(evidence)='array' THEN evidence ELSE '[]'::jsonb END) proof
+                          WHERE proof->>'kind'='native_tool_failure' AND proof->>'signature'=%s
+                            AND proof->>'candidate_sha256'={_SHA}
+                            AND scope - 'error_signature' @> (proof->'applicability'))))""",
+                    (owners, project, project, signature, signature))
         while rows := cur.fetchmany(80):
             if time.monotonic() >= deadline:
                 raise TimeoutError("pitfall_deadline_exceeded")
@@ -72,8 +122,28 @@ def _choose(conn, owners, project, observed, signature, recipient, deadline):
     # and the INSERT below are in the same transaction.
     _budget(conn, deadline)
     return conn.execute(f"""SELECT id,owner_id,problem,solution,reusable_experience,scope,category
-                            FROM experience_notes WHERE id=%s AND revision=%s AND {_ACTIVE} FOR SHARE""",
+                            FROM experience_notes WHERE id=%s AND revision=%s AND {ACTIVE_PITFALL_FILTER} FOR SHARE""",
                         (best[1], best[2], owners, project, project)).fetchone()
+
+
+def _confirmed_note(conn, recipient, owners, project, observed, signature, deadline):
+    if not has_bound_project(project) or recipient not in owners:
+        return None
+    _budget(conn, deadline)
+    binding = conn.execute("""SELECT note_id,note_revision FROM experience_pitfall_bindings
+        WHERE owner_id=%s AND project=%s AND signature=%s AND note_id IS NOT NULL FOR SHARE""",
+        (recipient, project, signature)).fetchone()
+    if not binding:
+        return None
+    row = conn.execute(f"""SELECT id,owner_id,problem,solution,reusable_experience,scope,category
+        FROM experience_notes WHERE id=%s AND revision=%s AND {BINDABLE_NOTE_FILTER} FOR SHARE""",
+        (*binding, [recipient], project, project)).fetchone()
+    return row if row and scope_specificity(row[5], project, observed) is not None else None
+
+
+def has_bound_project(project):
+    return isinstance(project, str) and project.strip().casefold() not in {
+        '', 'unknown', 'unbound', '(unknown)', '__unbound__'}
 
 
 def recall_pitfall(conn, *, owner_id, authorized_owner_ids, project, constraints, session_id,
@@ -100,12 +170,15 @@ def recall_pitfall(conn, *, owner_id, authorized_owner_ids, project, constraints
             (owner_id,project,session_id,event_key,signature)).fetchone()
         if not fresh:
             return result
-        candidate = _choose(conn, owners, project, observed, signature, owner_id, deadline)
+        candidate = _confirmed_note(conn, owner_id, owners, project, observed, signature, deadline)
+        if candidate is None:
+            candidate = _choose(conn, owners, project, observed, signature, owner_id, deadline)
+            if candidate and (scope_specificity(candidate[5], project, observed) is None
+                              or not _matches(candidate[2], candidate[5], signature)):
+                candidate = None
         if candidate is None:
             return result
         nid, source_owner, problem, solution, rule, scope, category = candidate
-        if scope_specificity(scope, project, observed) is None or not _matches(problem, scope, signature):
-            return result
         delivery_id = str(uuid.uuid4())
         preview = {"id":nid, "category":category, "problem":problem, "solution":solution,
                    "reusable_experience":rule, "delivery_id":delivery_id}

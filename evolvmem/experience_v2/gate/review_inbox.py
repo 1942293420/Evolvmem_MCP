@@ -298,6 +298,10 @@ class ReviewInboxService:
                 if not (final_problem and final_solution and final_reusable):
                     raise ReviewInboxError('empty_experience_fields', 400)
                 final_importance = max(1, min(10, int(edits.get('importance') if 'importance' in edits else importance)))
+                if source_kind == 'agent' or (final_cat, final_problem, final_solution, final_reusable) != (
+                        category, problem, solution, reusable_experience):
+                    from evolvmem.experience_v2.pitfall_trigger import without_signature
+                    scope = without_signature(scope)
                 write_op = Op(
                     action=('update' if prop_op == 'update' else 'create'),
                     note_id=(clean_target if prop_op == 'update' else None),

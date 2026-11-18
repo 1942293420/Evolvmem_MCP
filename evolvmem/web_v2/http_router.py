@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from evolvmem.web_v2.api_handbook import handbook_request
+from evolvmem.web_v2.api_pitfall_events import binding_request
 
 from evolvmem.web_v2.api_effects import get_effects, post_gate_control
 from evolvmem.web_v2.api_experiences import (
@@ -33,7 +34,7 @@ from evolvmem.web_v2.api_pipeline_history_and_control import (
     handle_history,
     post_control_action,
 )
-from evolvmem.web_v2.common import V2ApiError
+from evolvmem.web_v2.common import V2ApiError, parse_bool_flag
 
 _V2_ROOT = (Path(__file__).resolve().parent.parent / 'web_static' / 'v2').resolve()
 _EXP_TRACE_RE = re.compile(r'^/experiences/([^/]+)/trace$')
@@ -133,6 +134,8 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
         return 200, get_effects(console, session, params)
     if method == 'POST' and rel == '/evolution/gate-control':
         return 200, post_gate_control(console, session, params)
+    if rel == '/pitfall-binding' and method in ('GET', 'POST'):
+        return 200, binding_request(console, session, params, update=method == 'POST')
     if method == 'GET' and rel == '/handbook/preview':
         return 200, handbook_request(console, session, params)
     if method == 'POST' and rel == '/handbook/publish':
@@ -189,6 +192,7 @@ def handle_web_v2_request(
         handler._send_json({'ok': False, 'error': 'duplicate_query_parameter'}, 400)
         return True
     params: dict[str, Any] = {k: v[0] for k, v in raw_qs.items()}
+    query_inspect = parse_bool_flag(params.get('inspect'))
 
     if handler.command == 'POST':
         if not auth._valid_csrf(handler, session):
@@ -200,7 +204,10 @@ def handle_web_v2_request(
         if not isinstance(body, dict):
             handler._send_json({'ok': False, 'error': 'invalid_request'}, 400)
             return True
-        params = {**body, **({'inspect': '1'} if params.get('inspect') == '1' else {})}
+        params = dict(body)
+
+    if query_inspect or parse_bool_flag(params.get('inspect')):
+        params['inspect'] = '1'
 
     rel = unquote(path[len('/api/console-v2'):] or '/').rstrip('/') or '/'
     try:

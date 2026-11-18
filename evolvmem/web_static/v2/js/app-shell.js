@@ -316,6 +316,7 @@
       return false;
     }
     if (act === "goto-tab" || act === "goto-module") {
+      s.pitfallBindingView = null;
       const r = ds.route || "overview";
       if (r === "pipelines") { s.route = "experiences"; s.expSubtab = "pipelines"; }
       else if (r === "delivery") { s.route = "evolution"; s.evoSubtab = "handbook"; }
@@ -438,6 +439,7 @@
       return true;
     }
     if (act === "hb-preview" || act === "hb-confirm") return E.handbook.act(act);
+    if (act.startsWith('pb-')) { E.pitfallBinding.act(act, ds); return false; }
     if (act === "reload-habits") { E.api.loadEvolutionAndSkills().then(() => { if (current()) E.renderAll(); }); return false; }
     if (['force-gate-review','resume-gate-evaluation','confirm-gate-resume'].includes(act)) {
       const data = s.liveEvolution?.effects?.gate_control;
@@ -478,6 +480,7 @@
       return false;
     }
     if (act === "evo-subtab") {
+      s.pitfallBindingView = null;
       s.evoSubtab = ds.sub;
       if (s.apiMode === 'live' && ['metrics', 'errsig'].includes(ds.sub)) E.api.loadTab(s.route);
       return true;
@@ -764,6 +767,7 @@
       else if (t.id === "hist-db-sel") { s.histDb = t.value; E.renderAll(); }
       else if (t.id === "hb-target") { s.handbookTarget = t.value; E.renderAll(); }
       else if (t.id === "hb-project-live" || t.id === "hb-file-live") E.handbook.select(t.id === "hb-project-live" ? "project" : "filename", t.value);
+      else if (t.id === "pb-note") E.pitfallBinding.select(t.dataset.token, t.value);
       else if (t.classList.contains("hb-chk")) {
         const b = s.handbookBlocks.find(function (i) { return i.id === t.getAttribute("data-id"); });
         if (b) { b.selected = t.checked; E.renderAll(); }

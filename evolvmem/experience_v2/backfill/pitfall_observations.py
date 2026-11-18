@@ -47,6 +47,12 @@ def _codex(rows):
         elif payload.get('type') == 'item_completed' and isinstance(item, dict) and item.get('type') == 'CommandExecution':
             call_id, code = item.get('id'), item.get('exit_code')
             output = item.get('aggregated_output') or item.get('output')
+        elif (payload.get('type') == 'item_completed' and isinstance(item, dict)
+              and item.get('type') == 'McpToolCall' and item.get('status') == 'failed'):
+            result = item.get('result')
+            if isinstance(result, dict) and result.get('isError') is True:
+                yield item.get('id'), row.get('timestamp'), _text(result.get('content'))
+            continue
         else:
             continue
         if type(code) is int and code != 0 and isinstance(call_id, str):
@@ -64,7 +70,8 @@ def _claude(rows):
                 yield part.get('tool_use_id'), row.get('timestamp'), _text(part.get('content'))
 
 
-def observations(session):
+def native_session_rows(session):
+    """Return one non-inherited native conversation from this archive snapshot."""
     adapter = session.summary.adapter
     if adapter not in ('codex', 'claude'):
         return None
@@ -83,9 +90,21 @@ def observations(session):
     sid = ids.pop()
     if not _NATIVE_ID.fullmatch(sid) or (session.summary.logical_session_id and session.summary.logical_session_id != sid):
         return None
+    return sid, rows
+
+
+def native_failures(adapter, rows):
+    return _codex(rows) if adapter == 'codex' else _claude(rows)
+
+
+def observations(session):
+    source = native_session_rows(session)
+    if source is None:
+        return None
+    sid, rows = source
+    adapter = session.summary.adapter
     events, missing = {}, set()
-    native_failures = _codex(rows) if adapter == 'codex' else _claude(rows)
-    for call, raw_stamp, output in native_failures:
+    for call, raw_stamp, output in native_failures(adapter, rows):
         if not isinstance(call, str) or not _NATIVE_ID.fullmatch(call):
             continue
         signature = error_signature(output)

@@ -267,9 +267,15 @@ def test_unified_mcp_host_experience_manual_and_cli_backfill(tmp_path: Path, mon
             })
             assert st_srch == 200 and not res_srch["result"]["isError"]
             assert json.loads(res_srch["result"]["content"][0]["text"])["total"] >= 1
-            st_rec, res_rec = _rpc(port, tok, owner_principal, "tools/call", {
+            st_missing, res_missing = _rpc(port, tok, owner_principal, "tools/call", {
                 "name": "experience_recall",
                 "arguments": {"query": "UnifiedMcpHost"},
+            })
+            assert st_missing == 200 and res_missing["result"]["isError"]
+            assert json.loads(res_missing["result"]["content"][0]["text"])["error"] == "invalid_arguments"
+            st_rec, res_rec = _rpc(port, tok, owner_principal, "tools/call", {
+                "name": "experience_recall",
+                "arguments": {"query": "UnifiedMcpHost", "session_id": f"stage5b-chat-{uuid.uuid4().hex}"},
             })
             assert st_rec == 200 and not res_rec["result"]["isError"]
         finally:

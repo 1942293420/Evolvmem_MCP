@@ -131,6 +131,15 @@ class ProposalService:
         evidence = body.get('evidence') if body.get('evidence') is not None else []
         if not isinstance(evidence, list) or not all(isinstance(item, dict) for item in evidence):
             raise ProposalPolicyError('invalid_proposal_evidence', 400)
+        submitted_scope, submitted_evidence = scope, evidence
+        if source_kind == 'agent':
+            from evolvmem.experience_v2.pitfall_trigger import without_signature
+            scope = without_signature(scope)
+            client_locators = ('library', 'source', 'source_ref', 'event', 'line_no')
+            evidence = [
+                {k: v for k, v in item.items() if k in client_locators}
+                if item.get('kind') == 'native_tool_failure' else item for item in evidence
+            ]
 
         importance = body.get('importance', 5)
         if type(importance) is not int or not 1 <= importance <= 10:
@@ -173,7 +182,14 @@ class ProposalService:
             ).fetchone()
             if prior is not None:
                 prior_uid, prior_state, prior_payload, prior_actor = prior
-                if prior_actor != actor_id or _json_canon(prior_payload) != canonical_str:
+                prior_canonical = _json_canon(prior_payload)
+                same_payload = prior_canonical == canonical_str
+                if not same_payload and source_kind == 'agent':
+                    # Older clients may retry a pre-upgrade request whose signature was stored verbatim.
+                    same_payload = prior_canonical == _json_canon({
+                        **canonical_payload, 'scope': submitted_scope, 'evidence': submitted_evidence,
+                    })
+                if prior_actor != actor_id or not same_payload:
                     raise ProposalPolicyError('proposal_request_id_conflict', 409)
                 return {
                     'ok': True,

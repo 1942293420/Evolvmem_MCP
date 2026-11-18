@@ -362,12 +362,14 @@ class ExperienceWriter:
                         f"""
                         UPDATE experience_notes
                         SET category = %s, problem = %s, solution = %s, reusable_experience = %s,
+                            scope = CASE WHEN %s THEN scope - 'error_signature' ELSE scope END,
                             revision = revision + 1, updated_at = %s{projection_sql}
                         WHERE owner_id = %s AND id = %s
                         """,
                         (
                             op.category, (op.problem or '').strip(), (op.solution or '').strip(),
-                            (op.reusable_experience or '').strip(), now, *projection_values, op.owner_id, target_id,
+                            (op.reusable_experience or '').strip(), projection_changed(op, before_note),
+                            now, *projection_values, op.owner_id, target_id,
                         ),
                     )
                 elif op.action in ('delete', 'restore'):

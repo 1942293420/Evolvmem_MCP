@@ -5,6 +5,18 @@ const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evo
 const output = process.env.EVOLVMEM_SCREENSHOTS || '/tmp/console-truth-browser';
 const me = { ok: true, current_user: { id: 'owner', is_admin: true }, libraries: [{ id: 'owner', display_name: '本人库', can_manage_history: true, can_manage_experience: true }, { id: 'peer', display_name: '授权库', can_read_history: true, can_read_experience: true }], policy: { experience_gate_mode: 'review' } };
 let mode = 'normal', posts = 0, lastReview = null;
+const pitfallNote = {id:'pitfall-original-1',revision:3,manual:true,problem:'运费接口重复返回同一页',
+  solution:'核对原始游标和第二页的第一条订单。',reusable_experience:'游标未变化时先停止翻页。',
+  requirements:[{key:'os',value:'linux'},{key:'tool',value:'bash'}]};
+const pitfallEvents = ['delivered','offered','silent'].map((state,i)=>({time:'2026-11-19T04:00:07Z',
+  project:i===2?'':'数据核对',session:'check-'+i,event_key:'abc'[i].repeat(64),fingerprint:'abc'[i].repeat(12),
+  kind:'code',state,note_id:null,problem:null}));
+let savedBinding={note_id:null,note_revision:null,revision:0}, delayedBinding=null;
+function pitfallResponse() {
+  const row=pitfallEvents[1];
+  return {ok:true,binding:{project:row.project,session_id:row.session,event_key:row.event_key,fingerprint:row.fingerprint,
+    ...savedBinding,choices:[pitfallNote]}};
+}
 const hbTargets = {projects:[{project:'验收项目',directory:'/tmp/fixture-project'}],filenames:['AGENTS.md','CLAUDE.md'],
   unconfigured_projects:1,unscoped_notes:1};
 let handbookReceipt = null;
@@ -29,6 +41,10 @@ const reviewed = {
   ]
 };
 function api(url) {
+  if (url.pathname.endsWith('/pitfall-binding')) {
+    assert.deepEqual(Object.fromEntries(url.searchParams),{owner_id:'owner',session_id:'check-1',event_key:pitfallEvents[1].event_key});
+    return pitfallResponse();
+  }
   if (url.pathname.endsWith('/handbook/preview')) return {ok:true,preview:{...hbDraft,changed:!handbookReceipt,
     last_publication:handbookReceipt}};
   if (url.pathname === '/api/auth/me' || url.pathname === '/auth/ops/status') return { central_sso: true, authenticated: true, user_scope: 'fixture-owner', native_status: 'ready', name: '合成验收账号', csrf_token: 'fixture-csrf' };
@@ -49,9 +65,8 @@ function api(url) {
     {review_id:'real-review-fixture',proposal_uid:'prior',verdict:'reject',reason:'wrong_scope',note:'请写清适用平台',problem:'此前运单校验',solution:'按平台核对运费',reusable_experience:'逐单查运费',changed:{},check:'核对适用平台、环境或范围是否写清',reviewed_at:'2026-11-18T04:00:00Z'}] : []};
   if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
   if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, personal_habits: habits, handbook_targets:hbTargets,
-    pitfall_events: url.searchParams.get('include_pitfalls')==='1' ? ['delivered','offered','silent'].map((state,i)=>({
-      time:'2026-11-19T04:00:00Z',project:'数据核对',session:'check-'+i,kind:'code',state,note_id:null,problem:null
-    })) : null, category_gates: {
+    owner_id:url.searchParams.get('owner_id') || 'owner',is_owner:!url.searchParams.has('owner_id'),
+    pitfall_events: url.searchParams.get('include_pitfalls')==='1' ? pitfallEvents : null, category_gates: {
     enabled: true, thresholds: {partial:[20,80,75], auto:[50,90,85]},
     groups: ['live','backfill'].flatMap(source_track => ['前端经验','业务经验','系统环境经验','数据经验'].map(category => ({
       source_track, category, mode: 'review', reviewed: source_track==='live' && category==='业务经验'?54:0,
@@ -67,8 +82,20 @@ function api(url) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (url.pathname.startsWith('/api/') || url.pathname === '/auth/ops/status') {
+    if (req.method==='GET' && url.pathname.endsWith('/pitfall-binding') && delayedBinding) {
+      const pause=delayedBinding; delayedBinding=null; pause.started(); await pause.release;
+    }
     if (req.method === 'POST') {
       posts++;
+      if (url.pathname.endsWith('/pitfall-binding')) {
+        let raw=''; for await (const chunk of req) raw+=chunk;
+        const target=savedBinding.note_id ? null : pitfallNote.id, version=target ? pitfallNote.revision : null;
+        assert.deepEqual(JSON.parse(raw),{owner_id:'owner',session_id:'check-1',event_key:pitfallEvents[1].event_key,
+          expected_revision:savedBinding.revision,note_id:target,note_revision:version,confirmed:true});
+        assert.equal(req.headers['x-csrf-token'],'fixture-csrf');
+        savedBinding={revision:savedBinding.revision+1,note_id:target,note_revision:version};
+        res.setHeader('Content-Type','application/json');return res.end(JSON.stringify(pitfallResponse()));
+      }
       if (url.pathname.endsWith('/handbook/publish')) {
         let raw=''; for await (const chunk of req) raw+=chunk;
         assert.deepEqual(JSON.parse(raw), {owner_id:'owner',project:hbDraft.project,filename:hbDraft.filename,confirmed:true,preview_id:hbDraft.preview_id});
@@ -215,6 +242,52 @@ const server = http.createServer(async (req, res) => {
     for(const status of ['已交付','已匹配，等待交付回执','未发提醒']) await failures.getByText(status,{exact:true}).waitFor();
     await failures.screenshot({path:path.join(output,'13-pitfall-events.png')});
     checks.push('observed tool failures display separate receipt states without exposing private note text');
+    const row=failures.getByRole('row').filter({hasText:'check-1'});
+    const enter=row.getByRole('button',{name:'关联已有避坑经验'});
+    assert.equal(await failures.getByRole('row').filter({hasText:'check-2'}).getByRole('button').count(),0);
+    await enter.click();
+    const panel=page.getByRole('region',{name:'关联已有避坑经验'});
+    await panel.getByLabel('选择已有避坑或手工经验').selectOption(pitfallNote.id);
+    for(const text of ['数据核对','check-1',pitfallEvents[1].fingerprint,'12:00:07',pitfallNote.problem,
+      pitfallNote.solution,pitfallNote.reusable_experience]) assert.ok((await panel.innerText()).includes(text),text);
+    const conditions=panel.getByRole('region',{name:'适用条件'});
+    assert.match(await conditions.innerText(),/操作系统[\s\S]*linux[\s\S]*工具[\s\S]*bash/);
+    const beforeBinding=posts;
+    await panel.getByRole('button',{name:'核对关联'}).click();
+    assert.match(await conditions.innerText(),/操作系统[\s\S]*linux[\s\S]*工具[\s\S]*bash/);
+    assert.equal(posts,beforeBinding);
+    await page.setViewportSize({width:390,height:850});
+    assert.equal(await panel.evaluate(p=>p.scrollWidth<=p.clientWidth+1),true);
+    await page.waitForFunction(()=>!document.querySelector('#toast-box .toast'));
+    await panel.screenshot({path:path.join(output,'14-pitfall-binding-mobile.png')});
+    await panel.getByRole('button',{name:'确认关联',exact:true}).click();
+    await panel.getByText('已关联所选经验。',{exact:true}).waitFor();
+    await row.getByText('已匹配，等待交付回执',{exact:true}).waitFor();
+    assert.equal(posts,beforeBinding+1);
+    await panel.getByRole('button',{name:'解除关联',exact:true}).click();
+    assert.equal(posts,beforeBinding+1);
+    await panel.getByRole('button',{name:'确认解除关联',exact:true}).click();
+    await panel.getByText('已解除关联。',{exact:true}).waitFor();
+    assert.equal(posts,beforeBinding+2);
+    await page.setViewportSize({width:1440,height:1000});
+    await panel.getByRole('button',{name:'关闭',exact:true}).click();
+    let resumeRead;
+    const release=new Promise(resolve=>{resumeRead=resolve;});
+    const started=new Promise(resolve=>{delayedBinding={started:resolve,release};});
+    await enter.click(); await started;
+    try {
+      await page.locator('#ctx-lib-sel').selectOption('peer');
+      await page.waitForFunction(()=>EvolvMemV2.state.libraryCtx==='peer' && EvolvMemV2.session.dataReady);
+      const late=page.waitForResponse(r=>r.url().includes('/pitfall-binding?'));
+      resumeRead();await late;
+      assert.equal(await panel.count(),0);
+      assert.equal(await page.getByText(pitfallNote.solution,{exact:true}).count(),0);
+      await page.locator('#ctx-lib-sel').selectOption('owner');
+      await enter.waitFor();
+      assert.equal(await panel.count(),0);
+      assert.equal(posts,beforeBinding+2);
+    } finally { resumeRead(); }
+    checks.push('owner inspects the observed event and original text, confirms link and removal, and rejects late reads across library switches');
     await page.locator('[data-act="goto-tab"][data-route="skills"]').first().click();
     await page.locator('[data-act="open-skill-detail"]').first().click();
     assert.equal(await page.getByRole('button', { name: '反事实评测 · 待开发', exact: true }).isDisabled(), true);
@@ -305,7 +378,7 @@ const server = http.createServer(async (req, res) => {
     mode = 'normal'; await page.getByRole('button', { name: /重新加载|重新核对/ }).click();
     await page.getByRole('heading', { name: 'Skill 目录', exact: true }).waitFor();
     checks.push('HTTP failure shows error, never demo; retry recovers current page');
-    assert.equal(posts, 7); assert.deepEqual(errors, []);
+    assert.equal(posts, 9); assert.deepEqual(errors, []);
     fs.writeFileSync(path.join(output, 'browser-results.json'), JSON.stringify({ checks, posts, errors }, null, 2));
     console.log(JSON.stringify({ checks, posts, errors }));
   } finally { await browser.close(); server.close(); }

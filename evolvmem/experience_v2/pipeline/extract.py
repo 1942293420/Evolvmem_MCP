@@ -35,7 +35,7 @@ EXTRACT_SYSTEM_PROMPT = (
     f'{{"skip_reason":"","category":"{"|".join(CATEGORIES)}",'
     '"problem":"<=100字场景与表象(勿剧透根因结论解法)","solution":"<=200字真实根因与具体做法",'
     '"reusable_experience":"<=100字带适用前提的规则","kind":"env_fact|pitfall|procedure|preference|decision",'
-    '"misbelief":"<=140字当时误以为何，无则留空","scope":{"system":"...","os":"..."}}'
+    '"misbelief":"<=140字当时误以为何，无则留空","scope":{}}。scope只写有依据的适用条件，未知留空。报错签名由程序核实。'
 )
 
 
@@ -113,8 +113,20 @@ def _resolve_verified_evidence(
     *,
     library: str,
     valid_record_indices: Sequence[int],
+    native_positions: bool = False,
 ) -> list[dict[str, Any]]:
     src = moment.session_id
+    if native_positions:
+        positions = [moment.event_range[0]]
+        if moment.kind == 'fail_to_success' and moment.event_range[1] != positions[0]:
+            positions.append(moment.event_range[1])
+        if not all(0 <= pos < len(valid_record_indices) for pos in positions):
+            return []
+        return [
+            {'library': library or 'default', 'source': moment.evidence_pointers[0]['source_ref'],
+             'event': valid_record_indices[pos], 'line_no': valid_record_indices[pos]}
+            for pos in positions
+        ] if moment.evidence_pointers else []
     ev_num = max(1, int(moment.event_range[0]) if moment.event_range else 1)
     if moment.evidence_pointers:
         ptr = moment.evidence_pointers[0]
@@ -139,6 +151,7 @@ def extract_moment(
     owner_id: str | None = None,
     library: str = 'default',
     valid_record_indices: Sequence[int] = (),
+    native_positions: bool = False,
     is_shadow: bool = False,
     budget: BudgetConfig | None = None,
     max_output_tokens: int = 800,
@@ -201,7 +214,8 @@ def extract_moment(
         kind = 'pitfall'
     misbelief = _clean_line(obj.get('misbelief'), L0_LIMITS['misbelief'])
     scope = obj.get('scope') if isinstance(obj.get('scope'), dict) else {}
-    evidence = _resolve_verified_evidence(moment, library=library, valid_record_indices=valid_record_indices)
+    evidence = _resolve_verified_evidence(moment, library=library, valid_record_indices=valid_record_indices,
+                                          native_positions=native_positions)
 
     payload = {
         'category': category,

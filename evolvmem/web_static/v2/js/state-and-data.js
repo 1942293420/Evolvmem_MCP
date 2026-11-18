@@ -493,6 +493,7 @@
     const s = E.state;
     s.gateControlPending = null;
     s.handbookView = null;
+    s.pitfallBindingView = null;
     s.histProjectQuery = ""; s.histProjectOpen = false; s.histProjectActiveIndex = -1;
     Object.keys(s).forEach(function (key) { if (Array.isArray(s[key]) && key !== "availableLibraries") s[key] = []; });
     ["liveMetrics", "liveEvolution", "livePipeline", "liveHistory", "liveControl"].forEach(function (key) { s[key] = null; });

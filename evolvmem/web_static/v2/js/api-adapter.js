@@ -62,6 +62,11 @@
   }
   function requestContext(){return {state:E.state,view:viewKey(),session:E.session || null,ticket:E.session?E.session.capture():null};}
   function currentRequest(scope){return !!scope && scope.state===E.state && scope.view===viewKey() && (!scope.ticket || (scope.session===E.session && E.session.isCurrent(scope.ticket)));}
+  function pitfallRequest(method, params, valid) {
+    if (typeof valid !== 'function' || !valid()) return Promise.resolve({status:409,data:{ok:false,error:'stale_view'}});
+    if (method === 'GET') return req(method, '/pitfall-binding' + qs(params), undefined, valid, {preserveOnError:true});
+    return req(method, '/pitfall-binding', params, valid);
+  }
 
   function historyMetadata(block) {
     const count = value => Number.isInteger(value) && value >= 0 ? value : null;
@@ -566,6 +571,12 @@
     },
     handbookPublish(params, valid) {
       return req("POST", "/handbook/publish", params, valid);
+    },
+    pitfallBinding(params, valid) {
+      return pitfallRequest('GET', params, valid);
+    },
+    savePitfallBinding(params, valid) {
+      return pitfallRequest('POST', params, valid);
     },
     async loadControl() {
       const requestScope=requestContext();

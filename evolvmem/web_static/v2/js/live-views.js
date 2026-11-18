@@ -113,13 +113,14 @@
     if (!data.length) return help + '<p role="status">启用后还没有记录到可识别的工具失败。</p></section>';
     const kinds = { module: '缺少模块', code: '错误代码', mechanism: '错误原因', diagnostic: '诊断信息' };
     const states = { silent: '未发提醒', offered: '已匹配，等待交付回执', delivered: '已交付' };
-    return help + '<div class="table-wrap"><table><thead><tr><th>时间</th><th>项目与会话</th><th>报错类型</th><th>提醒情况</th></tr></thead><tbody>' +
+    return help + E.pitfallBinding.render() + '<div class="table-wrap"><table><thead><tr><th>发生时间</th><th>项目与会话</th><th>报错类型与指纹</th><th>当时的提醒情况</th><th>经验关联</th></tr></thead><tbody>' +
       data.map(row => {
         const note = row.note_id ? '<br><button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="' +
           esc(row.note_id) + '">' + esc(row.problem || '查看经验原文') + '</button>' : '';
-        return '<tr><td>' + esc(new Date(row.time).toLocaleString('zh-CN',{hour12:false})) + '</td><td>' +
+        return '<tr><td>' + esc(E.pitfallBinding.time(row.time)) + '</td><td>' +
           esc(row.project || '项目未绑定') + '<br><small>' + esc(row.session) + '</small></td><td>' +
-          esc(kinds[row.kind] || '其他') + '</td><td>' + esc(states[row.state] || '交付待核实') + note + '</td></tr>';
+          esc(kinds[row.kind] || '其他') + (row.fingerprint ? '<br><code>' + esc(row.fingerprint) + '</code>' : '') +
+          '</td><td>' + esc(states[row.state] || '交付待核实') + note + '</td><td>' + E.pitfallBinding.rowAction(row) + '</td></tr>';
       }).join('') + '</tbody></table></div></section>';
   }
 

@@ -13,6 +13,7 @@ from evolvmem.experience_v2.gate.dedupe import _resolve_gate_mode
 from evolvmem.experience_v2.gate.rules import L0_LIMITS
 from evolvmem.experience_v2.interception_store import update_decision_meta
 from evolvmem.experience_v2.llm_meter import BudgetConfig, estimate_tokens, metered_llm
+from evolvmem.experience_v2.pitfall_trigger import reconciled_scope, without_signature
 from evolvmem.experience_v2.writer import ExperienceWriter, Op, TicketIssuer
 from evolvmem.product_policy import load_policy
 
@@ -194,8 +195,10 @@ def assess_l3_shadow(
         'valid_judgment': valid_judgment,
         'confidence': conf,
         'reason': _clip_single_line(obj.get('reason') or f'L3 判定为 {rel}', 200),
-        'incumbent_scope': obj.get('incumbent_scope') if isinstance(obj.get('incumbent_scope'), dict) else {},
-        'challenger_scope': obj.get('challenger_scope') if isinstance(obj.get('challenger_scope'), dict) else (scope or {}),
+        'incumbent_scope': reconciled_scope(valid_ids[target_id]['scope'], obj['incumbent_scope'])
+            if isinstance(obj.get('incumbent_scope'), dict) and obj['incumbent_scope'] else {},
+        'challenger_scope': reconciled_scope(scope, obj['challenger_scope'])
+            if isinstance(obj.get('challenger_scope'), dict) else (scope or {}),
         'misbelief_problem': _clip_single_line(obj.get('misbelief_problem'), L0_LIMITS['problem']),
         'misbelief_solution': _clip_single_line(obj.get('misbelief_solution'), L0_LIMITS['solution']),
         'misbelief_reusable': _clip_single_line(obj.get('misbelief_reusable'), L0_LIMITS['reusable_experience']),
@@ -220,6 +223,9 @@ def _create_note_via_writer(
     valid_from: datetime | None = None,
 ) -> str:
     ticket = issuer.issue(proposal_uid=proposal_uid, decision_id=decision_id, lane='gated')
+    note_scope = scope_override if scope_override is not None else row_data['scope']
+    if row_data['source_kind'] == 'agent':
+        note_scope = without_signature(note_scope)
     resp = writer.apply(
         conn,
         ticket,
@@ -235,7 +241,7 @@ def _create_note_via_writer(
             origin='pipeline' if row_data['source_kind'] == 'pipeline' else 'agent',
             kind=row_data['kind'],
             misbelief=row_data['misbelief'],
-            scope=scope_override if scope_override is not None else row_data['scope'],
+            scope=note_scope,
             evidence=row_data['evidence'],
             importance=row_data['importance'],
             pinned=row_data['pinned'],
@@ -262,11 +268,12 @@ def _spawn_refuted_misbelief_proposal(
     reus = judgment['misbelief_reusable'] or _clip_single_line(row_data['reusable_experience'], L0_LIMITS['reusable_experience'])
     mis = judgment['misbelief_text'] or _clip_single_line(f"曾误信：{incumbent['solution']}", L0_LIMITS['misbelief'])
     mis_uid = 'prop-' + uuid.uuid4().hex[:20]
+    scope = without_signature(row_data['scope'])
     canonical = json.dumps(
         {
             'op': 'add', 'category': row_data['category'], 'kind': 'pitfall',
             'problem': prob, 'solution': sol, 'reusable_experience': reus,
-            'misbelief': mis, 'scope': row_data['scope'], 'evidence': row_data['evidence'],
+            'misbelief': mis, 'scope': scope, 'evidence': row_data['evidence'],
             'source_track': row_data['source_track'],
         },
         ensure_ascii=False,
@@ -286,7 +293,7 @@ def _spawn_refuted_misbelief_proposal(
         """,
         (
             mis_uid, row_data['owner_id'], row_data['category'], prob, sol, reus,
-            mis, json.dumps(row_data['scope'], ensure_ascii=False), canonical,
+            mis, json.dumps(scope, ensure_ascii=False), canonical,
             json.dumps(row_data['evidence'], ensure_ascii=False), row_data['source_track'],
             row_data['agent_client'], row_data['model'], row_data['device_id'], row_data['actor_id'],
             row_data['session_id'], f'l3-misbelief:{proposal_uid}', max(6, row_data['importance']),

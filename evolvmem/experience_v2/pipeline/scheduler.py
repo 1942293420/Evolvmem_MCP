@@ -393,6 +393,8 @@ class PipelineScheduler:
         return proposals_cnt, tokens_total
 
     def _run_live_moments(self, conn, *, session: HistorySession, segment_hash: str, moments, valid_indices: list[int]) -> tuple[int, int]:
+        from evolvmem.experience_v2.pipeline.pitfall_evidence import CandidateFailures
+        failures = CandidateFailures(session, self.owner_id)
         extracted = extract_session_moments(
             conn,
             moments,
@@ -403,6 +405,7 @@ class PipelineScheduler:
             library=session.summary.library or 'default',
             valid_record_indices=valid_indices,
             is_shadow=False,
+            native_positions=session.native_records and session.summary.adapter in ('claude', 'codex'),
             budget=self.budget,
         )
         proposals_cnt = 0
@@ -422,6 +425,7 @@ class PipelineScheduler:
                 record_pipeline_interception(conn, owner_id=self.owner_id, track=self.track, session_id=session.summary.session_id, source_ref=src_ref, segment_hash=segment_hash, moment=mom, intercept_layer='Extract', reason_code=ext.skip_reason, agent_client=attr.client, model=self.flash_model, candidate_json=ext.payload, llm_call_id=ext.call_id, tokens_used=ext.tokens_used)
                 continue
             p = ext.payload
+            scope, evidence = failures.bind(p, mom if mom and mom.moment_id == ext.moment_id else None)
             req_prefix = 'bf' if self.track == 'backfill' else 'pipe'
             req_id = f'{req_prefix}-{safe_sid}-{segment_hash[:8]}-{idx}'
             try:
@@ -440,8 +444,8 @@ class PipelineScheduler:
                         'solution': p['solution'],
                         'reusable_experience': p['reusable_experience'],
                         'misbelief': p.get('misbelief', ''),
-                        'scope': p.get('scope', {}),
-                        'evidence': p['evidence'],
+                        'scope': scope,
+                        'evidence': evidence,
                         'source_track': self.track,
                         'session_id': session.summary.session_id,
                     },
