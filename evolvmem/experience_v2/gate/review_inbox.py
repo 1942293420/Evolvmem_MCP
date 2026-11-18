@@ -6,7 +6,7 @@ import json
 from typing import Any
 import uuid
 
-from evolvmem.experience_v2.gate import category_policy
+from evolvmem.experience_v2.gate import category_policy, review_guidance
 from evolvmem.experience_v2.gate.rules import REASON_CODES
 from evolvmem.experience_v2.writer import (
     CATEGORIES,
@@ -250,6 +250,7 @@ class ReviewInboxService:
             agent_client, model, device_id, session_id, _state, importance,
         ) = row
 
+        review_guidance.for_proposal(conn, owner_id, proposal_uid, freeze=True)
         gate_verdict, gate_conf, gate_reason = _latest_gate_decision(conn, proposal_uid)
         review_id = f'rev-{uuid.uuid4().hex[:16]}'
         decision_id: str | None = None

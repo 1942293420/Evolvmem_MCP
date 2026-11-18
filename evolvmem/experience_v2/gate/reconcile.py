@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal
 import uuid
 
 from evolvmem.experience_v2.control.agent_identity import normalize_model_name
-from evolvmem.experience_v2.gate import category_policy
+from evolvmem.experience_v2.gate import category_policy, review_guidance
 from evolvmem.experience_v2.gate.rules import L0_LIMITS
 from evolvmem.experience_v2.interception_store import update_decision_meta
 from evolvmem.experience_v2.llm_meter import BudgetConfig, estimate_tokens, metered_llm
@@ -114,6 +114,7 @@ def assess_l3_shadow(
     session_id: str | None = None,
     proposal_uid: str | None = None,
     is_shadow: bool = True,
+    guidance: tuple | list = (),
     budget: BudgetConfig | None = None,
 ) -> dict[str, Any]:
     """Read-only L3 classification against active notes, enforcing judge != proposer."""
@@ -144,6 +145,7 @@ def assess_l3_shadow(
         f"P: {problem}\nS: {solution}\nR: {reusable_experience}\n\n"
         "候选旧经验:\n" + '\n'.join(cand_lines)
     )
+    user_prompt += review_guidance.judge_context(guidance)
     res = metered_llm(
         track=track,
         stage='l3_reconcile',
@@ -331,6 +333,7 @@ def run_l3_reconcile_gate(
         'embedding': row[18],
     }
 
+    refs = review_guidance.for_proposal(conn, row_data['owner_id'], proposal_uid, freeze=True)
     judgment = assess_l3_shadow(
         conn,
         owner_id=row_data['owner_id'],
@@ -347,6 +350,7 @@ def run_l3_reconcile_gate(
         session_id=row_data['session_id'],
         proposal_uid=proposal_uid,
         is_shadow=False,
+        guidance=refs,
         budget=budget,
     )
 
@@ -370,7 +374,7 @@ def run_l3_reconcile_gate(
                          or incumbent.get('pinned') or incumbent.get('importance', 0) >= 8)
             safe_partial = rel is None and judgment['confidence'] >= 0.90
             allow = ((mode == 'auto' or (mode == 'partial' and safe_partial))
-                     and not protected and judgment.get('valid_judgment', True))
+                     and not protected and not any(r['needs_check'] for r in refs) and judgment.get('valid_judgment', True))
             gate_mode = 'auto' if allow else 'review'
             if not allow and rel == 'duplicate':
                 meta_l3['held_for_category_review'] = True

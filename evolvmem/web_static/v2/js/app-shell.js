@@ -335,7 +335,7 @@
     }
     if (act === "set-sim") { if(E.session)return false;s.simMode = ds.mode || "normal"; E.closeDrawer(); return true; }
     if (act === "select-agent") { s.selectedAgentName = ds.name; return true; }
-    if (act === "select-proposal") { s.selectedProposalUid = ds.uid; s.editingUid = null; s.rejectBoxOpen = false; return true; }
+    if (act === "select-proposal") { s.selectedProposalUid = ds.uid; if (s.apiMode === "live") E.api.loadReviewGuidance(ds.uid); s.editingUid = null; s.rejectBoxOpen = false; return true; }
     if (act === "toggle-reject-box") { s.rejectBoxOpen = !s.rejectBoxOpen; return true; }
     if (act === "exp-subtab") {
       s.expSubtab = ds.sub;
@@ -465,11 +465,20 @@
       }
       return true;
     }
+    if (act === "review-note-choice") {
+      const p=s.proposals.find(x => x.uid === ds.uid);
+      if (p && p.status === "pending") {
+        const parts=(p.reasonDraft || "").split("；").filter(Boolean);
+        if (!parts.includes(ds.note)) parts.push(ds.note);
+        p.reasonDraft=parts.join("；").slice(0,1000);
+      }
+      return true;
+    }
     if (act === "approve-prop") {
       const p = s.proposals.find(function (x) { return x.uid === ds.uid; });
       if (p && p.status === "pending") {
         if (s.apiMode === "live" && E.api) {
-          E.api.decideProposal(p.uid, p._edited ? "edit_accept" : "accept", null, p._edited ? { problem: p.problem, solution: p.solution, reusable_experience: p.reusable } : null);
+          E.api.decideProposal(p.uid, p._edited ? "edit_accept" : "accept", null, p._edited ? { problem: p.problem, solution: p.solution, reusable_experience: p.reusable } : null, p.reasonDraft || "");
           return false;
         }
         p.status = "approved";
@@ -496,7 +505,7 @@
       const p = s.proposals.find(function (x) { return x.uid === ds.uid; });
       if (p && p.status === "pending") {
         if (s.apiMode === "live" && E.api) {
-          E.api.decideProposal(p.uid, "reject", ds.reason, null);
+          E.api.decideProposal(p.uid, "reject", ds.reason, null, p.reasonDraft || "");
           return false;
         }
         p.status = "rejected"; p.rejectReason = ds.reason; s.rejectBoxOpen = false;
@@ -719,7 +728,11 @@
     doc.addEventListener("input", function (ev) {
       const s = E.state;
       const t = ev.target;
-      if (t.id === "exp-f-q") { s.expFilters.q = t.value; if (s.apiMode === "live" && E.api) E.api.scheduleExperienceSearch(); else E.renderAll(); }
+      if (t.dataset && t.dataset.reviewNote) {
+        const p = s.proposals.find(x => x.uid === t.dataset.reviewNote);
+        if (p) p.reasonDraft = t.value;
+      }
+      else if (t.id === "exp-f-q") { s.expFilters.q = t.value; if (s.apiMode === "live" && E.api) E.api.scheduleExperienceSearch(); else E.renderAll(); }
       else if (t.id === "int-f-q") { s.intFilters.q = t.value; E.renderAll(); }
       else if (t.id === "hist-q") {
         s.histQuery = t.value;

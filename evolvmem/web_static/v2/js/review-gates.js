@@ -122,5 +122,18 @@
       (options.blind ? '盲审期间可查看环节用途，提交人工决定后揭晓本条结果。' : '“未记录”表示这条提议没有该环节的单独记录。') +
       '</p><ol class="gate-stepper">' + rows.join("") + '</ol></section>';
   }
-  E.reviewGates = {recommendation, renderStages, outcome, lastStep, reasonName};
+  function guidance(p) {
+    if (!p.guidance) return '<p class="muted">正在读取相关审核记录…</p>';
+    if (!p.guidance.length) return '<p class="muted">本条没有可引用的相似审核理由。</p>';
+    return '<section class="panel" aria-label="相似候选的审核依据"><h3>参考你以前的审核</h3>' + p.guidance.map(r => {
+      const why = [r.reason && reasonName(r.reason), r.note].filter(Boolean).join(' · ') || '当时没有填写';
+      const decision = {accept:'通过',edit_accept:'修改后通过',reject:'驳回',rescue:'救回'}[r.verdict] || '已处理';
+      const edits = Object.entries(r.changed || {}).map(([k,v]) => '<p>' + esc(fields[k] || k) + '从「' + esc(v.before) + '」改为「' + esc(v.after) + '」。</p>').join('');
+      return '<article><p><strong>' + esc(r.check) + '</strong></p><p>上次' + esc(decision) + ' · ' + esc(why) + '</p>' +
+        '<details><summary>查看上次审核的原文 · ' + esc(r.problem) + '</summary><p>问题 · ' + esc(r.problem) +
+        '</p><p>做法 · ' + esc(r.solution) + '</p><p>经验 · ' + esc(r.reusable_experience) + '</p>' + edits +
+        '<small>' + esc(E.formatHistoryTime(r.reviewed_at)) + ' · ' + esc(r.review_id) + '</small></details></article>';
+    }).join('') + '</section>';
+  }
+  E.reviewGates = {recommendation, renderStages, outcome, lastStep, reasonName, guidance};
 })(typeof window !== "undefined" ? window : globalThis);

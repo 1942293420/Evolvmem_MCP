@@ -6,7 +6,7 @@ import math
 from typing import Any, Sequence
 import uuid
 
-from evolvmem.experience_v2.gate import category_policy
+from evolvmem.experience_v2.gate import category_policy, review_guidance
 from evolvmem.experience_v2.writer import ExperienceWriter, Op, TicketIssuer
 
 DEFAULT_DEDUPE_THRESHOLD = 0.88
@@ -115,7 +115,8 @@ def run_l1_dedupe(
             )
             if category_policy.enabled():
                 mode = category_policy.admission_mode(conn, owner_id, track, category, proposal_uid)
-                if (mode == 'review' or (mode == 'partial' and best_sim < 0.95) or op != 'add'
+                refs = review_guidance.for_proposal(conn, owner_id, proposal_uid, freeze=True)
+                if (mode == 'review' or any(r['needs_check'] for r in refs) or (mode == 'partial' and best_sim < 0.95) or op != 'add'
                         or pinned or importance >= 8 or match[2] or match[3] >= 8):
                     conn.execute("""UPDATE proposal_decisions SET meta_json=meta_json ||
                         '{"held_for_category_review":true}'::jsonb WHERE decision_id=%s""", (decision_id,))

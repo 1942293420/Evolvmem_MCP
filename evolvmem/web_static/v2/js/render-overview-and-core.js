@@ -288,6 +288,8 @@
             </div>
 
             ${E.reviewGates.recommendation(sel, hideGate, true)}
+            ${E.isProduction() ? '<div id="review-guidance-' + esc(sel.uid) + '">' + E.reviewGates.guidance(sel) + '</div>' : ''}
+            ${sel.review ? '<p><strong>你的审核理由</strong>　' + esc([sel.review.user_reason && E.reviewGates.reasonName(sel.review.user_reason), sel.review.note].filter(Boolean).join(' · ') || '当时没有填写') + '</p>' : ''}
 
             ${isEdit ? `
               <div style="display:flex;flex-direction:column;gap:12px">
@@ -330,6 +332,8 @@
             `}
 
             ${sel.status === "pending" && !isEdit ? `
+              <label><strong>审核理由（选填）</strong><textarea data-review-note="${esc(sel.uid)}" maxlength="1000" rows="2" style="width:100%" placeholder="写下为什么值得存，或需要补什么。以后审核相似候选时可回看。">${esc(sel.reasonDraft || "")}</textarea></label>
+              <div class="tag-row" aria-label="常用审核理由">${['已有原始证据','以后还能复用','已写清适用范围'].map(x => '<button type="button" class="btn btn-sm" data-act="review-note-choice" data-uid="' + esc(sel.uid) + '" data-note="' + esc(x) + '">' + esc(x) + '</button>').join('')}</div>
               <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
                 <button type="button" class="btn btn-ok" data-act="approve-prop" data-uid="${esc(sel.uid)}" ${w ? "" : "disabled"}>✓ 通过并正式入库</button>
                 <button type="button" class="btn" data-act="start-edit" data-uid="${esc(sel.uid)}" ${w ? "" : "disabled"}>✎ 编辑措辞</button>
@@ -337,7 +341,7 @@
               </div>
               ${s.rejectBoxOpen && w ? `
                 <div style="padding:14px;border-radius:11px;background:var(--bg-subtle);border:1px solid var(--danger-border);display:flex;flex-direction:column;gap:8px">
-                  <div style="font-size:13px;font-weight:700;color:var(--danger)">请选择驳回原因（计入系统自动校准统计）：</div>
+                  <div style="font-size:13px;font-weight:700;color:var(--danger)">选择本次驳回原因</div>
                   <div class="tag-row">
                     ${E.REJECT_REASONS.map(function (r) {
                       return `<button type="button" class="btn btn-sm" data-act="reject-prop" data-uid="${esc(sel.uid)}" data-reason="${esc(r[0])}">${esc(r[1])}</button>`;

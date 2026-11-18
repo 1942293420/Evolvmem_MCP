@@ -278,13 +278,30 @@
       const requestScope=requestContext();
       if (E.state.apiMode !== "live" || !E.canWrite()) return;
       const s=E.state;
-      const res = await req("GET", "/review-inbox" + qs({ source_track: s.inboxTrack, include_decided: "1" }));
-      if(!currentRequest(requestScope))return null;
+      const track = s.inboxTrack;
+      const drafts = new Map(s.proposals.map(p => [p.uid, p.reasonDraft || ""]));
+      const res = await req("GET", "/review-inbox" + qs({ source_track: track, include_decided: "1" }));
+      if(!currentRequest(requestScope) || track !== s.inboxTrack)return null;
       if (res.status === 200 && res.data.ok) {
         const others = s.proposals.filter(function (p) { return p.track !== s.inboxTrack; });
         s.proposals = (res.data.items || []).map(normalizeProp).concat(others);
         if (res.data.track_agreement) s.trackAgreement = res.data.track_agreement;
         s.shadowMode = !!res.data.shadow_mode;
+        s.proposals.forEach(p => { p.reasonDraft = p.reasonDraft || drafts.get(p.uid) || ""; });
+        const chosen = s.proposals.find(p => p.track===track && p.uid===s.selectedProposalUid) || s.proposals.find(p => p.track===track);
+        if (chosen) await this.loadReviewGuidance(chosen.uid);
+      }
+    },
+
+    async loadReviewGuidance(uid) {
+      const ctx=requestContext(), p=E.state.proposals.find(x=>x.uid===uid);
+      if (!p || p.guidance || !E.canWrite()) return;
+      const res=await req("GET","/review-inbox/guidance"+qs({proposal_uid:uid}));
+      if (!currentRequest(ctx) || !E.state.proposals.includes(p)) return;
+      if (res.status===200 && res.data.ok) {
+        p.guidance=res.data.items || [];
+        const node=root.document?.getElementById("review-guidance-"+uid);
+        if (node) node.innerHTML=E.reviewGates.guidance(p);
       }
     },
 
@@ -624,9 +641,9 @@
       return res.status === 200 && res.data.ok ? res.data : null;
     },
 
-    async decideProposal(uid, verdict, reason, edits) {
+    async decideProposal(uid, verdict, reason, edits, note = "") {
       const requestScope=requestContext();
-      const res = await req("POST", "/review-inbox/decide", { proposal_uid: uid, user_verdict: verdict, user_reason: reason, edited_payload: edits });
+      const res = await req("POST", "/review-inbox/decide", { proposal_uid: uid, user_verdict: verdict, user_reason: reason, edited_payload: edits, note: note });
       if(!currentRequest(requestScope))return null;
       if (res.status !== 200 || !res.data.ok) {
         E.toast("提交失败：" + (res.data.error || res.status), "danger");

@@ -158,6 +158,17 @@ def rescue_interception(console: Any, session: Any, body: dict[str, Any]) -> dic
     return res
 
 
+def get_review_guidance(console, session, params):
+    from evolvmem.experience_v2.gate.review_guidance import for_proposal
+    _actor, owner, is_owner, _lib, _me = resolve_actor_and_library(console, session, params.get('owner_id'), need_experience=True)
+    _require_owner_interceptions(is_owner, 'owner_only_review_inbox')
+    with open_exp_pg(role='reader') as (_settings, conn):
+        try:
+            return {'ok': True, 'items': for_proposal(conn, owner, str(params.get('proposal_uid') or ''))}
+        except KeyError:
+            raise V2ApiError('proposal_not_found', 404) from None
+
+
 def get_review_inbox(console: Any, policy: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     inspect = str(params.get('inspect') or '') == '1'
     _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(

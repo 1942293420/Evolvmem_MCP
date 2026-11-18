@@ -4,7 +4,7 @@ const fs = require('node:fs'), path = require('node:path'), http = require('node
 const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evolvmem/web_static/v2');
 const output = process.env.EVOLVMEM_SCREENSHOTS || '/tmp/console-truth-browser';
 const me = { ok: true, current_user: { id: 'owner', is_admin: true }, libraries: [{ id: 'owner', display_name: '本人库', can_manage_history: true, can_manage_experience: true }, { id: 'peer', display_name: '授权库', can_read_history: true, can_read_experience: true }], policy: { experience_gate_mode: 'review' } };
-let mode = 'normal', posts = 0;
+let mode = 'normal', posts = 0, lastReview = null;
 const lifecycleNote = {id:'confidence-note',problem:'核对发货规则',solution:'检查验证记录',reusable_experience:'先核对反馈',category:'业务经验',
   confidence_a:1,confidence_b:4,stability:.2,revision:5,status:'dormant',origin:'manual'};
 const reviewed = {
@@ -32,6 +32,8 @@ function api(url) {
   }
   if (url.pathname.endsWith('/experiences/test-delivery-note/trace')) return {ok:true, note:{
     id:'test-delivery-note', problem:'如何核对运单？', solution:'先核对订单。再核对运单。', reusable_experience:'逐笔比对原始单号。', category:'业务经验', revision:2}};
+  if (url.pathname.endsWith('/review-inbox/guidance')) return {ok:true, items:url.searchParams.get('proposal_uid')==='second' ? [
+    {review_id:'real-review-fixture',proposal_uid:'prior',verdict:'reject',reason:'wrong_scope',note:'请写清适用平台',problem:'此前运单校验',solution:'按平台核对运费',reusable_experience:'逐单查运费',changed:{},check:'核对适用平台、环境或范围是否写清',reviewed_at:'2026-11-18T04:00:00Z'}] : []};
   if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
   if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, category_gates: {
     enabled: true, thresholds: {partial:[20,80,75], auto:[50,90,85]},
@@ -51,6 +53,11 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname.startsWith('/api/') || url.pathname === '/auth/ops/status') {
     if (req.method === 'POST') {
       posts++;
+      if (url.pathname.endsWith('/review-inbox/decide')) {
+        let raw=''; for await (const chunk of req) raw+=chunk;
+        lastReview=JSON.parse(raw);
+        res.setHeader('Content-Type','application/json'); return res.end(JSON.stringify({ok:true}));
+      }
       if (url.pathname.endsWith('/experiences/write')) {
         let raw=''; for await (const chunk of req) raw+=chunk;
         const data=JSON.parse(raw);
@@ -149,6 +156,18 @@ const server = http.createServer(async (req, res) => {
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => EvolvMemV2.state.selectedProposalUid === 'second');
     assert.equal(await proposal.evaluate(el => el === document.activeElement), true);
+    const guidance = page.getByRole('region',{name:'相似候选的审核依据'});
+    await guidance.getByText('上次驳回', {exact:false}).waitFor();
+    await guidance.locator('summary').click();
+    await guidance.getByText('做法 · 按平台核对运费').waitFor();
+    const noteField=page.getByLabel('审核理由（选填）');
+    await page.getByRole('button',{name:'已有原始证据',exact:true}).click();
+    assert.equal(await noteField.inputValue(),'已有原始证据');
+    await noteField.fill('已注明平台并复核运费');
+    await page.getByRole('button',{name:'驳回提议',exact:false}).click();
+    assert.equal(await noteField.inputValue(),'已注明平台并复核运费');
+    await page.screenshot({path:path.join(output,'10-review-guidance.png'),animations:'disabled'});
+    checks.push('historical human reason, source text, preserved rationale draft');
     await page.locator('.prop-check[data-uid="first"]').check();
     assert.equal(await page.evaluate(() => EvolvMemV2.state.selectedProposalUid), 'second');
     await page.getByRole('button', {name: '查看各环节'}).click();
@@ -157,6 +176,9 @@ const server = http.createServer(async (req, res) => {
     assert.equal(await dialog.locator('.gate-step .badge').allTextContents().then(labels => labels.every(x => x === '盲审中')), true);
     assert.doesNotMatch(await dialog.innerText(), /rule-l0|建议不入库|1\.0/);
     await page.keyboard.press('Escape');
+    await Promise.all([page.waitForResponse(r=>r.url().includes('/review-inbox?')),
+      page.getByRole('button',{name:'通过并正式入库',exact:false}).click()]);
+    assert.equal(lastReview.user_verdict,'accept'); assert.equal(lastReview.note,'已注明平台并复核运费');
     await page.locator('[data-act="select-proposal"][data-uid="reviewed"]').click();
     await page.getByText('人工已采纳 · 已入库', {exact:true}).waitFor();
     const summary = page.getByRole('region', {name: '系统建议'});
@@ -211,7 +233,7 @@ const server = http.createServer(async (req, res) => {
     mode = 'normal'; await page.getByRole('button', { name: /重新加载|重新核对/ }).click();
     await page.getByRole('heading', { name: 'Skill 目录', exact: true }).waitFor();
     checks.push('HTTP failure shows error, never demo; retry recovers current page');
-    assert.equal(posts, 2); assert.deepEqual(errors, []);
+    assert.equal(posts, 3); assert.deepEqual(errors, []);
     fs.writeFileSync(path.join(output, 'browser-results.json'), JSON.stringify({ checks, posts, errors }, null, 2));
     console.log(JSON.stringify({ checks, posts, errors }));
   } finally { await browser.close(); server.close(); }
