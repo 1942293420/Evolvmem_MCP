@@ -13,7 +13,8 @@ import secrets
 from typing import Any, Literal
 import uuid
 
-CATEGORIES = ('前端经验', '业务经验', '系统环境经验')
+from evolvmem.product_policy import EXPERIENCE_CATEGORIES as CATEGORIES
+
 _WRITE_SQL_RE = re.compile(
     r'(?is)\b(?:insert\s+into|update|delete\s+from)\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?experience_notes\b'
 )

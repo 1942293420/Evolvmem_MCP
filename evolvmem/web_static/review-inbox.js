@@ -59,6 +59,7 @@
             <option ${item.category==='前端经验'?'selected':''}>前端经验</option>
             <option ${item.category==='业务经验'?'selected':''}>业务经验</option>
             <option ${item.category==='系统环境经验'?'selected':''}>系统环境经验</option>
+            <option ${item.category==='数据经验'?'selected':''}>数据经验</option>
           </select>
           <input data-field="problem" value="${esc(item.problem)}">
           <textarea data-field="solution" rows="2">${esc(item.solution)}</textarea>

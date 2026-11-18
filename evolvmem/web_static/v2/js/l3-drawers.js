@@ -280,6 +280,7 @@
             <option value="系统环境经验" ${cat === "系统环境经验" ? "selected" : ""}>系统环境经验</option>
             <option value="业务经验" ${cat === "业务经验" ? "selected" : ""}>业务经验</option>
             <option value="前端经验" ${cat === "前端经验" ? "selected" : ""}>前端经验</option>
+            <option value="数据经验" ${cat === "数据经验" ? "selected" : ""}>数据经验</option>
           </select>
         </label>
         <label><div class="muted" style="font-size:12.5px">Problem · 核心问题（≤120 字）</div><textarea id="rescue-prob" rows="2" style="width:100%">${esc(it.problem || it.title)}</textarea></label>

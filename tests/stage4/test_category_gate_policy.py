@@ -36,7 +36,9 @@ def test_real_samples_promote_by_one_step_and_rollback_is_durable(pg_s4_migrated
     assert (row['mode'], row['recent_agreed'], row['evaluable']) == ('review', 16, 54)
     assert evaluate(conn)['mode'] == 'review'  # A timer retry cannot re-promote on identical evidence.
     data = policy.dashboard(conn, 'owner-cal')
-    assert len(data['groups']) == 6
+    assert len(data['groups']) == 8
+    assert {(g['source_track'], g['mode'], g['evaluable']) for g in data['groups']
+            if g['category'] == '数据经验'} == {('live', 'review', 0), ('backfill', 'review', 0)}
     assert [e['to_mode'] for e in reversed(data['events'])] == ['partial', 'auto', 'review']
     assert data['events'][0]['reason'] == 'rolling_decline'
     assert policy.dashboard(conn, 'other')['events'] == []

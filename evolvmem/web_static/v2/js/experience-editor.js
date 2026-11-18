@@ -56,7 +56,7 @@
       <p class="secondary">${form.explicitHabit ? "写下以后要遵循的做法。点击保存后，这条习惯直接生效。" : "每条只记录一个问题。保存后会同时更新正文和检索向量。"}</p>
       ${form.explicitHabit ? '<label>适用项目（留空表示个人通用）<input id="habit-project" maxlength="200"></label>' : ''}
       <label><div><strong>经验分类</strong></div><select id="new-exp-cat" style="width:100%">
-        ${["系统环境经验","业务经验","前端经验"].map(cat => '<option' + (value.category === cat ? ' selected' : '') + '>' + esc(cat) + '</option>').join("")}
+        ${["系统环境经验","业务经验","前端经验","数据经验"].map(cat => '<option' + (value.category === cat ? ' selected' : '') + '>' + esc(cat) + '</option>').join("")}
       </select></label>
       <label><div><strong>核心问题</strong></div><textarea id="new-exp-prob" rows="3" maxlength="1000" style="width:100%" aria-describedby="new-exp-status new-exp-prob-error">${esc(value.problem || "")}</textarea><span id="new-exp-prob-error" style="display:block;color:var(--danger)" aria-live="polite"></span></label>
       <label><div><strong>解决办法</strong></div><textarea id="new-exp-sol" rows="4" maxlength="8000" style="width:100%" aria-describedby="new-exp-status new-exp-sol-error">${esc(value.solution || "")}</textarea><span id="new-exp-sol-error" style="display:block;color:var(--danger)" aria-live="polite"></span></label>

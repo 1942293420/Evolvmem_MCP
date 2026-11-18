@@ -245,6 +245,7 @@
             <option value="系统环境经验" ${f.category === "系统环境经验" ? "selected" : ""}>系统环境经验</option>
             <option value="业务经验" ${f.category === "业务经验" ? "selected" : ""}>业务经验</option>
             <option value="前端经验" ${f.category === "前端经验" ? "selected" : ""}>前端经验</option>
+            <option value="数据经验" ${f.category === "数据经验" ? "selected" : ""}>数据经验</option>
           </select>
           <input type="search" id="int-f-q" value="${esc(f.q)}" placeholder="搜索未入库候选问题、拦截原因或会话 ID…" style="flex:1;min-width:220px" />
           <span class="badge">当前命中 ${visible.length} 条</span>

@@ -406,12 +406,11 @@
 
     const f = s.expFilters;
     const basePool = (s.expLoading ? [] : s.experiences).filter(function (x) { return w || x.status === "active"; });
-    const catCounts = s.apiMode === "live" && s.expCategoryCounts ? Object.assign({all:Object.values(s.expCategoryCounts).reduce((a,b)=>a+b,0)},s.expCategoryCounts) : {
-      all: basePool.length,
-      前端经验: basePool.filter(function (x) { return x.category === "前端经验"; }).length,
-      业务经验: basePool.filter(function (x) { return x.category === "业务经验"; }).length,
-      系统环境经验: basePool.filter(function (x) { return x.category === "系统环境经验"; }).length
-    };
+    const categories = ["前端经验", "业务经验", "系统环境经验", "数据经验"];
+    const counts = s.apiMode === "live" && s.expCategoryCounts
+      ? s.expCategoryCounts
+      : Object.fromEntries(categories.map(category => [category, basePool.filter(x => x.category === category).length]));
+    const catCounts = { ...counts, all: Object.values(counts).reduce((sum, n) => sum + n, 0) };
     const effectiveStatus = w ? f.status : "active";
     const visible = basePool.filter(function (x) {
       if (f.category !== "all" && x.category !== f.category) return false;
@@ -430,9 +429,9 @@
     return `
       ${E.renderExpSubtabs("list")}
       <div class="cat-pills">
-        ${[["all", "全部分类"], ["前端经验", "前端经验"], ["业务经验", "业务经验"], ["系统环境经验", "系统环境经验"]].map(function (c) {
+        ${[["all", "全部分类"], ...categories.map(category => [category, category])].map(function (c) {
           return `<button type="button" class="cat-pill ${f.category === c[0] ? "active" : ""}" data-act="exp-cat" data-val="${esc(c[0])}">
-            <span>${esc(c[1])}</span><strong>${catCounts[c[0]]}</strong>
+            <span>${esc(c[1])}</span><strong>${catCounts[c[0]] ?? 0}</strong>
           </button>`;
         }).join("")}
       </div>

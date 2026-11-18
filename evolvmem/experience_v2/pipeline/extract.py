@@ -32,7 +32,7 @@ EXTRACT_SYSTEM_PROMPT = (
     '- one_off_bug：已修局部行号笔误。\n'
     '【防剧透铁律】：problem只写「任务场景+受阻表象或待决策问题」（<=100字），勿剧透事后根因、用户纠正结论或具体解法！\n'
     '仅输出单个JSON。保留时按下列字段完整填写；跳过时skip_reason填类型:原因，其余字段留空。\n'
-    '{"skip_reason":"","category":"前端经验|业务经验|系统环境经验",'
+    f'{{"skip_reason":"","category":"{"|".join(CATEGORIES)}",'
     '"problem":"<=100字场景与表象(勿剧透根因结论解法)","solution":"<=200字真实根因与具体做法",'
     '"reusable_experience":"<=100字带适用前提的规则","kind":"env_fact|pitfall|procedure|preference|decision",'
     '"misbelief":"<=140字当时误以为何，无则留空","scope":{"system":"...","os":"..."}}'

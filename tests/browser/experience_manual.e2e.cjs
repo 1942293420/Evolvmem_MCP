@@ -14,7 +14,7 @@ const output=process.env.EVOLVMEM_SCREENSHOTS||'/tmp/evolvmem-manual-screenshots
  const save=async()=>{await page.locator('#experience-form [type=submit]').click();await page.waitForSelector('#experience-dialog',{state:'hidden'});};
  try{
   await go('?origin=history&review=accepted');
-  assert.deepEqual(await page.locator('[data-experience-category] .experience-category-name').allTextContents(),['前端经验','业务经验','系统环境经验']);
+  assert.deepEqual(await page.locator('[data-experience-category] .experience-category-name').allTextContents(),['前端经验','业务经验','系统环境经验','数据经验']);
   assert.equal(await page.locator('#experience-new').count(),1);
   assert.equal(await page.locator('.experience-progress,[name=origin],[name=review],[name=status]').count(),0);
   assert.equal(await page.locator('.experience-entry').count(),0);assert.equal(await page.evaluate(()=>isSecureContext),false);

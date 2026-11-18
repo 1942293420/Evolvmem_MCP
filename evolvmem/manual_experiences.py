@@ -14,7 +14,8 @@ import re
 import sqlite3
 import uuid
 
-CATEGORIES = ('前端经验', '业务经验', '系统环境经验')
+from evolvmem.product_policy import EXPERIENCE_CATEGORIES as CATEGORIES
+
 FIELDS = ('category', 'problem', 'solution', 'reusable_experience')
 NOTE_ID = re.compile(r'manual-[a-f0-9]{32}\Z')
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{7,127}\Z', re.ASCII)

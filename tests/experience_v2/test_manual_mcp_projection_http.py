@@ -45,9 +45,9 @@ def test_mcp_create_edit_replay_cas_and_encoder_outage(db,live_server,monkeypatc
     def state():
         return db.execute('SELECT problem,revision,embedding::text,retrieval_embedding::text,retrieval_embedding_content_sha256 FROM experience_notes').fetchone()
     try:
-        body=dict(category='业务经验',problem='费用字段为空',solution='查原始费用记录补齐',reusable_experience='核实费用后才核算',request_id='http-manual-create-001')
+        body=dict(category='数据经验',problem='费用字段为空',solution='查原始费用记录补齐',reusable_experience='核实费用后才核算',request_id='http-manual-create-001')
         err,out=rpc('manual_experience_save',body);assert not err,out
-        note=out['experience'];assert note['revision']==1
+        note=out['experience'];assert note['revision']==1 and note['category']=='数据经验'
         assert db.execute('SELECT vector_dims(embedding),vector_dims(retrieval_embedding) FROM experience_notes').fetchone()==(768,1024)
         edit={**body,'id':note['id'],'revision':1,'request_id':'http-manual-edit-001','problem':'费用票据无法定位'}
         err,out=rpc('manual_experience_update',edit);assert not err,out

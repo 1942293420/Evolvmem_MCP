@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 _GATE_MODES = frozenset({'review', 'partial', 'auto'})
-_GATE_CATEGORIES = frozenset({'前端经验', '业务经验', '系统环境经验'})
+EXPERIENCE_CATEGORIES = ('前端经验', '业务经验', '系统环境经验', '数据经验')
 _BOOL_NAMES = frozenset({
     'console_enabled',
     'legacy_web_enabled',
@@ -69,7 +69,7 @@ def _valid_gate_mode(value) -> bool:
         return value in _GATE_MODES
     if isinstance(value, dict) and value:
         return (
-            set(value).issubset(_GATE_CATEGORIES)
+            set(value).issubset(EXPERIENCE_CATEGORIES)
             and all(isinstance(v, str) and v in _GATE_MODES for v in value.values())
         )
     return False

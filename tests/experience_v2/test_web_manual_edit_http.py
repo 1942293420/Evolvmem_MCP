@@ -95,6 +95,6 @@ def test_real_browser_edit_reaches_pg_with_attested_vectors(configured_web):
     assert json.loads(result.stdout.strip().splitlines()[-1])['passed']
     row=state(conn,web['seeds']['active_id'])
     note=dict(category=row[0],problem=row[1],solution=row[2],reusable_experience=row[3])
-    assert row[1]=='真实浏览器修改的经验正文' and row[4]==2
+    assert (row[0],row[1],row[4])==('数据经验','真实浏览器修改的经验正文',2)
     assert row[7]==note_content_sha256(note)
     assert conn.execute('SELECT vector_dims(embedding),vector_dims(retrieval_embedding) FROM experience_notes WHERE id=%s',(web['seeds']['active_id'],)).fetchone()==(768,1024)

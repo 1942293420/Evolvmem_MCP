@@ -247,7 +247,7 @@
     E.openModal("新增结构化经验（快速直通入库）", `
       <div class="banner banner-info">受主库唯一写入口与 request_id 幂等保护，确保同内容重放不会重复写库。</div>
       <div class="grid-2">
-        <label><div><strong>经验分类</strong></div><select id="new-exp-cat" style="width:100%"><option>系统环境经验</option><option>业务经验</option><option>前端经验</option></select></label>
+        <label><div><strong>经验分类</strong></div><select id="new-exp-cat" style="width:100%"><option>系统环境经验</option><option>业务经验</option><option>前端经验</option><option>数据经验</option></select></label>
         <label><div><strong>幂等键 (request_id)</strong></div><input type="text" id="new-exp-reqid" value="${esc(reqId)}" style="width:100%" /></label>
       </div>
       <label><div><strong>核心问题描述（<=120 字）</strong></div><input type="text" id="new-exp-prob" maxlength="120" style="width:100%" placeholder="在什么场景或条件下遇到了什么问题？" /></label>

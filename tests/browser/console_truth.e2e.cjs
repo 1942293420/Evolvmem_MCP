@@ -41,7 +41,7 @@ function api(url) {
   if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
   if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, personal_habits: habits, category_gates: {
     enabled: true, thresholds: {partial:[20,80,75], auto:[50,90,85]},
-    groups: ['live','backfill'].flatMap(source_track => ['前端经验','业务经验','系统环境经验'].map(category => ({
+    groups: ['live','backfill'].flatMap(source_track => ['前端经验','业务经验','系统环境经验','数据经验'].map(category => ({
       source_track, category, mode: 'review', reviewed: source_track==='live' && category==='业务经验'?54:0,
       evaluable: source_track==='live' && category==='业务经验'?54:0, agreed: source_track==='live' && category==='业务经验'?50:0,
       recent_agreed: source_track==='live' && category==='业务经验'?16:0, evaluated_at:'2026-11-17T04:00:00Z'}))),
@@ -120,13 +120,13 @@ const server = http.createServer(async (req, res) => {
     await page.locator('[data-act="goto-tab"][data-route="evolution"]').first().click();
     const gates = page.getByRole('region', {name:'按类别自动晋升与回退'});
     await gates.getByText('最近回退提醒', {exact:false}).waitFor();
-    assert.equal(await gates.locator('tbody tr').count(), 6);
+    assert.equal(await gates.locator('tbody tr').count(), 8);
     assert.match(await gates.locator('tbody tr').nth(1).innerText(), /50\/54/);
     assert.match(await gates.getByRole('status').innerText(), /16\/20/);
     await gates.getByText('档位与计算规则', {exact:true}).click();
     await gates.getByText('部分自动至少需要 20 条', {exact:false}).waitFor();
     await gates.screenshot({path:path.join(output, '09-category-gates.png'),animations:'disabled'});
-    checks.push('six real calibration groups, thresholds, dated rollback and review entry');
+    checks.push('eight real calibration groups, thresholds, dated rollback and review entry');
     await page.getByRole('button',{name:'查看休眠经验'}).click({timeout:3500});
     await page.getByText('可信成功 0 次，失败 3 次',{exact:false}).waitFor();
     await page.getByRole('button',{name:'唤醒经验'}).click();
