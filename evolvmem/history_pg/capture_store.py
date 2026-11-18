@@ -18,6 +18,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from evolvmem.archive_storage import ArchiveStorage, MAGIC as ARCHIVE_MAGIC
+from evolvmem.history_pg.candidate_reader import _VISIBLE_BLOCK_SQL
 from evolvmem.history_pg.config import PgHistoryConfig, PgHistoryPool
 from evolvmem.history_pg.live_history_sync import sync_single_head
 from evolvmem.lan_sharing import LanError, validate_request_id
@@ -434,6 +435,16 @@ class PgCaptureStore:
             if row.get("archive_id"):
                 arch = conn.execute("SELECT state FROM em_runtime.session_archives WHERE id=%s", (row["archive_id"],)).fetchone()
                 result["payload_state"] = arch["state"] if arch else "unavailable"
+                indexed = conn.execute(
+                    "SELECT b.block_sha256 FROM em_history.blocks b WHERE b.block_id=%s AND b.device_id=%s "
+                    f"AND {_VISIBLE_BLOCK_SQL}", (f"live-{sess_id}", dev_id),
+                ).fetchone()
+                result["history_index_state"] = (
+                    "current" if indexed and indexed["block_sha256"] == row["sha256"]
+                    else "different_revision" if indexed else "no_visible_live_block"
+                )
+                result["history_index_revision"] = indexed["block_sha256"] if indexed else None
+
         if isinstance(handoff, dict):
             result["handoff"] = {
                 "schema_version": 1,

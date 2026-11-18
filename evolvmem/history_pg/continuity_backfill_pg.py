@@ -12,7 +12,9 @@ import uuid
 from psycopg.rows import dict_row
 
 from evolvmem.history_pg.config import PgHistoryConfig, PgHistoryPool, load_pg_history_config
-from evolvmem.history_pg.live_history_sync import sync_pending_live_history
+from evolvmem.history_pg.live_history_sync import _is_preamble, sync_pending_live_history
+from html import unescape
+import re
 from evolvmem.transcript_formats import CODEX_FORMAT, parse_transcript, workspace_details
 
 
@@ -28,6 +30,17 @@ def _project_from_details(declared: str, cwd: str) -> str:
         if tail:
             return tail[:128]
     return "general"
+
+
+def _request_excerpt(content: str) -> str:
+    text = content.strip()
+    if _is_preamble("user", text) or text.startswith(("<skill>", "<external_codex_apps_", "<subagent_notification>")):
+        return ""
+    if text.startswith("# Files mentioned by the user:"):
+        _, marker, request = text.partition("## My request:")
+        text = request if marker else ""
+    text = re.sub(r"<image\b[^>]*>.*?</image>", "", text, flags=re.S)
+    return " ".join(unescape(text).split())[:160]
 
 
 def run_continuity_backfill(
@@ -76,7 +89,8 @@ def run_continuity_backfill(
             det = workspace_details(rows, fmt)
             cwd = str(det.get("cwd") or "")
             proj = row["project"] or _project_from_details(row["declared_project"] or "", cwd)
-            user_msgs = [m.get("content", "") for m in dialogue if m.get("role") == "user" and str(m.get("content", "")).strip()]
+            user_msgs = [snippet for m in dialogue if m.get("role") == "user"
+                         and (snippet := _request_excerpt(str(m.get("content") or "")))]
             first_q = str(user_msgs[0])[:160] if user_msgs else "Session captured"
             last_q = str(user_msgs[-1])[:160] if user_msgs else first_q
 

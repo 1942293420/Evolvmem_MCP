@@ -26,6 +26,7 @@ from evolvmem.experience_v2.pg_experience_store import (
 from evolvmem.experience_v2.pipeline.pg_history_reader import PgHistoryEvidenceVerifier, PgHistoryReader
 from evolvmem.experience_v2.writer import ExperienceWriteError
 from evolvmem.history_pg.candidate_reader import PgHistoryCandidateReader
+from evolvmem.history_pg import history_mcp
 from evolvmem.history_pg.capture_store import PgCaptureStore
 from evolvmem.history_pg.config import (
     HistoryPgBusyError,
@@ -208,6 +209,8 @@ class UnifiedMcpHost:
         for name in _TOOL_NAMES:
             if name == "experience_recall":
                 specs.append(deepcopy(exp_v2_mcp.EXPERIENCE_RECALL_SPEC))
+            elif name in history_mcp.SPECS:
+                specs.append(deepcopy(history_mcp.SPECS[name]))
             elif name in exp_v2_mcp.EXPERIENCE_V2_MCP_SPECS:
                 specs.append(deepcopy(exp_v2_mcp.EXPERIENCE_V2_MCP_SPECS[name]))
             elif name in manual_experience_mcp.MANUAL_EXPERIENCE_SPECS:
@@ -232,6 +235,8 @@ class UnifiedMcpHost:
         return load_pg_experience_settings(env_override)
 
     def _handle_tool(self, user_id: str, identity: RequestIdentity, name: str, args: dict[str, Any], timeout_ms: int, *, deadline=None) -> dict[str, Any]:
+        if name in history_mcp.SPECS:
+            history_mcp.validate(name, args)
         if name == "memory_status" and self.allow_sleep_probe and isinstance(args.get("_sleep_seconds"), (int, float)):
             sec = float(args["_sleep_seconds"])
             with self.pool.connection(self.pg_config.resolve_user_history_db(user_id), role_kind="reader", statement_timeout_ms=timeout_ms) as conn:
@@ -348,10 +353,8 @@ class UnifiedMcpHost:
                 if name == "history_projects":
                     return {"projects": reader.projects()}
                 if name == "history_search":
-                    limit_raw = args.get("limit")
-                    limit_val = 10 if limit_raw is None else int(limit_raw)
-                    return {"items": reader.hybrid_search(str(args.get("query") or ""), limit=limit_val)}
-                return {"turns": reader.block_turn_page(str(args.get("block_id") or ""))}
+                    return {"items": history_mcp.search(reader, args)}
+                return {"turns": reader.block_turn_page(**args)}
         return self.continuity.dispatch(user_id, name, args, statement_timeout_ms=timeout_ms)
 
     def serve_rpc(self, identity: RequestIdentity, request: dict[str, Any], *, publish, session_id=None, client_hint=None, deadline=None) -> None:

@@ -217,25 +217,39 @@ class PgHistoryCandidateReader:
             ],
         }
 
-    def block_turn_page(self, block_id: str, *, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+    def block_turn_page(self, block_id: str, *, offset: int = 0, limit: int = 50,
+                        tail: bool = False, expected_revision: str | None = None) -> dict[str, Any]:
         bid = unquote(block_id)
-        if not self.block_visible(bid):
-            return {"ok": False, "error": "block_not_found"}
-        page_size, page_offset = min(200, max(1, int(limit))), max(0, int(offset))
+        size, start = min(200, max(1, int(limit))), max(0, int(offset))
+        # Visibility, count, version and rows must describe the same snapshot.
         with self._cfg.connect(self._dbname, role_kind="reader") as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            meta = conn.execute(
+                f"SELECT b.block_sha256, b.source_archive_ids, "
+                "(SELECT count(*) FROM em_history.messages m WHERE m.block_id=b.block_id) "
+                f"FROM em_history.blocks b WHERE b.block_id=%s AND {_VISIBLE_BLOCK_SQL}", (bid,),
+            ).fetchone()
+            if not meta:
+                return {"ok": False, "error": "block_not_found"}
+            revision, archives, total = meta
+            if expected_revision is not None and expected_revision != (revision or ""):
+                return {"ok": False, "error": "history_revision_changed"}
+            if tail:
+                start = max(0, total - size)
             msgs = conn.execute(
                 "SELECT ordinal, role, content, recorded_at, attachments "
-                "FROM em_history.messages WHERE block_id = %s ORDER BY ordinal LIMIT %s OFFSET %s",
-                (bid, page_size + 1, page_offset),
+                "FROM em_history.messages WHERE block_id=%s ORDER BY ordinal LIMIT %s OFFSET %s",
+                (bid, size, start),
             ).fetchall()
+        end = start + len(msgs)
         return {
-            "ok": True,
-            "block_id": bid,
-            "has_more": len(msgs) > page_size,
-            "next_offset": page_offset + min(len(msgs), page_size),
+            "ok": True, "block_id": bid, "indexed_revision": revision or "",
+            "indexed_archive_ids": json.loads(archives or "[]"), "total_messages": total,
+            "offset": start, "next_offset": end, "next_cursor": end if end < total else None,
+            "previous_offset": max(0, start - size) if start else None, "has_more": end < total,
             "messages": [
                 {"ordinal": m[0], "role": m[1], "content": m[2], "recorded_at": m[3], "attachments": json.loads(m[4] or "[]")}
-                for m in msgs[:page_size]
+                for m in msgs
             ],
         }
 
@@ -317,6 +331,7 @@ class PgHistoryCandidateReader:
         project: str | None = None,
         limit: int = 20,
         block_ids: list[str] | None = None,
+        order: str = "relevance", since: datetime | None = None, until: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Hybrid search fusing PG tsvector + pg_trgm + pgvector cosine via RRF."""
         q = (query or "").strip()
@@ -324,7 +339,7 @@ class PgHistoryCandidateReader:
             return []
         if query_vec is None and q and self._embedder is not None:
             query_vec = self._embedder.encode_query(q)
-        if not q and not query_vec:
+        if not q and not query_vec and order != "latest":
             return []
         top_n = max(1, min(100, int(limit)))
         scores: dict[str, dict[str, Any]] = {}
@@ -347,6 +362,31 @@ class PgHistoryCandidateReader:
                 "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tpb WHERE tpb.kind = 'project_block' AND tpb.project = bp.project AND tpb.key = b.block_id)) "
                 if project else ""
             )
+            # Legacy imports may have unknown or invalid timestamps. They sort last
+            # and cannot qualify for a bounded interval. PostgreSQL 17 validates the cast.
+            activity = ("CASE WHEN pg_input_is_valid(b.observed_last_at, 'timestamptz') "
+                        "THEN b.observed_last_at::timestamptz END")
+            for operator, bound in ((">=", since), ("<", until)):
+                if bound is not None:
+                    block_sql += f"AND ({activity}) {operator} %s "
+                    block_params += (bound,)
+            if order == "latest":
+                # Pick the most recent matching message for the excerpt; rank all
+                # qualifying blocks by activity before applying the result limit.
+                rows = conn.execute(
+                    "SELECT b.block_id, b.title, b.projects, b.observed_last_at, sample.content "
+                    "FROM em_history.blocks b LEFT JOIN LATERAL ("
+                    "SELECT m.content FROM em_history.messages m WHERE m.block_id=b.block_id "
+                    "AND (%s='' OR m.content ILIKE %s OR m.search_tsv @@ plainto_tsquery('simple',%s)) "
+                    "ORDER BY m.ordinal DESC LIMIT 1) sample ON true "
+                    f"WHERE {_VISIBLE_BLOCK_SQL} AND (%s='' OR sample.content IS NOT NULL OR "
+                    "b.title ILIKE %s OR b.search_tsv @@ plainto_tsquery('simple',%s)) "
+                    + proj_sql + block_sql + f"ORDER BY ({activity}) DESC NULLS LAST, b.block_id LIMIT %s",
+                    (q, f"%{_escape_like(q)}%", q) * 2 + ((project,) if project else ()) + block_params + (top_n,),
+                ).fetchall()
+                return [{"block_id": bid, "title": title, "projects": json.loads(projects or "[]"),
+                         "last_at": stamp, "snippet": (snippet or title or "")[:200]}
+                        for bid, title, projects, stamp, snippet in rows]
             if q:
                 like_pat = f"%{_escape_like(q)}%"
                 lex_params: tuple[Any, ...] = (q, q, like_pat, like_pat, q, q, like_pat, like_pat, q, q, q, q)

@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 from typing import Any
 import uuid
 
@@ -233,20 +234,36 @@ class PgContinuityStore:
             max_chars = max(200, min(int(args.get("max_chars") or 1200), 8000))
         except (TypeError, ValueError) as exc:
             raise LanError("invalid_arguments") from exc
-        pat = f"%{_escape_like(query)}%"
+        from evolvmem.project_mention_recall import detect_mentioned_projects
+
         dbname = self.config.resolve_user_history_db(user_id)
         with self.pool.connection(dbname, role_kind="reader", statement_timeout_ms=statement_timeout_ms) as conn:
             conn.row_factory = dict_row
             rows = conn.execute(
-                "SELECT p.project, p.display_name, p.summary "
-                "FROM em_history.projects p "
-                "WHERE (%s = '' OR p.project ILIKE %s ESCAPE '\\' OR p.display_name ILIKE %s ESCAPE '\\' OR p.summary ILIKE %s ESCAPE '\\') "
-                "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind='project' AND COALESCE(NULLIF(tp.project,''),tp.key)=p.project) "
-                "ORDER BY p.block_count DESC LIMIT 5",
-                (query, pat, pat, pat),
+                "SELECT p.project, p.display_name, p.summary FROM em_history.projects p "
+                "WHERE NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind='project' "
+                "AND COALESCE(NULLIF(tp.project,''),tp.key)=p.project) ORDER BY p.block_count DESC, p.project"
             ).fetchall()
-            lines = [f"{r['project']}: {r['display_name']} - {(r['summary'] or '')[:160]}" for r in rows]
-            return {"block": "\n".join(lines)[:max_chars], "matched_projects": [r["project"] for r in rows]}
+            registered = conn.execute("SELECT alias, project FROM em_runtime.context_project_aliases").fetchall()
+        by_name = {row["project"]: row for row in rows}
+        aliases = [(row["alias"], row["project"]) for row in registered]
+        aliases.extend((row["display_name"], row["project"]) for row in rows if row["display_name"])
+        def normalize(value):
+            return re.sub(r"(?<=[A-Za-z0-9])[-／/](?=[A-Za-z0-9])", "/", value)
+
+        aliases.extend((name, name) for name in by_name)
+        aliases = [(normalize(surface), name) for surface, name in aliases]
+        mentions = detect_mentioned_projects(normalize(query), projects=list(by_name), aliases=aliases)
+        matches = [by_name[m.project] for m in mentions]
+        if not matches and query:
+            # Preserve short partial-name and exact-phrase description searches.
+            needle = query.casefold()
+            matches = [r for r in rows if any(needle in (r[k] or "").casefold()
+                       for k in ("project", "display_name", "summary"))][:5]
+        if not query:
+            matches = rows[:5]
+        lines = [f"{r['project']}: {r['display_name'] or r['project']} - {(r['summary'] or '')[:160]}" for r in matches]
+        return {"block": "\n".join(lines)[:max_chars], "matched_projects": [r["project"] for r in matches]}
 
     def context_search(self, user_id: str, args: dict[str, Any], *, statement_timeout_ms: int | None = None) -> dict[str, Any]:
         query = str(args.get("query") or "").strip()

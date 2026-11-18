@@ -286,6 +286,37 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
             if tname == "session_archive_status" and "handoff" in body:
                 assert body["handoff"]["reason"] == "ai_processing_disabled"
 
+        def history(name, **arguments):
+            status, reply = _rpc(port, tok_o, owner_principal, "tools/call", {"name": name, "arguments": arguments})
+            assert status == 200 and not reply["result"]["isError"], reply
+            return json.loads(reply["result"]["content"][0]["text"])
+
+        # Exercise the real authenticated boundary, beyond the old fixed page.
+        bid, project = f"live-{sess_codex}", f"proj-{dev_id}"
+        with cfg.connect(cfg.history_migration_db) as conn:
+            conn.execute("INSERT INTO em_history.projects(project) VALUES (%s)", (project,))
+            conn.execute("INSERT INTO em_runtime.context_project_aliases(alias,project) VALUES (%s,%s)",
+                         (f"Alias/{dev_id}", project))
+            conn.execute("INSERT INTO em_history.block_projects(block_id,project) VALUES (%s,%s)", (bid, project))
+            conn.execute("UPDATE em_history.blocks SET observed_last_at='2026-11-17T16:51:00Z' WHERE block_id=%s", (bid,))
+            conn.execute("INSERT INTO em_history.messages(block_id,ordinal,role,content,recorded_at) "
+                         "SELECT %s,n,'user','question ' || n,'2026-11-17T16:51:00Z' FROM generate_series(3,67) n",
+                         (bid,))
+        assert project in history("context_project_recall", query=f"查一下 Alias-{dev_id} 的聊天")["matched_projects"]
+        within = dict(order="latest", since="2026-11-18T00:00:00+08:00", until="2026-11-19T00:00:00+08:00")
+        assert [r["block_id"] for r in history("history_search", project=project, **within)["items"]] == [bid]
+        assert not history("history_search", project="unknown-project", **within)["items"]
+        assert not history("history_search", project=project, order="latest", since="2026-11-19T00:00:00Z")["items"]
+        first = history("history_block", block_id=bid)["turns"]
+        assert first["total_messages"] == 67 and first["next_offset"] == first["next_cursor"] == 50
+        second = history("history_block", block_id=bid, offset=50, expected_revision=first["indexed_revision"])["turns"]
+        assert [m["ordinal"] for m in second["messages"]] == list(range(51, 68)) and not second["has_more"]
+        tail = history("history_block", block_id=bid, tail=True, limit=3)["turns"]
+        assert [m["content"] for m in tail["messages"]] == ["question 65", "question 66", "question 67"]
+        assert history("history_block", block_id=bid, expected_revision="old")["turns"]["error"] == "history_revision_changed"
+        receipt = history("session_archive_status", device_id=dev_id, session_id=sess_codex)
+        assert receipt["history_index_state"] == "current" and receipt["history_index_revision"] == tail["indexed_revision"]
+
         # Non-owner isolation + structured invalid_arguments on bad limit
         st_km, res_km = _rpc(port, tok_k, kane_principal, "tools/call", {"name": "memory_status", "arguments": {"detail": "revision"}})
         assert st_km == 200 and not res_km["result"]["isError"]
@@ -320,3 +351,10 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
         "non_owner_mcp_isolated": True, "live_windows_appdata_untouched": True,
         "llm_usage": {"calls": 0, "tokens": 0},
     }, indent=2) + "\n", encoding="utf-8")
+
+
+def test_summary_keeps_the_user_request_after_attachment_metadata():
+    from evolvmem.history_pg.continuity_backfill_pg import _request_excerpt
+    assert not _request_excerpt("# AGENTS.md instructions for this workspace")
+    text = '# Files mentioned by the user:\n## a.png: /tmp/a.png\n## My request:\n请合并 WB 和 Ozon\n<image name="x">\n</image>'
+    assert _request_excerpt(text) == "请合并 WB 和 Ozon"
