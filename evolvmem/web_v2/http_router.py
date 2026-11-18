@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, unquote
 
 from evolvmem.web_v2.api_experiences import (
     get_experience_trace,
+    list_delivery_records,
     handle_model_rollback,
     list_experiences,
     write_experience,
@@ -81,6 +82,8 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
 
     if method == 'GET' and rel == '/overview':
         return 200, get_overview(console, policy, session, params)
+    if method == 'GET' and rel == '/experience-deliveries':
+        return 200, list_delivery_records(console, session, params)
     if method == 'GET' and rel == '/experiences':
         return 200, list_experiences(console, session, params)
 

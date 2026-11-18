@@ -650,3 +650,19 @@ tr:last-child td { border-bottom: 0; }
   .history-filters .cat-pill { flex:1 0 auto; font-size:12px; padding-inline:6px; }
   .history-filters .cat-pill strong { font-size:11px; padding-inline:4px; }
 }
+
+/* The delivery drawer keeps each use decision with its note and timestamp. */
+.usage-row { padding: 16px 0; border-bottom: 1px solid var(--line, #dce2e9); overflow-wrap: anywhere; }
+.usage-row:first-child { padding-top: 0; }
+.usage-meta, .usage-context { color: var(--muted, #526176); font-size: 0.875rem; }
+.usage-note-link { display: block; margin: 5px 0; padding: 2px 0; text-align: left; background: none; border: 0; color: var(--accent, #006ba2); font: inherit; font-weight: 650; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; overflow-wrap: anywhere; }
+.usage-note-link:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.usage-status, .usage-nav { display: flex; gap: 8px; flex-wrap: wrap; margin: 9px 0; }
+.usage-tag { border: 1px solid currentColor; border-radius: 4px; padding: 1px 7px; font-size: 0.84rem; }
+.usage-used { color: #17633b; background: #ecf8f0; }
+.usage-failed { color: #872e28; background: #fff1ef; }
+.usage-row .usage-reason { margin: 5px 0 9px; }
+.usage-context summary { cursor: pointer; }
+.usage-context p { margin: 6px 0; overflow-wrap: anywhere; }
+.usage-original section { margin-top: 20px; }
+.usage-original section p { white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -79,11 +79,23 @@ test('HTTP L3 unsupported surfaces do not show fixture receipts, fake Beta or ge
   }
 });
 
-test('HTTP exposure drawer keeps real retrieval counts separate from unknown outcomes', () => {
-  const f=setup();f.E.state.liveEvolution={impressions:[{item_uid:'actual-note',channel:'mcp',agent_client:'codex',model:'model',hits:8}]};
-  f.E.openL3Drawer('open-impressions-l3');
-  assert.match(f.drawer().body,/actual-note/);assert.match(f.drawer().body,/mcp/);assert.match(f.drawer().body,/>8</);
-  assert.match(f.drawer().body,/使用结果|效果归因/);
+test('HTTP delivery drawer shows each outcome in Chinese, and opens the full note independently of cached search results', async () => {
+  const f=setup(), body={innerHTML:''};
+  f.context.document={getElementById:id=>id==='drawer-body'?body:null};
+  const row={id:42,note_id:'manual-abc',has_note:true,problem:'核对中文问题',adoption:'used',outcome:'failure',
+    reason:'verification_failed',channel:'prompt-submit',agent_client:'unified-mcp',model:'unknown',hits:2};
+  f.E.api={
+    fetchDeliveryRecords:async()=>({items:[row,{...row,id:43,adoption:'unknown',outcome:'unknown',reason:'awaiting_turn_end'}],next_before_id:null}),
+    fetchExpTrace:async id=>({note:{id,problem:row.problem,solution:'完整原文<&>',reusable_experience:'核对回执'}})
+  };
+  await f.E.openL3Drawer('open-impressions-l3',{});
+  assert.match(body.innerHTML,/核对中文问题/);
+  for(const label of ['已采用','验证失败','等待本轮结束','提交提示时','统一记忆服务','未记录']) assert.ok(body.innerHTML.includes(label),label);
+  assert.doesNotMatch(body.innerHTML,/>unknown<|>prompt-submit<|>unified-mcp</);
+  await f.E.openL3Drawer('open-delivery-note',{id:'manual-abc'});
+  assert.match(body.innerHTML,/完整原文&lt;&amp;&gt;/);
+  assert.match(body.innerHTML,/核对回执/);
+  assert.match(body.innerHTML,/返回采用记录/);
 });
 
 test('file previews are explicitly identified as demonstrations', () => {

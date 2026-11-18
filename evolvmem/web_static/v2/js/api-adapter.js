@@ -599,6 +599,13 @@
       return true;
     },
 
+    async fetchDeliveryRecords(beforeId) {
+      const scope=requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const res=await req("GET", "/experience-deliveries"+qs({owner_id:E.state.libraryCtx, before_id:beforeId || ""}));
+      return currentRequest(scope) && res.status===200 && res.data.ok ? res.data : null;
+    },
+
     async fetchExpTrace(noteId) {
       const requestScope=requestContext();
       if (E.state.apiMode !== "live") return null;

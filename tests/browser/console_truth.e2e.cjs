@@ -20,6 +20,16 @@ function api(url) {
   if (url.pathname.endsWith('/me')) return mode === 'restricted' ? { ...me, current_user: { id: 'owner', is_admin: false } } : me;
   if (url.pathname.endsWith('/overview')) return { ok: true, metrics: { active_notes: 0, pending_live: 0, pending_backfill: 0 }, recent_events: [] };
   if (url.pathname.endsWith('/experiences')) return { ok: true, items: [], interception_funnel: { layers: {}, total_intercepted: 0, rescued_total: 0 } };
+  if (url.pathname.endsWith('/experience-deliveries')) {
+    const common = {note_id:'test-delivery-note', problem:'如何核对运单？', has_note:true, session_id:'chat-fixture',
+      channel:'prompt-submit', agent_client:'unified-mcp', model:'unknown', hits:3, delivered_at:'2026-11-18T14:11:12+08:00', check_status:'checked'};
+    const earlier = !!url.searchParams.get('before_id');
+    return {ok:true, items:earlier ? [{...common, id:700, adoption:'not_used', outcome:'unknown', reason:'user_declined'}] : [
+      {...common, id:739, adoption:'unknown', outcome:'unknown', reason:'awaiting_turn_end'},
+      {...common, id:735, adoption:'used', outcome:'success', reason:'command_recovered'}], next_before_id:earlier ? null : 735};
+  }
+  if (url.pathname.endsWith('/experiences/test-delivery-note/trace')) return {ok:true, note:{
+    id:'test-delivery-note', problem:'如何核对运单？', solution:'先核对订单。再核对运单。', reusable_experience:'逐笔比对原始单号。', category:'业务经验', revision:2}};
   if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
   if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, skills_catalog: mode === 'restricted' ? { restricted: true, skills: [] } : { rows: [{ id: 'real-skill', name: 'actual-catalog-entry', description: '真实目录说明', file_count: 3, source: 'fixture' }] } };
   if (url.pathname.endsWith('/pipeline')) return { ok: true, circuits: [], segments: [], llm_usage: [], backfill_cursors: [], backfill_job_stats: [], legacy_cleanups: [] };
@@ -63,6 +73,26 @@ const server = http.createServer((req, res) => {
       assert.doesNotMatch(text, /68\.5%|87\.5%|6\.2%|74\/74|2\/2|全量在线|在线健康/);
     }
     await page.locator('[data-act="goto-tab"][data-route="evolution"]').first().click();
+    await page.getByRole('button', {name:'查看曝光与采用记录'}).click();
+    const usage = page.locator('.drawer[role="dialog"]');
+    await usage.getByText('等待本轮结束', {exact:true}).waitFor();
+    await usage.getByText('已采用', {exact:true}).waitFor();
+    await usage.getByText('验证成功', {exact:true}).waitFor();
+    await usage.screenshot({path:path.join(output,'08-usage-records.png'),animations:'disabled'});
+    await usage.getByRole('button', {name:'如何核对运单？'}).first().click();
+    for (const source of ['如何核对运单？','先核对订单。再核对运单。','逐笔比对原始单号。']) await usage.getByText(source,{exact:true}).waitFor();
+    await usage.screenshot({path:path.join(output,'09-usage-original.png'),animations:'disabled'});
+    await usage.getByRole('button',{name:'返回采用记录'}).click();
+    await usage.getByRole('button',{name:'查看更早记录'}).click();
+    await usage.getByText('未采用',{exact:true}).waitFor();
+    await usage.getByRole('button',{name:'如何核对运单？'}).click();
+    await usage.getByRole('button',{name:'返回采用记录'}).click();
+    await usage.getByText('未采用',{exact:true}).waitFor();
+    await page.setViewportSize({width:390,height:844});
+    assert.equal(await usage.evaluate(el => el.scrollWidth <= el.clientWidth+1), true);
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({width:1440,height:1000});
+    checks.push('per-delivery Chinese adoption and evidence, linked full original, mobile layout and pagination round trip');
     await page.locator('[data-act="evo-subtab"][data-sub="handbook"]').click();
     assert.equal(await page.getByRole('button', { name: '生成与发布手册 · 待开发', exact: true }).isDisabled(), true);
     await page.screenshot({ path: path.join(output, '02-handbook-planned.png'), fullPage: true });

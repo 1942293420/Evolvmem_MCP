@@ -45,6 +45,81 @@
     return openD(title, E.unavailablePanel("尚未接入 / 未核验", detail), "三级诊断 · 实际数据边界");
   }
 
+  const usageReasons = {
+    awaiting_analysis:'等待后台核对', awaiting_turn_end:'等待本轮结束', turn_interrupted:'本轮已中断，未取得完整结果',
+    insufficient_evidence:'缺少能对应这条经验的执行记录或用户反馈', ambiguous_event_clock:'记录时间顺序不清，暂时无法判断',
+    verification_failed:'对应的验证执行失败', targeted_test_passed:'对应的测试已通过', failed_then_passed:'同一项测试先失败、后通过',
+    command_recovered:'同一校验命令先失败、后恢复', command_exit_zero_without_baseline:'命令执行成功，缺少此前失败的对照',
+    exit_zero_without_test_result:'命令执行成功，缺少测试通过的证据', mixed_verification_results:'多项检查结果不一致',
+    user_declined:'用户明确表示未采用', user_reported_success:'用户确认采用后问题已解决',
+    user_reported_failure:'用户反馈采用后问题仍在', user_reported_use:'用户确认已采用，尚无效果反馈',
+    user_corrected_method:'用户纠正了执行的方法', user_reported_inapplicable:'用户反馈该经验不适用',
+    ambiguous_archive_device:'多个设备归档待核对', archive_unavailable:'等待会话归档', archive_read_unavailable:'归档暂时无法读取',
+    archive_session_mismatch:'归档与会话不一致', archive_hash_mismatch:'归档完整性校验未通过',
+    invalid_archive_record:'归档记录格式异常', unsupported_or_incomplete_archive:'归档格式待核对或内容尚不完整'
+  };
+  function label(map, key, fallback) {
+    return Object.prototype.hasOwnProperty.call(map,key) ? map[key] : fallback;
+  }
+  function deliveryPageButton(text, before) {
+    return '<button type="button" class="btn btn-sm" data-act="open-impressions-l3" data-before="'+esc(before || '')+'">'+text+'</button>';
+  }
+  function renderDelivery(r, before) {
+    const title=r.problem || (r.has_note ? '查看经验原文' : '经验原文暂不可用');
+    const action=r.has_note
+      ? '<button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="'+esc(r.note_id)+'" data-before="'+esc(before)+'">'+esc(title)+'</button>'
+      : '<strong>'+esc(title)+'</strong>';
+    const adopted=label({used:'已采用',not_used:'未采用'},r.adoption,'采用情况未知');
+    const result=label({success:'验证成功',failure:'验证失败'},r.outcome,'效果未知');
+    const reason=label(usageReasons,r.reason,'暂缺可核对的判断依据');
+    const entry=label({'prompt-submit':'提交提示时','session-start':'会话启动时','instant-trigger':'报错即时提醒',mcp:'智能体主动查询'},r.channel,'其他入口');
+    const client=label({'unified-mcp':'统一记忆服务',codex:'Codex 客户端',dsh:'DSH 客户端',claude:'Claude 客户端',unknown:'未记录'},r.agent_client,r.agent_client || '未记录');
+    const model=r.model && r.model!=='unknown' ? r.model : '未记录';
+    const time=r.delivered_at ? new Date(r.delivered_at) : null;
+    const displayTime=time && !Number.isNaN(time.getTime()) ? time.toLocaleString('zh-CN',{hour12:false}) : '时间未记录';
+    const archived=r.archive_id ? '<p>归档 '+esc(r.archive_id)+(r.evidence_lines?.length ? ' · 原文第 '+esc(r.evidence_lines.join('、'))+' 行' : '')+'</p>' : '';
+    const latestCheck=r.check_status && !['checked','awaiting_analysis',r.reason].includes(r.check_status)
+      ? '<p>最近核对：'+esc(label(usageReasons,r.check_status,'暂未完成核对'))+'。此处保留上次结果。</p>' : '';
+    return '<article class="usage-row"><div class="usage-meta">'+esc(displayTime)+' · '+esc(entry)+'</div>'+action+
+      '<div class="usage-status"><span class="usage-tag '+(r.adoption==='used'?'usage-used':'')+'">'+adopted+'</span>'+
+      '<span class="usage-tag '+(r.outcome==='failure'?'usage-failed':r.outcome==='success'?'usage-used':'')+'">'+result+'</span></div>'+
+      '<p class="usage-reason">'+esc(reason)+'</p>'+latestCheck+
+      '<details class="usage-context"><summary>交付详情</summary><p>客户端：'+esc(client)+' · 模型：'+esc(model)+'</p>'+
+      '<p>本组累计交付 '+esc(r.hits)+' 次（同一经验、入口、客户端和模型）</p>'+
+      '<p>经验编号：'+esc(r.note_id)+'<br>交付记录：'+esc(r.id)+'<br>会话编号：'+esc(r.session_id || '未记录')+'</p>'+archived+'</details></article>';
+  }
+  async function openDeliveryRecords(before) {
+    openD('经验曝光与采用记录','<p role="status">正在读取交付记录…</p>','进化工坊');
+    const token=drawerToken();
+    let page;
+    try { page=await E.api.fetchDeliveryRecords(before); } catch (_) { page=null; }
+    if (!page || !Array.isArray(page.items)) {
+      writeDrawer(token,'<p>采用记录读取失败。</p>'+deliveryPageButton('重新读取',before));
+      return;
+    }
+    const rows=page.items.map(r=>renderDelivery(r,before)).join('');
+    const nav=(before ? deliveryPageButton('返回最新记录','') : '')+
+      (page.next_before_id ? deliveryPageButton('查看更早记录',page.next_before_id) : '');
+    writeDrawer(token,(rows || '<p>当前知识库中暂无交付给你的经验记录。</p>')+'<div class="usage-nav">'+nav+'</div>');
+  }
+  async function openDeliveryOriginal(id,before) {
+    const back=deliveryPageButton('返回采用记录',before);
+    openD('经验原文',back+'<p role="status">正在读取经验库原文…</p>','进化工坊');
+    const token=drawerToken();
+    let response;
+    try { response=await E.api.fetchExpTrace(id); } catch (_) { response=null; }
+    const n=response && response.note;
+    if (!n || n.id!==id) {
+      writeDrawer(token, back+'<p>原文暂不可读取。请返回记录后重试。</p>');
+      return;
+    }
+    const fields=[['问题',n.problem],['解决办法',n.solution],['可复用经验',n.reusable_experience]];
+    writeDrawer(token,back+'<div class="usage-original">'+fields.map(([title,value])=>
+      '<section><h3>'+title+'</h3><p>'+esc(value || '未填写')+'</p></section>').join('')+
+      '<details class="usage-context"><summary>经验信息</summary><p>经验编号：'+esc(id)+'<br>分类：'+esc(n.category || '未记录')+
+      '<br>当前版本：'+esc(n.revision || '未记录')+'</p></details></div>');
+  }
+
   function actualJson(value, missing) {
     return value == null ? `<p class="muted">${esc(missing || "尚未成功读取接口，未核验。")}</p>` : `<div class="codebox">${esc(JSON.stringify(value, null, 2))}</div>`;
   }
@@ -231,10 +306,8 @@
       }
       if (act === "open-stage4-l3") return openD("旧经验清洗登记来源", '<p>历史批次登记不等于当前生效数，冷备可恢复性及误删率未核验。</p>' + actualJson(s.livePipeline && s.livePipeline.legacy_cleanups));
       if (act === "open-policy-l3") return openD("已读取的策略配置", actualJson((s.liveControl && s.liveControl.policy) || (s.livePipeline && s.livePipeline.policy)) + '<p>退役文件权限与路径尚未接入核验。</p>');
-      if (act === "open-impressions-l3") {
-        const rows = s.liveEvolution && s.liveEvolution.impressions;
-        return openD("实际检索曝光记录", '<p>下列为接口返回的检索命中汇总，不代表实际使用、成功或效果归因；Beta变化尚未接入。</p>' + (Array.isArray(rows) ? `<div class="table-wrap"><table><thead><tr><th>经验</th><th>入口</th><th>客户端</th><th>模型</th><th>次数</th></tr></thead><tbody>${rows.map(function (r) { return `<tr><td>${esc(r.item_uid)}</td><td>${esc(r.channel)}</td><td>${esc(r.agent_client)}</td><td>${esc(r.model)}</td><td>${esc(r.hits)}</td></tr>`; }).join("")}</tbody></table></div>${rows.length ? "" : '<p>当前接口没有返回曝光记录。</p>'}` : actualJson(null)));
-      }
+      if (act === "open-impressions-l3") return openDeliveryRecords(d.before || '');
+      if (act === "open-delivery-note") return openDeliveryOriginal(d.id, d.before || '');
       if (act === "open-skill") {
         const k = (s.skills || []).find(function (x) { return x.id === d.id; });
         return k ? openD("Skill 目录信息 · " + k.name, `<p>${esc(k.summary || "目录未提供描述")}</p><p>SKILL.md 原文件尚未接入读取；目录摘要不作为源码。</p>`) : unavailable("Skill 目录信息", "没有找到当前目录项。");

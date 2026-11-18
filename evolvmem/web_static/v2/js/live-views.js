@@ -39,17 +39,18 @@
   E.views.evolution = function () {
     if (!E.isProduction()) return preview.evolution();
     const s = E.state, tabs = [['metrics', '进化指标'], ['habits', '个人习惯'], ['handbook', '常驻手册'], ['errsig', '报错避坑']];
-    let html = head('进化工坊', '以下能力待开发。页面不模拟执行，也不展示未经测量的效果。') +
+    let html = head('进化工坊', '查看经验的实际交付和采用情况。') +
       '<div class="subtabs">' + tabs.map(function (t) { return '<button type="button" class="subtab ' + (s.evoSubtab === t[0] ? 'active' : '') + '" data-act="evo-subtab" data-sub="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>';
     if (s.evoSubtab === 'habits') return html + E.unavailablePanel('个人习惯候选', '重复纠偏识别及候选生成尚未接入，没有已确认的习惯可以在此发布。') + E.plannedButton('确认习惯');
     if (s.evoSubtab === 'handbook') return html + E.unavailablePanel('常驻手册', '尚未生成手册草稿或发布差异。确认发布能力接通前，不会改写 AGENTS.md 或 CLAUDE.md。') + E.plannedButton('生成与发布手册');
     if (s.evoSubtab === 'errsig') return html + E.unavailablePanel('工具报错即时避坑', '工具事件监听、报错签名匹配及实际推送尚未接入。') + E.plannedButton('运行报错匹配');
-    return html + '<section class="panel"><div class="panel-head"><h2>双轨效果指标</h2><span class="badge">待开发</span></div>' +
+    return html + '<section class="panel"><h2>经验采用情况</h2><p>每次交付单独记录采用情况和效果。点击经验标题可查看原文。</p>' +
+      '<button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看曝光与采用记录</button></section>' +
+      '<section class="panel"><div class="panel-head"><h2>双轨效果指标</h2><span class="badge">待开发</span></div>' +
       '<div class="table-wrap"><table><thead><tr><th>指标</th><th>新会话</th><th>历史回填</th></tr></thead><tbody>' +
       ['重复纠正率', '重复踩坑率', '注入有效使用率', '可归因的单条入库成本', '自动化校准一致率'].map(function (label) {
         return '<tr><td>' + label + '</td><td>尚未接入</td><td>尚未接入</td></tr>';
-      }).join('') + '</tbody></table></div><p class="secondary">实际人工审阅统计请在审阅箱查看；部分曝光记录不代表已经完成使用结果归因。</p>' +
-      '<button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看已有曝光记录</button></section>' +
+      }).join('') + '</tbody></table></div></section>' +
       E.unavailablePanel('自动晋升与休眠', '按类别自动切换、反馈置信度与可逆休眠尚未接入实际执行。') + E.plannedButton('调整自动化策略');
   };
 

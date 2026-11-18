@@ -204,6 +204,47 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
     }
 
 
+def list_delivery_records(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
+    actor, owner, is_owner, _, _ = resolve_actor_and_library(
+        console, session, params.get('owner_id'), need_experience=True,
+        inspect=str(params.get('inspect') or '') == '1',
+    )
+    limit = clamp_int(params.get('limit'), 25, 1, 100)
+    before = str(params.get('before_id') or '')
+    if before and (not before.isascii() or not before.isdigit() or len(before) > 19
+                   or not 0 < int(before) < 2**63):
+        raise V2ApiError('invalid_delivery_cursor', 400)
+    with open_exp_pg(role='reader') as (_, conn):
+        rows = conn.execute("""
+            WITH delivered AS (
+                SELECT i.id,i.item_uid,i.channel,i.agent_client,i.model,i.delivered_at,
+                       i.usage_result,i.outcome_check_status,i.session_id,i.project,
+                       count(*) OVER (PARTITION BY i.item_uid,i.channel,i.agent_client,i.model) AS hits
+                FROM retrieval_impressions i
+                WHERE i.recipient_id=%s AND i.owner_id=%s AND i.delivery_state='delivered'
+            )
+            SELECT d.id,d.item_uid,n.id IS NOT NULL,n.problem,d.channel,d.agent_client,d.model,
+                   d.delivered_at,d.usage_result,d.outcome_check_status,d.session_id,d.project,d.hits
+            FROM delivered d LEFT JOIN experience_notes n
+                ON n.owner_id=%s AND n.id=d.item_uid AND n.deleted_at IS NULL
+                AND (%s OR n.status='active')
+            WHERE d.id < %s ORDER BY d.id DESC LIMIT %s
+            """, (actor['id'],owner,owner,is_owner,int(before) if before else 2**63-1,limit+1)).fetchall()
+    items = []
+    for rid,nid,available,problem,channel,client,model,stamp,usage,check,chat,project,hits in rows[:limit]:
+        result = usage or {}
+        items.append({
+            'id': rid, 'note_id': nid, 'has_note': available, 'problem': problem or '',
+            'channel': channel, 'agent_client': client, 'model': model, 'delivered_at': iso(stamp),
+            'session_id': chat, 'project': project, 'hits': hits, 'check_status': check,
+            'adoption': result.get('adoption', 'unknown'), 'outcome': result.get('outcome', 'unknown'),
+            'reason': result.get('reason', 'awaiting_analysis'),
+            'archive_id': (result.get('source') or {}).get('archive_id'),
+            'evidence_lines': [p['line'] for p in result.get('evidence', []) if isinstance(p, dict) and type(p.get('line')) is int],
+        })
+    return {'ok': True, 'items': items, 'next_before_id': items[-1]['id'] if len(rows) > limit else None}
+
+
 def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[str, Any]) -> dict[str, Any]:
     target = params.get('owner_id')
     inspect = str(params.get('inspect') or '') == '1'
