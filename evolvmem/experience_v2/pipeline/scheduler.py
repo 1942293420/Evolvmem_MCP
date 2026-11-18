@@ -139,11 +139,24 @@ def evaluate_circuit_breaker(
     return {'paused': paused, 'pause_reason': pause_reason, 'consecutive_bad_days': consecutive_bad, 'pass_rate': pass_rate, 'alerts': alerts}
 
 
-def _slice_delta_parsed(parsed: ParsedSessionEvents, prev_last_idx: int) -> tuple[ParsedSessionEvents | None, int]:
+def _slice_delta_parsed(parsed: ParsedSessionEvents, prev_last_idx: int, *, verified_append=False) -> tuple[ParsedSessionEvents | None, int]:
     new_events = tuple(e for e in parsed.events if int(e.get('index', 0)) > prev_last_idx)
     if not new_events:
         return None, prev_last_idx
     end_idx = max(int(e.get('index', 0)) for e in new_events)
+    outcomes = tuple(o for o in parsed.tool_outcomes if o.event_index > prev_last_idx)
+    edits = tuple(f for f in parsed.file_edits if f.event_index > prev_last_idx)
+    if verified_append and prev_last_idx >= 0:
+        # A previous failure becomes new evidence only when an appended success
+        # meets the detector's existing proximity or intervening-edit condition.
+        before = next((o for o in reversed(parsed.tool_outcomes) if o.event_index <= prev_last_idx),None)
+        success = next((o for o in outcomes if not o.is_error and o.exit_code == 0),None)
+        if before and before.is_error and success and (
+                success.event_index-before.event_index <= 15 or
+                any(before.event_index < f.event_index < success.event_index for f in parsed.file_edits)):
+            outcomes = (before, *outcomes)
+            edits = tuple(f for f in parsed.file_edits if f.event_index > before.event_index)
+            new_events = tuple(e for e in parsed.events if int(e.get('index',0)) >= before.event_index)
     delta = ParsedSessionEvents(
         session_id=parsed.session_id,
         adapter=parsed.adapter,
@@ -151,8 +164,8 @@ def _slice_delta_parsed(parsed: ParsedSessionEvents, prev_last_idx: int) -> tupl
         project=parsed.project,
         source_ref=parsed.source_ref,
         events=new_events,
-        tool_outcomes=tuple(o for o in parsed.tool_outcomes if o.event_index > prev_last_idx),
-        file_edits=tuple(f for f in parsed.file_edits if f.event_index > prev_last_idx),
+        tool_outcomes=outcomes,
+        file_edits=edits,
         rollbacks=parsed.rollbacks if prev_last_idx < 0 else (),
         retries=tuple(r for r in parsed.retries if any(i > prev_last_idx for i in r.event_indices)),
         user_intents=tuple(u for u in parsed.user_intents if u.event_index > prev_last_idx),
@@ -477,6 +490,9 @@ class PipelineScheduler:
         now: datetime,
         shadow_mode: bool = False,
         shadow_run_id: str | None = None,
+        session: HistorySession | None = None,
+        previous_event_index: int | None = None,
+        progress: dict | None = None,
     ) -> dict[str, Any]:
         enabled = self.policy.experience_backfill_enabled if self.track == 'backfill' else self.policy.experience_pipeline_enabled
         if not shadow_mode and (not self.policy.valid or not enabled):
@@ -486,7 +502,7 @@ class PipelineScheduler:
         if not ready:
             return {'status': 'active_wait', 'trigger_reason': trig_reason, 'llm_calls': 0}
 
-        session = self.history_reader.get_session(source_ref)
+        session = session if session is not None else self.history_reader.get_session(source_ref)
         if session is None:
             return {'status': 'not_found', 'llm_calls': 0}
 
@@ -501,7 +517,8 @@ class PipelineScheduler:
             from evolvmem.experience_v2 import personal_habits
             personal_habits.scan_session(conn, self.owner_id, session, self.track)
         sid = session.summary.session_id
-        prev_row = conn.execute(
+        if previous_event_index is None:
+            prev_row = conn.execute(
             """
             SELECT MAX(last_event_index) FROM pipeline_segment_runs
             WHERE owner_id = %s AND track = %s AND session_id = %s
@@ -509,10 +526,14 @@ class PipelineScheduler:
               AND status IN ('completed', 'skipped_zero_moments')
             """,
             (self.owner_id, self.track, sid, self.pipeline_version, shadow_mode),
-        ).fetchone()
-        prev_idx = int(prev_row[0]) if (prev_row and prev_row[0] is not None) else -1
+            ).fetchone()
+            prev_idx = int(prev_row[0]) if (prev_row and prev_row[0] is not None) else -1
+        else:
+            prev_idx = previous_event_index
 
         parsed = parse_session_events(session)
+        if progress is not None:
+            progress['last_event_index'] = max((int(event['index']) for event in parsed.events), default=-1)
         mode_tag = 'shadow' if shadow_mode else 'live'
         if not parsed.events and prev_idx < 0:
             empty_hash = hashlib.sha256(f'{mode_tag}:{sid}:-1:0:empty'.encode('utf-8')).hexdigest()[:32]
@@ -534,7 +555,7 @@ class PipelineScheduler:
             )
             return {'status': 'skipped_zero_moments', 'moments': 0, 'llm_calls': 0}
 
-        delta_parsed, end_idx = _slice_delta_parsed(parsed, prev_idx)
+        delta_parsed, end_idx = _slice_delta_parsed(parsed, prev_idx, verified_append=previous_event_index is not None)
         if delta_parsed is None:
             return {'status': 'already_processed', 'replayed': True, 'llm_calls': 0}
         seg_hash = hashlib.sha256(

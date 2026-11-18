@@ -244,7 +244,7 @@ def scan_session(conn, owner, session, track):
         )
 
 
-def scan_live(conn, owner, reader, summaries, limit):
+def scan_live(conn, owner, reader, summaries, limit, *, read_budget=None):
     """Inspect a bounded batch independently of model transport, budget or circuit state."""
     if not summaries:
         return dict(scanned=0, errors=0)
@@ -261,7 +261,9 @@ def scan_live(conn, owner, reader, summaries, limit):
             (owner, refs),
         ).fetchall()
     )
-    scanned = errors = 0
+    from .pipeline.live_sources import MAX_TICK_BYTES, NORMAL_SOURCE_BYTES, exceeds_size
+    read_budget = read_budget if read_budget is not None else {'bytes':0}
+    scanned = errors = large = 0
     for s in summaries:
         if scanned + errors >= limit:
             break
@@ -274,6 +276,15 @@ def scan_live(conn, owner, reader, summaries, limit):
             or done.get(s.source_ref) == str(s.created_at)
         ):
             continue
+        if exceeds_size(s, require_size=getattr(reader, 'requires_known_archive_size', False)):
+            large += 1
+            continue
+        size = s.source_bytes or 0
+        if ((size > NORMAL_SOURCE_BYTES and read_budget['bytes']) or
+                (size <= NORMAL_SOURCE_BYTES and read_budget['bytes'] + size > MAX_TICK_BYTES)):
+            read_budget['exhausted'] = True
+            break
+        read_budget['bytes'] += size
         try:
             with conn.transaction():
                 session = reader.get_session(s.source_ref)
@@ -286,7 +297,13 @@ def scan_live(conn, owner, reader, summaries, limit):
         except Exception:
             log.exception("Personal habit check failed for source %s", s.source_ref)
             errors += 1
-    return dict(scanned=scanned, errors=errors)
+        if size > NORMAL_SOURCE_BYTES:
+            read_budget['exhausted'] = True
+            break
+    result = dict(scanned=scanned, errors=errors)
+    if large:
+        result['deferred_size'] = large
+    return result
 
 
 def scan_recent(conn, owner, reader, since, limit):
@@ -294,18 +311,23 @@ def scan_recent(conn, owner, reader, since, limit):
     list_sessions = getattr(reader, "list_habit_sessions", reader.list_sessions)
     limit = max(1, min(int(limit), 100))
     page_size = max(50, limit * 2)
-    scanned = errors = offset = 0
+    scanned = errors = offset = large = 0
+    read_budget = {'bytes':0}
     while scanned + errors < limit:
         page = list_sessions(since=since, limit=page_size, offset=offset)
         if not page:
             break
-        result = scan_live(conn, owner, reader, page, limit - scanned - errors)
+        result = scan_live(conn, owner, reader, page, limit - scanned - errors, read_budget=read_budget)
         scanned += result["scanned"]
         errors += result["errors"]
-        if len(page) < page_size:
+        large += result.get("deferred_size",0)
+        if len(page) < page_size or read_budget.get('exhausted'):
             break
         offset += len(page)
-    return {"scanned": scanned, "errors": errors}
+    result = {"scanned": scanned, "errors": errors}
+    if large:
+        result['deferred_size'] = large
+    return result
 
 
 def dashboard(conn, owner, private):

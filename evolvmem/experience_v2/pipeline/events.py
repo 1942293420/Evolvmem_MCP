@@ -14,7 +14,7 @@ from evolvmem.lan_sharing import LanError
 _CODE_FENCE_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)")
 _EXIT_CODE_RE = re.compile(r"(?:process\s+exited\s+with\s+code\s+|exit[_\s]?code\s*[=:]?\s*)(\d+)", re.IGNORECASE)
 _ERROR_SIG_RE = re.compile(
-    r"([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)|ECONNREFUSED|EACCES|ENOENT|TS\d{4}|error\[[A-Z0-9]+\]|Operation not permitted)"
+    r"((?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]{0,127}(?:Error|Exception)|ECONNREFUSED|EACCES|ENOENT|TS\d{4}|error\[[A-Z0-9]+\]|Operation not permitted)"
 )
 _ROLLBACK_CMD_RE = re.compile(r"\b(git\s+(?:checkout|restore|reset|revert)|roll\s*back)\b", re.IGNORECASE)
 
@@ -277,11 +277,18 @@ def _extract_from_kimi(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _normalize_events(session: HistorySession) -> list[dict[str, Any]]:
     s = session.summary
+    if session.native_records:
+        # PgHistoryReader already decoded the native rows for evidence. A second
+        # decode retains two complete JSON trees for the same archive.
+        extract = {'codex': _extract_from_codex, 'dsh': _extract_from_dsh,
+                   'claude': _extract_from_claude, 'kimi': _extract_from_kimi}.get(s.adapter)
+        if extract is not None:
+            return extract([r.raw_event for r in session.records if isinstance(r.raw_event,dict)])
     if session.raw_bytes:
         fmt = s.source_format
         if fmt in transcript_formats.SOURCE_FORMATS:
             try:
-                rows, _ = transcript_formats.parse_transcript(session.raw_bytes, s.session_id, format=fmt)
+                rows, _ = transcript_formats.parse_transcript(session.raw_bytes, s.logical_session_id or s.session_id, format=fmt)
                 return _extract_from_dsh(rows) if fmt == transcript_formats.DSH_FORMAT else _extract_from_codex(rows)
             except LanError:
                 pass

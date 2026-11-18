@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -16,6 +19,7 @@ from evolvmem.experience_v2.llm_meter import (
 from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings, open_experience_conn
 from evolvmem.experience_v2.pipeline.history_reader import HistoryReader, HistorySessionSummary, SqliteHistoryReader, open_history_reader
 from evolvmem.experience_v2.pipeline.scheduler import DEFAULT_PIPELINE_VERSION, PipelineScheduler, evaluate_circuit_breaker
+from evolvmem.experience_v2.pipeline import live_sources
 from evolvmem.experience_v2 import personal_habits
 from evolvmem.product_policy import ProductPolicy, load_policy
 
@@ -145,8 +149,10 @@ def _scan_since_cutover(
     seen_refs: set[str] = set()
     offset = 0
     step = max(50, int(page_size))
+    list_live = getattr(history_reader, 'list_live_sessions', None)
     while True:
-        page = history_reader.list_sessions(limit=step, offset=offset, dedupe_logical_sessions=True)
+        page = (list_live(since=since_dt.isoformat(),limit=step,offset=offset) if list_live else
+                history_reader.list_sessions(limit=step, offset=offset, dedupe_logical_sessions=True))
         if not page:
             break
         reached_floor = False
@@ -164,10 +170,9 @@ def _scan_since_cutover(
     return eligible, len(summaries), len(summaries) - len(eligible)
 
 
-def _session_readiness(history_reader: HistoryReader, summ: HistorySessionSummary, created_dt: datetime) -> tuple[bool, datetime]:
+def _session_readiness(sess, summ: HistorySessionSummary, created_dt: datetime) -> tuple[bool, datetime]:
     if str(summ.source_ref).startswith('archive:'):
         return True, created_dt
-    sess = history_reader.get_session(summ.source_ref)
     if sess is None or not sess.records:
         return False, created_dt
     last_dt = created_dt
@@ -181,6 +186,45 @@ def _session_readiness(history_reader: HistoryReader, summ: HistorySessionSummar
     return False, last_dt
 
 
+def _advance_source(conn, scheduler, reader, owner, version, source, predecessors, now):
+    """The claim is durable before parsing. Candidate, segment and completion share one transaction."""
+    family_lock = 'live-work:' + owner + ':' + version + ':' + source.family
+    if not conn.execute('SELECT pg_try_advisory_lock(hashtextextended(%s,0))',(family_lock,)).fetchone()[0]:
+        return {'status':'busy'}
+    try:
+        if source.native_upload:
+            # Another authorized worker may have committed an earlier version since selection.
+            predecessors = [*predecessors, *conn.execute("""SELECT native_bytes,native_sha256,last_event_index
+                FROM pipeline_live_source_checkpoints WHERE owner_id=%s AND pipeline_version=%s AND family=%s
+                AND native_sha256 IS NOT NULL AND last_event_index IS NOT NULL""",
+                (owner,version,source.family)).fetchall()]
+        if not live_sources.claim(conn,owner,version,source):
+            return {'status':'already_processed'}
+        summ = source.summary
+        with conn.transaction():
+            session = reader.get_session(summ.source_ref)
+            if session is None or not session.records:
+                return {'status':'errors'}
+            loaded = session.summary
+            if (loaded.source_ref != summ.source_ref or loaded.session_id != summ.session_id or
+                    loaded.library != 'personal' or (loaded.history_owner_id is not None and loaded.history_owner_id != owner)):
+                return {'status':'errors'}
+            if source.native_upload and (not session.raw_bytes or sha256(session.raw_bytes).hexdigest()!=source.version):
+                return {'status':'errors'}
+            previous = live_sources.previous_index(session.raw_bytes, predecessors) if source.native_upload else (
+                -1 if source.immutable and summ.source_digest else None)
+            is_closed, last = _session_readiness(session,summ,source.created)
+            progress = {}
+            use_session = getattr(reader,'use_loaded_session',None)
+            with use_session(session) if use_session else nullcontext():
+                result = scheduler.process_session_if_ready(conn,summ.source_ref,is_closed=is_closed,last_message_at=last,
+                    now=now,session=session,previous_event_index=previous,progress=progress)
+            live_sources.complete(conn,owner,version,source,result,session,progress)
+            return result
+    finally:
+        conn.execute('SELECT pg_advisory_unlock(hashtextextended(%s,0))',(family_lock,))
+
+
 def run_live_pipeline_tick(
     conn, *, history_reader: HistoryReader, since: str, owner_id: str | None = None,
     policy: ProductPolicy | None = None, limit: int = 30, now: datetime | None = None,
@@ -191,6 +235,7 @@ def run_live_pipeline_tick(
     embedder: Any = None, data_dir: Path | None = None, ticket_secret: bytes | str = b'stage3-pipeline-secret',
     budget: BudgetConfig | None = None, pipeline_version: str = DEFAULT_PIPELINE_VERSION, drain_deferred: bool = True,
     completed_habit_scan: dict[str, int] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Run one bounded live-track extraction tick for sessions at or after cutover floor."""
     since_dt = parse_utc_timestamp(since)
@@ -201,17 +246,18 @@ def run_live_pipeline_tick(
     owner = resolve_owner_id(conn, owner_id)
     max_per_tick = max(1, int(limit))
     eligible, scanned_cnt, skipped_pre = _scan_since_cutover(history_reader, since_dt=since_dt)
-    deferred_row = conn.execute(
-        "SELECT 1 FROM pipeline_segment_runs WHERE owner_id = %s AND track = 'live' "
-        "AND pipeline_version = %s AND is_shadow = false AND status = 'deferred' LIMIT 1",
-        (owner, pipeline_version),
-    ).fetchone() if drain_deferred else None
-    if not eligible and deferred_row is None:
+    if not eligible:
         return _empty_summary('idle', since_dt.isoformat(), scanned_cnt, skipped_pre, 0)
 
     habit_scan = completed_habit_scan
     if habit_scan is None:
         habit_scan = personal_habits.scan_live(conn, owner, history_reader, [s for s, _ in eligible], max_per_tick)
+    waiting, skipped, large = live_sources.worklist(conn,owner,pipeline_version,eligible,
+        require_size=getattr(history_reader,'requires_known_archive_size',False),retry_deferred=drain_deferred)
+    summary = _empty_summary('completed', since_dt.isoformat(), scanned_cnt, skipped_pre, 0)
+    summary.update(habit_scan=habit_scan, already_processed=skipped, deferred_size=large)
+    if not waiting:
+        return summary
     f_tr, s_tr, j_tr = _resolve_transports(
         flash_model, strong_model, judge_model, flash_transport, strong_transport, judge_transport,
     )
@@ -225,8 +271,6 @@ def run_live_pipeline_tick(
         embedder=owned_embedder if owned_embedder is not None else embedder,
         pipeline_version=pipeline_version, track='live', ticket_secret=ticket_secret, budget=budget, gate_mode=gate_mode,
     )
-    summary = _empty_summary('completed', since_dt.isoformat(), scanned_cnt, skipped_pre, 0)
-    summary['habit_scan'] = habit_scan
     tick_now = now or datetime.now(timezone.utc)
     max_call_before = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM llm_calls WHERE track = 'live' AND is_shadow = false").fetchone()[0])
 
@@ -237,31 +281,30 @@ def run_live_pipeline_tick(
         summary['proposals'] += int(res.get('proposals') or 0)
 
     try:
-        if deferred_row is not None:
-            try:
-                with conn.transaction():
-                    for res in scheduler.drain_deferred_segments(conn):
-                        _record(res)
-            except (BudgetDeferred, LlmTransportError, Exception):
-                summary['errors'] += 1
-        active_ran = 0
-        for summ, created_dt in reversed(eligible):
-            if active_ran >= max_per_tick:
+        byte_count = 0
+        expires = deadline if deadline is not None else time.monotonic()+8*60
+        for source, predecessors in waiting:
+            if summary['processed'] >= max_per_tick or time.monotonic() >= expires:
                 break
-            is_closed, last_msg_dt = _session_readiness(history_reader, summ, created_dt)
+            size = source.summary.source_bytes or 0
+            large_source = size > live_sources.NORMAL_SOURCE_BYTES
+            if large_source and (summary['processed'] or expires-time.monotonic() < live_sources.LARGE_START_SECONDS):
+                continue
+            if not large_source and byte_count + size > live_sources.MAX_TICK_BYTES:
+                break
+            byte_count += size
             try:
-                with conn.transaction():
-                    res = scheduler.process_session_if_ready(
-                        conn, summ.source_ref, is_closed=is_closed, last_message_at=last_msg_dt, now=tick_now, shadow_mode=False,
-                    )
+                res = _advance_source(conn,scheduler,history_reader,owner,pipeline_version,source,predecessors,tick_now)
             except BudgetDeferred:
                 res = {'status': 'deferred'}
-            except (LlmTransportError, Exception):
+            except Exception as exc:
+                logging.warning('Live source processing failed (%s)', type(exc).__name__)
                 res = {'status': 'errors'}
             summary['processed'] += 1
-            _record(res)
-            if res.get('status') != 'already_processed':
-                active_ran += 1
+            if res['status']!='busy':
+                _record(res)
+            if large_source:
+                break
         usage = conn.execute(
             "SELECT COUNT(*)::int, COALESCE(SUM(input_tokens + output_tokens), 0)::int FROM llm_calls "
             "WHERE track = 'live' AND is_shadow = false AND id > %s", (max_call_before,),
@@ -285,6 +328,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--data-dir', default='~/.claude/evolvmem', help='EvolvMem data directory')
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    deadline = time.monotonic()+8*60
     since_dt = parse_utc_timestamp(args.since)
     policy = load_policy()
     if not policy.valid or not policy.experience_pipeline_enabled:
@@ -314,11 +358,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.habits_only:
         return 1 if habit_scan['errors'] else 0
     with open_experience_conn(settings, role='coordinator') as conn:
+        conn.commit()
+        conn.autocommit = True
         result = run_live_pipeline_tick(
             conn, history_reader=reader, since=since_dt.isoformat(), policy=policy,
             limit=args.limit, data_dir=data_dir, ticket_secret=settings.ticket_secret, completed_habit_scan=habit_scan,
+            deadline=deadline,
         )
-        conn.commit()
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

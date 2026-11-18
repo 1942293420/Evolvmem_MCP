@@ -55,6 +55,9 @@ class HistorySessionSummary:
     has_raw_bytes: bool = False
     logical_session_id: str = ""  # Original client conversation ID across successive archive snapshots.
     history_owner_id: str | None = None  # PG sets this from the configured personal history database.
+    source_digest: str = ""  # Immutable archive version, if supplied by the source.
+    source_bytes: int | None = None  # Native full upload length when independently recorded.
+    source_order: int | None = None  # Capture upload order, independent of a late arrival.
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,7 @@ class HistorySession:
     summary: HistorySessionSummary
     records: tuple[HistoryRawRecord, ...]
     raw_bytes: bytes | None = None
+    native_records: bool = False
 
 
 @runtime_checkable

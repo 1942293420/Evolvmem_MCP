@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from contextlib import contextmanager
 import gzip
+import io
 import json
 import os
 from pathlib import Path
@@ -103,7 +105,7 @@ def _find_archive_key_dir(path: Path, data_dir: Path | None) -> Path | None:
 def _parse_lines_to_records(text: str) -> list[HistoryRawRecord]:
     records: list[HistoryRawRecord] = []
     idx = 0
-    for line in text.splitlines():
+    for line in io.StringIO(text):
         raw = line.strip()
         if not raw:
             continue
@@ -141,10 +143,12 @@ def _load_jsonl_records(path: Path, *, data_dir: Path | None = None) -> tuple[li
                 if isinstance(env, dict) and isinstance(env.get("transcript"), str):
                     envelope_conv = env.get("conversation") or env.get("messages")
                     text = env["transcript"]
+                    raw_bytes = text.encode("utf-8")
             except ValueError:
                 pass
     elif raw_bytes[:2] == b"\x1f\x8b" or path.name.endswith(".gz"):
-        text = gzip.decompress(raw_bytes).decode("utf-8", errors="replace")
+        raw_bytes = gzip.decompress(raw_bytes)
+        text = raw_bytes.decode("utf-8", errors="replace")
     else:
         text = raw_bytes.decode("utf-8", errors="replace")
 
@@ -163,6 +167,17 @@ def _load_jsonl_records(path: Path, *, data_dir: Path | None = None) -> tuple[li
 
 class PgHistoryReader:
     """HistoryReader Protocol implementation over PG em_runtime + em_history + CAS blobs."""
+
+    requires_known_archive_size = True
+
+    @contextmanager
+    def use_loaded_session(self, session):
+        previous = getattr(self, '_live_session', None)
+        self._live_session = session
+        try:
+            yield
+        finally:
+            self._live_session = previous
 
     def __init__(
         self,
@@ -232,10 +247,11 @@ class PgHistoryReader:
         where_sql = " AND ".join(clauses)
         base_select = (
             "SELECT a.id, a.project, a.adapter, a.external_session_id, a.created_at, a.payload_path, a.cas_blob_sha256, "
-            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' ELSE a.adapter || '-jsonl' END) AS src_fmt, u.session_id AS logical_id "
+            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' ELSE a.adapter || '-jsonl' END) AS src_fmt, u.session_id AS logical_id, a.payload_sha256, COALESCE(u.total_bytes, st.logical_bytes), u.source_order "
             "FROM em_runtime.session_archives a "
+            "LEFT JOIN em_runtime.session_archive_storage st ON st.archive_id=a.id "
             "LEFT JOIN LATERAL ("
-            "  SELECT lu.source_format, lu.session_id FROM em_runtime.lan_session_uploads lu "
+            "  SELECT lu.source_format, lu.session_id, lu.total_bytes, lu.source_order FROM em_runtime.lan_session_uploads lu "
             "  WHERE lu.archive_id = a.id ORDER BY lu.received_at DESC LIMIT 1"
             ") u ON true "
             f"WHERE {where_sql}"
@@ -258,7 +274,7 @@ class PgHistoryReader:
         out: list[HistorySessionSummary] = []
         with self._cfg.connect(self._dbname, role_kind="reader") as conn:
             for row in conn.execute(sql_txt, params).fetchall():
-                aid, proj, adp, ext_id, created_at, pay_path, cas_sha, src_fmt, logical_id = row
+                aid, proj, adp, ext_id, created_at, pay_path, cas_sha, src_fmt, logical_id, digest, size, order = row
                 has_blob = self._resolve_blob_path(str(cas_sha or ""), str(pay_path or "")) is not None
                 out.append(HistorySessionSummary(
                     session_id=str(ext_id),
@@ -272,13 +288,22 @@ class PgHistoryReader:
                     has_raw_bytes=has_blob,
                     logical_session_id=str(logical_id or ""),
                     history_owner_id=self._history_owner,
+                    source_digest=str(digest or ''), source_bytes=size, source_order=order,
                 ))
         return out
 
     def list_habit_sessions(self, *, since: str, limit: int, offset: int):
         return self.list_sessions(since=since, limit=limit, offset=offset, dedupe_upload_versions=True)
 
+    def list_live_sessions(self, *, since: str, limit: int, offset: int):
+        # Include older in-window versions as metadata only, so pre-existing
+        # terminal segments can supply an independently verifiable append prefix.
+        return self.list_sessions(since=since, limit=limit, offset=offset)
+
     def get_session(self, source_ref: str) -> HistorySession | None:
+        current = getattr(self, '_live_session', None)
+        if current is not None and current.summary.source_ref == source_ref:
+            return current
         if source_ref.startswith(("archive:", "session_archive:")):
             aid_str = source_ref.split(":", 1)[1].split("#", 1)[0]
             try:
@@ -300,6 +325,8 @@ class PgHistoryReader:
                 _, proj, adp, ext_id, pay_path, cas_sha, created_at, logical_id = row
                 blob = self._resolve_blob_path(str(cas_sha or ""), str(pay_path or ""))
                 records, raw_bytes = _load_jsonl_records(blob, data_dir=self._data_dir) if blob is not None else ([], b"")
+                native_records = bool(raw_bytes and records and any(
+                    r.raw_event and r.raw_event.get('type') for r in records))
                 if not records:
                     ch_row = conn.execute(
                         "SELECT messages FROM em_runtime.conversation_history WHERE archive_id = %s",
@@ -333,7 +360,7 @@ class PgHistoryReader:
                 logical_session_id=str(logical_id or ""),
                 history_owner_id=self._history_owner,
             )
-            return HistorySession(summary=summ, records=tuple(records), raw_bytes=raw_bytes)
+            return HistorySession(summary=summ, records=tuple(records), raw_bytes=raw_bytes, native_records=native_records)
 
         if source_ref.startswith("block:"):
             bid = source_ref.split(":", 1)[1].split("#", 1)[0]
