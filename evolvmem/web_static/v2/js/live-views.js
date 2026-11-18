@@ -6,6 +6,40 @@
   function value(v, unit) { return v == null ? '待加载' : esc(v) + (unit || ''); }
   function kpi(title, v, detail, isLibraryName) { return '<div class="kpi-card"><div class="kpi-label">' + esc(title) + '</div><div class="kpi-value' + (isLibraryName ? ' overview-library-value' : '') + '">' + v + '</div><div class="kpi-sub">' + esc(detail) + '</div></div>'; }
 
+  function personalHabits(data, own) {
+    if (!data) return '<section class="panel" role="status"><p>个人习惯数据尚未读到。</p><button class="btn" data-act="reload-habits">重新读取</button></section>';
+    function evidenceList(items) {
+      return (items || []).map(e => '<li><q>' + esc(e.quote) + '</q><br><small>会话 ' +
+        esc(e.session_id) + ' · ' + esc(e.source) + ' 第 ' + esc(e.event) + ' 条</small></li>').join('');
+    }
+    function candidate(item, pending) {
+      const examples = evidenceList(item.evidence);
+      const field = 'habit-reason-' + esc(item.uid);
+      const disabled = E.state.habitDecisionUid ? ' disabled' : '';
+      return '<article class="habit-item"><h3>' + esc(item.rule) + '</h3><p>项目 ' + esc(item.project) +
+        ' · ' + esc(item.count) + ' 个不同会话</p><details><summary>查看用户纠正的原话</summary><ol>' + examples +
+        '</ol></details>' + (pending ? '<label for="' + field + '">审核理由（选填）</label><input id="' + field + '" maxlength="1000">' +
+        '<div class="history-actions"><button class="btn btn-primary" data-act="review-habit-accept" data-id="' + esc(item.uid) + '"' + disabled +
+        '>确认并生效</button><button class="btn" data-act="review-habit-reject" data-id="' + esc(item.uid) + '"' + disabled + '>驳回候选</button></div>' :
+        (item.note ? '<p>我的审核理由 · ' + esc(item.note) + '</p>' : '')) + '</article>';
+    }
+    let html = '';
+    if (own) html += '<section class="panel"><div class="panel-head"><h2>待我确认</h2><button type="button" class="btn" data-act="create-explicit-habit">明确指定个人习惯</button></div>' +
+      '<p>同一项目里，你在两个不同会话纠正了同一个做法，系统才会在这里提出候选。确认后生效。</p>' +
+      (data.pending.length ? data.pending.map(h => candidate(h, true)).join('') : '<p class="muted">目前没有待确认的习惯。</p>') +
+      '<p class="muted">仅在一个会话出现的做法有 ' + esc(data.single_rules) + ' 条。</p></section>';
+    const origins = { explicit:'用户明确指定', confirmed_inference:'重复纠偏后由本人确认', historical:'历史习惯' };
+    html += '<section class="panel"><h2>已生效的个人习惯</h2>' + (data.active.length ? data.active.map(h =>
+      '<article class="habit-item"><h3>' + esc(h.rule) + '</h3><p>' + esc(origins[h.origin] || '历史习惯') + ' · ' +
+      esc(h.project || '个人通用') + '</p><details><summary>查看经验原文</summary><p>问题 · ' + esc(h.problem) +
+      '</p><p>做法 · ' + esc(h.solution) + '</p><p>可复用经验 · ' + esc(h.rule) + '</p></details>' +
+      (own && h.evidence?.length ? '<details><summary>查看形成这条习惯的原话</summary><ol>' + evidenceList(h.evidence) + '</ol></details>' : '') + '</article>'
+    ).join('') : '<p class="muted">目前没有已生效的个人习惯。</p>') + '</section>';
+    if (own && data.rejected?.length) html += '<section class="panel"><details><summary>已驳回的候选（' +
+      esc(data.rejected.length) + '）</summary>' + data.rejected.map(h => candidate(h, false)).join('') + '</details></section>';
+    return html;
+  }
+
   E.views.overview = function () {
     if (!E.isProduction()) return preview.overview();
     const s = E.state, m = s.liveMetrics || {};
@@ -76,7 +110,7 @@
     const s = E.state, tabs = [['metrics', '进化指标'], ['habits', '个人习惯'], ['handbook', '常驻手册'], ['errsig', '报错避坑']];
     let html = head('进化工坊', '查看经验的实际交付和采用情况。') +
       '<div class="subtabs">' + tabs.map(function (t) { return '<button type="button" class="subtab ' + (s.evoSubtab === t[0] ? 'active' : '') + '" data-act="evo-subtab" data-sub="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>';
-    if (s.evoSubtab === 'habits') return html + E.unavailablePanel('个人习惯候选', '重复纠偏识别及候选生成尚未接入，没有已确认的习惯可以在此发布。') + E.plannedButton('确认习惯');
+    if (s.evoSubtab === 'habits') return html + personalHabits(s.liveEvolution?.personal_habits, E.canWrite() && s.libraryCtx === s.ownerId);
     if (s.evoSubtab === 'handbook') return html + E.unavailablePanel('常驻手册', '尚未生成手册草稿或发布差异。确认发布能力接通前，不会改写 AGENTS.md 或 CLAUDE.md。') + E.plannedButton('生成与发布手册');
     if (s.evoSubtab === 'errsig') return html + E.unavailablePanel('工具报错即时避坑', '工具事件监听、报错签名匹配及实际推送尚未接入。') + E.plannedButton('运行报错匹配');
     return html + '<section class="panel"><h2>经验采用情况</h2><p>每次交付单独记录采用情况和效果。点击经验标题可查看原文。</p>' +

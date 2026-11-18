@@ -188,6 +188,8 @@ def _text(value, maximum):
 
 
 def _write_params(body):
+    if 'explicit_habit' in body or 'habit_project' in body:
+        raise ManualExperienceError('personal_habits_require_postgres', 409)
     return _write_params_with(body, NOTE_ID)
 
 
@@ -199,6 +201,14 @@ def _write_params_with(body, id_pattern):
     if action not in ('create','update','delete','restore'):
         raise ManualExperienceError('invalid_experience_action')
     allowed={'action','request_id'} | (set(FIELDS) if action in ('create','update') else set()) | ({'id','revision'} if action!='create' else set())
+    if action == 'create':
+        if 'explicit_habit' in body:
+            if type(body['explicit_habit']) is not bool:
+                raise ManualExperienceError('invalid_explicit_habit')
+            allowed.add('explicit_habit')
+        if 'habit_project' in body and body.get('explicit_habit'):
+            body['habit_project'] = _text(body['habit_project'], 200)
+            allowed.add('habit_project')
     if set(body)!=allowed:
         raise ManualExperienceError('invalid_experience_fields')
     if not isinstance(body['request_id'],str) or not REQUEST_ID.fullmatch(body['request_id']):

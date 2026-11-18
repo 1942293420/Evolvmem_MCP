@@ -71,6 +71,13 @@ _edit_spec['inputSchema']['properties'].update(id={'type':'string','minLength':1
 _edit_spec['inputSchema']['required'].extend(['id','revision'])
 
 
+# Only a current, explicit standing instruction may take the manual habit path.
+MANUAL_EXPERIENCE_SPECS['manual_experience_save']['inputSchema']['properties'].update(
+    explicit_habit={'type': 'boolean', 'description': 'Set true only for a standing habit explicitly directed by the current user. Never for an inference, example or archive.'},
+    habit_project={'type': 'string', 'minLength': 1, 'maxLength': 200, 'description': 'Project named in that instruction. Omit for a personal default across projects.'},
+)
+
+
 class ManualMcpError(ValueError):
     """Stable, content-free error shared by LAN and standalone transports."""
 

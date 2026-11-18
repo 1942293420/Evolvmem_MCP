@@ -20,6 +20,8 @@
   }
   function busy(form, saving) {
     ids.forEach(id => { const el = byId(id); if (el) el.disabled = saving || form.saved || form.unknown; });
+    const project = byId("habit-project");
+    if (project) project.disabled = saving || form.saved || form.unknown;
     const reload = byId("new-exp-reload"); if (reload) { reload.hidden = !form.conflict && !form.refreshFailed; reload.disabled = saving; reload.textContent = form.saved ? "重新刷新列表" : "重新读取记录"; }
     const button = byId("new-exp-submit");
     if (button) {
@@ -39,19 +41,20 @@
     return "保存失败，输入已保留。（" + code + "）";
   }
 
-  E.openExperienceEditor = function (note, restoring) {
+  E.openExperienceEditor = function (note, restoring, explicitHabit = false) {
     if (!restoring && editor && current(editor) && (editor.unknown || (editor.saving && !editor.saved))) {
       const pending=E.captureExperienceEditorDraft();
       if (pending) return E.restoreExperienceEditorDraft(pending);
     }
     if (!ownLibrary() || (note && !E.canEditManualExperience(note))) return false;
-    const form = { note: note ? Object.assign({}, note) : null, state: E.state, library: E.state.libraryCtx,
+    const form = { explicitHabit: Boolean(explicitHabit && !note), note: note ? Object.assign({}, note) : null, state: E.state, library: E.state.libraryCtx,
       session: E.session || null, ticket: E.session ? E.session.capture() : null,
       saving: false, saved: false, conflict: false, fingerprint: "", requestId: "" };
     editor = form;
     const esc = E.esc, value = note || {};
-    E.openModal(note ? "编辑手工经验" : "新增手工经验", `
-      <p class="secondary">每条只记录一个问题。保存后会同时更新正文和检索向量。</p>
+    E.openModal(note ? "编辑手工经验" : form.explicitHabit ? "明确指定个人习惯" : "新增手工经验", `
+      <p class="secondary">${form.explicitHabit ? "写下以后要遵循的做法。点击保存后，这条习惯直接生效。" : "每条只记录一个问题。保存后会同时更新正文和检索向量。"}</p>
+      ${form.explicitHabit ? '<label>适用项目（留空表示个人通用）<input id="habit-project" maxlength="200"></label>' : ''}
       <label><div><strong>经验分类</strong></div><select id="new-exp-cat" style="width:100%">
         ${["系统环境经验","业务经验","前端经验"].map(cat => '<option' + (value.category === cat ? ' selected' : '') + '>' + esc(cat) + '</option>').join("")}
       </select></label>
@@ -74,7 +77,7 @@
     const form=editor;
     if (!form || !current(form) || (!byId("new-exp-status") && !form.unknown && !form.saving)) return null;
     return clone({version:1,scope:E.session?.scope || "",owner:E.state.ownerId,library:form.library,
-      note:form.note,fingerprint:form.fingerprint,requestId:form.requestId,pendingPayload:form.pendingPayload,
+      note:form.note,explicitHabit:form.explicitHabit,fingerprint:form.fingerprint,requestId:form.requestId,pendingPayload:form.pendingPayload,
       unknown:form.unknown || (form.saving && !form.saved),saved:form.saved,savedNote:form.savedNote,
       conflict:form.conflict,refreshFailed:form.refreshFailed || (form.saving && form.saved)});
   };
@@ -82,7 +85,7 @@
   E.restoreExperienceEditorDraft = function (draft) {
     if (!draft || draft.version!==1 || draft.scope!==(E.session?.scope || "") ||
         draft.owner!==E.state.ownerId || draft.library!==E.state.libraryCtx || !ownLibrary()) return false;
-    if (!E.openExperienceEditor(draft.note || undefined,true)) return false;
+    if (!E.openExperienceEditor(draft.note || undefined,true,Boolean(draft.explicitHabit))) return false;
     const form=editor;
     for (const key of ["fingerprint","requestId","pendingPayload","unknown","saved","savedNote","conflict","refreshFailed"])
       if (draft[key]!==undefined) form[key]=clone(draft[key]);
@@ -93,6 +96,7 @@
           (form.note && (pending.id!==form.note.id || pending.expected_revision!==form.note.revision))) {
         editor=null; E.closeModal(); return false;
       }
+      if (form.explicitHabit && byId("habit-project")) byId("habit-project").value = pending.scope?.project || "";
       for (const [id,key] of [[ids[0],"category"],[ids[1],"problem"],[ids[2],"solution"],[ids[3],"reusable_experience"]]) {
         const input=byId(id); if (input) input.value=pending[key];
       }
@@ -115,8 +119,9 @@
     if (!form || !current(form) || form.saving || (!form.conflict && !form.refreshFailed) || !ownLibrary()) return false;
     const button=byId("new-exp-reload"); if (button) button.disabled=true;
     try {
-      const refreshed=form.saved ? await E.api.refreshExperienceViews() :
+      let refreshed=form.saved ? await E.api.refreshExperienceViews() :
         await E.api.loadExperiences({preserveOnError:true});
+      if (current(form) && form.saved && form.explicitHabit) refreshed = (await E.api.loadEvolutionAndSkills()) && refreshed;
       if (!current(form)) return false;
       E.renderAll();
       if (form.saved) { form.refreshFailed=!refreshed; status(savedStatus(form,refreshed),!refreshed); }
@@ -143,6 +148,11 @@
         return false;
       }
       byId(id)?.setAttribute("aria-invalid","false");
+    }
+    if (form.explicitHabit && !form.unknown) {
+      payload.kind = "habit";
+      const project = (byId("habit-project")?.value || "").trim();
+      if (project) payload.scope = { project };
     }
     if (form.note) { payload.id = form.note.id; payload.expected_revision = form.note.revision; }
     const fingerprint = form.unknown ? form.fingerprint : JSON.stringify(payload);
@@ -176,7 +186,8 @@
       const saved = result.note || result.experience || {};
       form.savedNote = saved;
       busy(form,false); status("保存成功，正在刷新列表和详情…");
-      const refreshed = await E.api.refreshExperienceViews();
+      let refreshed = await E.api.refreshExperienceViews();
+      if (current(form) && form.explicitHabit) refreshed = (await E.api.loadEvolutionAndSkills()) && refreshed;
       if (!current(form)) return true;
       form.refreshFailed = !refreshed;
       const savedId = saved.id || form.note?.id;

@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from evolvmem.experience_v2.control.reputation_policy import ReputationPolicyConfig
+from evolvmem.experience_v2 import personal_habits
 from evolvmem.experience_v2.gate import category_policy
 from evolvmem.experience_v2.interception_store import query_interception_funnel
 from evolvmem.history_pg.history_web_pg import dispatch_pg_history_api
@@ -403,6 +404,7 @@ def get_evolution_and_skills(console: Any, session: Any, params: dict[str, Any])
         console, session, params.get('owner_id'), need_experience=True,
     )
     with open_exp_pg(role='coordinator' if is_owner else 'reader') as (_settings, conn):
+        habits = personal_habits.dashboard(conn, owner_id, is_owner)
         category_gates = category_policy.dashboard(conn, owner_id)
         trials = []
         if is_owner:
@@ -482,6 +484,7 @@ def get_evolution_and_skills(console: Any, session: Any, params: dict[str, Any])
         'relations': relations,
         'impressions': impressions,
         'habit_and_skill_candidates': candidates,
+        'personal_habits': habits,
         'skills_catalog': skills_payload,
     }
 

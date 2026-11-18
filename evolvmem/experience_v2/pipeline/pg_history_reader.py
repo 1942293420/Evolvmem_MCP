@@ -176,6 +176,8 @@ class PgHistoryReader:
         self._cfg = pg_config if pg_config is not None else load_pg_history_config()
         self._dbname = dbname or self._cfg.resolve_user_history_db(user_id)
         self._library = library
+        owners = [uid for uid, db in self._cfg.user_history_dbs.items() if db == self._dbname and uid != "public"]
+        self._history_owner = owners[0] if len(owners) == 1 and (not user_id or user_id == owners[0]) else ""
         dd_raw = data_dir if data_dir is not None else os.environ.get("EVOLVMEM_DATA_DIR")
         self._data_dir = Path(dd_raw).expanduser().resolve() if dd_raw else None
 
@@ -209,6 +211,7 @@ class PgHistoryReader:
         limit: int = 100,
         offset: int = 0,
         dedupe_logical_sessions: bool = True,
+        dedupe_upload_versions: bool = False,
     ) -> list[HistorySessionSummary]:
         clauses = [
             "a.state = 'available'",
@@ -229,19 +232,20 @@ class PgHistoryReader:
         where_sql = " AND ".join(clauses)
         base_select = (
             "SELECT a.id, a.project, a.adapter, a.external_session_id, a.created_at, a.payload_path, a.cas_blob_sha256, "
-            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' ELSE a.adapter || '-jsonl' END) AS src_fmt "
+            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' ELSE a.adapter || '-jsonl' END) AS src_fmt, u.session_id AS logical_id "
             "FROM em_runtime.session_archives a "
             "LEFT JOIN LATERAL ("
-            "  SELECT lu.source_format FROM em_runtime.lan_session_uploads lu "
+            "  SELECT lu.source_format, lu.session_id FROM em_runtime.lan_session_uploads lu "
             "  WHERE lu.archive_id = a.id ORDER BY lu.received_at DESC LIMIT 1"
             ") u ON true "
             f"WHERE {where_sql}"
         )
         if dedupe_logical_sessions:
+            conversation_key = "COALESCE(NULLIF(sub.logical_id,''),sub.external_session_id)" if dedupe_upload_versions else "sub.external_session_id"
             dedup_inner = (
-                "SELECT DISTINCT ON (sub.adapter, sub.external_session_id) * FROM ("
+                f"SELECT DISTINCT ON (sub.adapter, {conversation_key}) * FROM ("
                 + base_select +
-                ") sub ORDER BY sub.adapter, sub.external_session_id, sub.created_at DESC, sub.id DESC"
+                f") sub ORDER BY sub.adapter, {conversation_key}, sub.created_at DESC, sub.id DESC"
             )
             sql_txt = (
                 "SELECT * FROM (" + dedup_inner + ") d "
@@ -254,7 +258,7 @@ class PgHistoryReader:
         out: list[HistorySessionSummary] = []
         with self._cfg.connect(self._dbname, role_kind="reader") as conn:
             for row in conn.execute(sql_txt, params).fetchall():
-                aid, proj, adp, ext_id, created_at, pay_path, cas_sha, src_fmt = row
+                aid, proj, adp, ext_id, created_at, pay_path, cas_sha, src_fmt, logical_id = row
                 has_blob = self._resolve_blob_path(str(cas_sha or ""), str(pay_path or "")) is not None
                 out.append(HistorySessionSummary(
                     session_id=str(ext_id),
@@ -266,8 +270,13 @@ class PgHistoryReader:
                     external_session_id=str(ext_id),
                     created_at=str(created_at),
                     has_raw_bytes=has_blob,
+                    logical_session_id=str(logical_id or ""),
+                    history_owner_id=self._history_owner,
                 ))
         return out
+
+    def list_habit_sessions(self, *, since: str, limit: int, offset: int):
+        return self.list_sessions(since=since, limit=limit, offset=offset, dedupe_upload_versions=True)
 
     def get_session(self, source_ref: str) -> HistorySession | None:
         if source_ref.startswith(("archive:", "session_archive:")):
@@ -278,7 +287,9 @@ class PgHistoryReader:
                 return None
             with self._cfg.connect(self._dbname, role_kind="reader") as conn:
                 row = conn.execute(
-                    "SELECT a.id, a.project, a.adapter, a.external_session_id, a.payload_path, a.cas_blob_sha256, a.created_at "
+                    "SELECT a.id, a.project, a.adapter, a.external_session_id, a.payload_path, a.cas_blob_sha256, a.created_at, "
+                    "(SELECT lu.session_id FROM em_runtime.lan_session_uploads lu WHERE lu.archive_id=a.id "
+                    " ORDER BY lu.received_at DESC LIMIT 1) "
                     "FROM em_runtime.session_archives a WHERE a.id = %s AND a.state = 'available' "
                     f"AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind = 'project' AND {_TRASH_PROJ_SQL} = a.project) "
                     "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tb WHERE tb.kind = 'block' AND tb.key = ('archive:' || a.id::text))",
@@ -286,7 +297,7 @@ class PgHistoryReader:
                 ).fetchone()
                 if not row:
                     return None
-                _, proj, adp, ext_id, pay_path, cas_sha, created_at = row
+                _, proj, adp, ext_id, pay_path, cas_sha, created_at, logical_id = row
                 blob = self._resolve_blob_path(str(cas_sha or ""), str(pay_path or ""))
                 records, raw_bytes = _load_jsonl_records(blob, data_dir=self._data_dir) if blob is not None else ([], b"")
                 if not records:
@@ -319,6 +330,8 @@ class PgHistoryReader:
                 external_session_id=str(ext_id),
                 created_at=str(created_at),
                 has_raw_bytes=bool(raw_bytes),
+                logical_session_id=str(logical_id or ""),
+                history_owner_id=self._history_owner,
             )
             return HistorySession(summary=summ, records=tuple(records), raw_bytes=raw_bytes)
 
@@ -356,6 +369,7 @@ class PgHistoryReader:
                 external_session_id=str(brow[2] or bid),
                 created_at=str(brow[3] or ""),
                 has_raw_bytes=False,
+                history_owner_id=self._history_owner,
             )
             return HistorySession(summary=summ, records=tuple(records), raw_bytes=b"")
         return None

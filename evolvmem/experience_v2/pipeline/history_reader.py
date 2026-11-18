@@ -53,6 +53,8 @@ class HistorySessionSummary:
     external_session_id: str
     created_at: str
     has_raw_bytes: bool = False
+    logical_session_id: str = ""  # Original client conversation ID across successive archive snapshots.
+    history_owner_id: str | None = None  # PG sets this from the configured personal history database.
 
 
 @dataclass(frozen=True)

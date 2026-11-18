@@ -61,7 +61,7 @@ def run_l1_dedupe(
     row = conn.execute(
         """
         SELECT owner_id, category, problem, solution, reusable_experience,
-               evidence_json, actor_id, agent_client, model, source_kind, source_track, op, pinned, importance
+               evidence_json, actor_id, agent_client, model, source_kind, source_track, op, pinned, importance, kind
         FROM experience_proposals
         WHERE uid = %s
         FOR UPDATE
@@ -72,7 +72,9 @@ def run_l1_dedupe(
         raise ValueError(f'proposal_not_found: {proposal_uid}')
 
     (owner_id, category, problem, solution, reusable,
-     evidence_raw, actor_id, agent_client, model, source_kind, track, op, pinned, importance) = row
+     evidence_raw, actor_id, agent_client, model, source_kind, track, op, pinned, importance, kind) = row
+    if kind == 'habit' and source_kind != 'user':
+        return {'layer': 'L1', 'verdict': 'review', 'decision_id': None, 'merged_into_uid': None}
     evidence = evidence_raw if not isinstance(evidence_raw, str) else json.loads(evidence_raw)
     doc_text = f'{problem}\n{solution}\n{reusable}'
     vec_literal = to_unit_vec768_literal(_encode_text(embedder, doc_text))

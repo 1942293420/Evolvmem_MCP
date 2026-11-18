@@ -63,5 +63,11 @@ def test_mcp_create_edit_replay_cas_and_encoder_outage(db,live_server,monkeypatc
         assert err and failed['error']=='embedding_not_ready'
         assert state()==before
         assert db.execute('SELECT count(*) FROM experience_requests').fetchone()==(2,)
+        runtime._ready=True
+        habit={**body,'request_id':'http-explicit-habit-01','explicit_habit':True,'habit_project':'费用核算'}
+        err,out=rpc('manual_experience_save',habit)
+        assert not err and out['experience']['kind']=='habit' and out['experience']['scope']=={'project':'费用核算'}
+        assert rpc('manual_experience_save',habit)[1]['replayed']
+        assert db.execute("SELECT status,origin,vector_dims(retrieval_embedding) FROM experience_notes WHERE kind='habit'").fetchone()==('active','manual',1024)
     finally:
         server.shutdown();server.server_close();thread.join(2)

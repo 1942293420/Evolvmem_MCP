@@ -82,6 +82,7 @@ def _format_manual_note(note: dict) -> dict:
         'created_at': _iso_sec(note.get('created_at')),
         'updated_at': _iso_sec(note.get('updated_at')),
         'origin': 'manual',
+        **({'kind': 'habit', 'scope': note.get('scope') or {}} if note.get('kind') == 'habit' else {}),
     }
 
 
@@ -334,6 +335,8 @@ class PgExperienceStore:
                 reusable_experience=body.get('reusable_experience'),
                 expected_revision=body.get('revision'),
                 origin='manual',
+                kind='habit' if body.get('explicit_habit') else None,
+                scope={'project': body['habit_project']} if body.get('habit_project') else {},
             )
             ticket = issuer.issue(
                 proposal_uid=f"manual:{body['request_id']}",

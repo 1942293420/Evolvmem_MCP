@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import logging
 import os
+import sys
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -14,6 +16,7 @@ from evolvmem.experience_v2.llm_meter import (
 from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings, open_experience_conn
 from evolvmem.experience_v2.pipeline.history_reader import HistoryReader, HistorySessionSummary, SqliteHistoryReader, open_history_reader
 from evolvmem.experience_v2.pipeline.scheduler import DEFAULT_PIPELINE_VERSION, PipelineScheduler, evaluate_circuit_breaker
+from evolvmem.experience_v2 import personal_habits
 from evolvmem.product_policy import ProductPolicy, load_policy
 
 _SUMMARY_KEYS = ('completed', 'already_processed', 'skipped_zero_moments', 'active_wait', 'deferred', 'errors')
@@ -187,6 +190,7 @@ def run_live_pipeline_tick(
     judge_transport: Callable[..., dict[str, Any]] | None = None,
     embedder: Any = None, data_dir: Path | None = None, ticket_secret: bytes | str = b'stage3-pipeline-secret',
     budget: BudgetConfig | None = None, pipeline_version: str = DEFAULT_PIPELINE_VERSION, drain_deferred: bool = True,
+    completed_habit_scan: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Run one bounded live-track extraction tick for sessions at or after cutover floor."""
     since_dt = parse_utc_timestamp(since)
@@ -205,6 +209,9 @@ def run_live_pipeline_tick(
     if not eligible and deferred_row is None:
         return _empty_summary('idle', since_dt.isoformat(), scanned_cnt, skipped_pre, 0)
 
+    habit_scan = completed_habit_scan
+    if habit_scan is None:
+        habit_scan = personal_habits.scan_live(conn, owner, history_reader, [s for s, _ in eligible], max_per_tick)
     f_tr, s_tr, j_tr = _resolve_transports(
         flash_model, strong_model, judge_model, flash_transport, strong_transport, judge_transport,
     )
@@ -219,6 +226,7 @@ def run_live_pipeline_tick(
         pipeline_version=pipeline_version, track='live', ticket_secret=ticket_secret, budget=budget, gate_mode=gate_mode,
     )
     summary = _empty_summary('completed', since_dt.isoformat(), scanned_cnt, skipped_pre, 0)
+    summary['habit_scan'] = habit_scan
     tick_now = now or datetime.now(timezone.utc)
     max_call_before = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM llm_calls WHERE track = 'live' AND is_shadow = false").fetchone()[0])
 
@@ -273,6 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Stage 3 live pipeline periodic tick worker')
     parser.add_argument('--since', required=True, help='UTC cutover floor timestamp (ISO-8601 or YYYY-MM-DD HH:MM:SS)')
     parser.add_argument('--limit', type=int, default=30, help='Maximum active sessions to process per tick')
+    parser.add_argument('--habits-only', action='store_true', help='Check repeated user corrections without running model extraction')
     parser.add_argument('--data-dir', default='~/.claude/evolvmem', help='EvolvMem data directory')
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -290,10 +299,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         library='personal', policy=policy,
     )
     settings = load_pg_experience_settings()
+    # Commit each checked chat before the existing extraction job. A later
+    # transport failure or systemd timeout cannot discard habit observations.
+    try:
+        with open_experience_conn(settings, role='coordinator') as habit_db:
+            owner = resolve_owner_id(habit_db, os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID'))
+            habit_db.commit()
+            habit_db.autocommit = True
+            habit_scan = personal_habits.scan_recent(habit_db, owner, reader, since_dt.isoformat(), args.limit)
+    except Exception:
+        logging.exception('Personal habit scan unavailable')
+        habit_scan = {'scanned': 0, 'errors': 1}
+    print(json.dumps({'habit_scan': habit_scan, 'llm_calls': 0}), file=sys.stdout if args.habits_only else sys.stderr, flush=True)
+    if args.habits_only:
+        return 1 if habit_scan['errors'] else 0
     with open_experience_conn(settings, role='coordinator') as conn:
         result = run_live_pipeline_tick(
             conn, history_reader=reader, since=since_dt.isoformat(), policy=policy,
-            limit=args.limit, data_dir=data_dir, ticket_secret=settings.ticket_secret,
+            limit=args.limit, data_dir=data_dir, ticket_secret=settings.ticket_secret, completed_habit_scan=habit_scan,
         )
         conn.commit()
     print(json.dumps(result, ensure_ascii=False))

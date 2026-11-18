@@ -514,7 +514,10 @@
             };
           });
         }
+        return true;
       }
+      s.liveEvolution = null;
+      return false;
     },
 
     async loadControl() {

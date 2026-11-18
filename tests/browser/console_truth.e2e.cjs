@@ -5,6 +5,10 @@ const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evo
 const output = process.env.EVOLVMEM_SCREENSHOTS || '/tmp/console-truth-browser';
 const me = { ok: true, current_user: { id: 'owner', is_admin: true }, libraries: [{ id: 'owner', display_name: '本人库', can_manage_history: true, can_manage_experience: true }, { id: 'peer', display_name: '授权库', can_read_history: true, can_read_experience: true }], policy: { experience_gate_mode: 'review' } };
 let mode = 'normal', posts = 0, lastReview = null;
+const habits = {single_rules:1, active:[], rejected:[], pending:['one','two'].map((uid, i) => ({
+  uid, rule:['先核对原表再计算利润','按项目保存测试结果'][i], project:'验收项目', count:2,
+  evidence:['会话甲','会话乙'].map((sid,j) => ({session_id:sid,source:'archive:'+(30+j),event:7,quote:i?'不对，按项目保存测试结果':'不对，先核对原表再计算利润'}))
+}))};
 const lifecycleNote = {id:'confidence-note',problem:'核对发货规则',solution:'检查验证记录',reusable_experience:'先核对反馈',category:'业务经验',
   confidence_a:1,confidence_b:4,stability:.2,revision:5,status:'dormant',origin:'manual'};
 const reviewed = {
@@ -35,7 +39,7 @@ function api(url) {
   if (url.pathname.endsWith('/review-inbox/guidance')) return {ok:true, items:url.searchParams.get('proposal_uid')==='second' ? [
     {review_id:'real-review-fixture',proposal_uid:'prior',verdict:'reject',reason:'wrong_scope',note:'请写清适用平台',problem:'此前运单校验',solution:'按平台核对运费',reusable_experience:'逐单查运费',changed:{},check:'核对适用平台、环境或范围是否写清',reviewed_at:'2026-11-18T04:00:00Z'}] : []};
   if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
-  if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, category_gates: {
+  if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, personal_habits: habits, category_gates: {
     enabled: true, thresholds: {partial:[20,80,75], auto:[50,90,85]},
     groups: ['live','backfill'].flatMap(source_track => ['前端经验','业务经验','系统环境经验'].map(category => ({
       source_track, category, mode: 'review', reviewed: source_track==='live' && category==='业务经验'?54:0,
@@ -56,11 +60,23 @@ const server = http.createServer(async (req, res) => {
       if (url.pathname.endsWith('/review-inbox/decide')) {
         let raw=''; for await (const chunk of req) raw+=chunk;
         lastReview=JSON.parse(raw);
+        const index = habits.pending.findIndex(h => h.uid === lastReview.proposal_uid);
+        if (index >= 0) {
+          const [candidate] = habits.pending.splice(index, 1);
+          if (lastReview.user_verdict === 'accept') habits.active.push({...candidate,id:'note-one',problem:'核对顺序',solution:candidate.rule,origin:'confirmed_inference'});
+          else habits.rejected.push({...candidate,note:lastReview.note});
+        }
         res.setHeader('Content-Type','application/json'); return res.end(JSON.stringify({ok:true}));
       }
       if (url.pathname.endsWith('/experiences/write')) {
         let raw=''; for await (const chunk of req) raw+=chunk;
         const data=JSON.parse(raw);
+        if (data.kind==='habit' && data.action==='create') {
+          assert.deepEqual(data.scope,{project:'验收项目'});
+          const note={id:'note-explicit',revision:1,rule:data.reusable_experience,project:data.scope.project,origin:'explicit',problem:data.problem,solution:data.solution};
+          habits.active.push(note);
+          res.setHeader('Content-Type','application/json'); return res.end(JSON.stringify({ok:true,note}));
+        }
         assert.equal(data.note_id,lifecycleNote.id);
         assert.equal(data.expected_revision,lifecycleNote.revision);
         assert.equal(data.action,lifecycleNote.status==='dormant' ? 'wake' : 'sleep');
@@ -140,6 +156,29 @@ const server = http.createServer(async (req, res) => {
     await page.keyboard.press('Escape');
     await page.setViewportSize({width:1440,height:1000});
     checks.push('per-delivery Chinese adoption and evidence, linked full original, mobile layout and pagination round trip');
+    await page.locator('[data-act="evo-subtab"][data-sub="habits"]').click();
+    const candidate = page.locator('article').filter({has:page.getByRole('heading',{name:'先核对原表再计算利润'})});
+    await candidate.locator('summary').click();
+    await candidate.getByText('会话 会话甲 · archive:30 第 7 条').waitFor();
+    await candidate.getByText('会话 会话乙 · archive:31 第 7 条').waitFor();
+    await candidate.getByRole('button',{name:'确认并生效'}).click();
+    await page.getByText('重复纠偏后由本人确认 · 验收项目').waitFor();
+    const reject = page.locator('article').filter({has:page.getByRole('heading',{name:'按项目保存测试结果'})});
+    await reject.getByLabel('审核理由（选填）').fill('仅适用本次');
+    await reject.getByRole('button',{name:'驳回候选'}).click();
+    await page.getByText('已驳回的候选（1）').click();
+    await page.getByText('我的审核理由 · 仅适用本次').waitFor();
+    await page.getByRole('button',{name:'明确指定个人习惯'}).click();
+    await page.locator('#habit-project').fill('验收项目');
+    await page.locator('#new-exp-prob').fill('检查代码前');
+    await page.locator('#new-exp-sol').fill('先读变更说明');
+    await page.locator('#new-exp-reus').fill('检查代码前先读变更说明');
+    await page.locator('#new-exp-submit').click();
+    await page.waitForFunction(() => document.querySelector('#new-exp-submit')?.textContent==='已保存');
+    await page.locator('[data-act="close-modal"]').last().click();
+    await page.getByText('用户明确指定 · 验收项目').waitFor();
+    await page.screenshot({path:path.join(output,'11-personal-habits.png'),fullPage:true});
+    checks.push('two distinct quotes, real confirmation and dismissal requests, explicit habit form and scoped read-back');
     await page.locator('[data-act="evo-subtab"][data-sub="handbook"]').click();
     assert.equal(await page.getByRole('button', { name: '生成与发布手册 · 待开发', exact: true }).isDisabled(), true);
     await page.screenshot({ path: path.join(output, '02-handbook-planned.png'), fullPage: true });
@@ -233,7 +272,7 @@ const server = http.createServer(async (req, res) => {
     mode = 'normal'; await page.getByRole('button', { name: /重新加载|重新核对/ }).click();
     await page.getByRole('heading', { name: 'Skill 目录', exact: true }).waitFor();
     checks.push('HTTP failure shows error, never demo; retry recovers current page');
-    assert.equal(posts, 3); assert.deepEqual(errors, []);
+    assert.equal(posts, 6); assert.deepEqual(errors, []);
     fs.writeFileSync(path.join(output, 'browser-results.json'), JSON.stringify({ checks, posts, errors }, null, 2));
     console.log(JSON.stringify({ checks, posts, errors }));
   } finally { await browser.close(); server.close(); }

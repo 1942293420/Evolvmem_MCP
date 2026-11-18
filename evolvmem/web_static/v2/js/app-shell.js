@@ -437,6 +437,28 @@
       if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { E.renderAll(); });
       return true;
     }
+    if (act === "reload-habits") { E.api.loadEvolutionAndSkills().then(() => { if (current()) E.renderAll(); }); return false; }
+    if (act === "create-explicit-habit" && E.canWrite() && s.libraryCtx === s.ownerId && s.apiMode === "live") {
+      E.openExperienceEditor(null, false, true);
+      return false;
+    }
+    if (act === "review-habit-accept" || act === "review-habit-reject") {
+      if (s.apiMode !== "live" || !E.canWrite() || s.libraryCtx !== s.ownerId || s.habitDecisionUid) return false;
+      if (!s.liveEvolution?.personal_habits?.pending.some(h => h.uid === ds.id)) return false;
+      const note = (document.getElementById("habit-reason-" + ds.id)?.value || "").trim();
+      const accept = act === "review-habit-accept";
+      s.habitDecisionUid = ds.id;
+      E.api.decideProposal(ds.id, accept ? "accept" : "reject", accept ? null : "other", null, note)
+        .then(async ok => {
+          if (!current()) return;
+          const refreshed = await E.api.loadEvolutionAndSkills();
+          if (current() && ok) {
+            const message = accept ? "已确认，个人习惯已生效。" : "候选已驳回。";
+            E.toast(message + (refreshed ? "" : "页面读取失败，请重新读取。"));
+          }
+        }).finally(() => { s.habitDecisionUid = null; if (current()) E.renderAll(); });
+      return false;
+    }
     if (act === "evo-subtab") { s.evoSubtab = ds.sub; return true; }
     if (act === "ctrl-subtab") { s.ctrlSubtab = ds.sub; return true; }
     if (act === "open-skill-detail") { s.selectedSkillId = ds.id; return true; }

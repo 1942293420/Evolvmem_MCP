@@ -333,6 +333,8 @@ def run_l3_reconcile_gate(
         'embedding': row[18],
     }
 
+    if row_data['kind'] == 'habit' and row_data['source_kind'] != 'user':
+        return {'layer': 'L3', 'verdict': 'review', 'decision_id': None, 'relation': None, 'new_note_id': None}
     refs = review_guidance.for_proposal(conn, row_data['owner_id'], proposal_uid, freeze=True)
     judgment = assess_l3_shadow(
         conn,

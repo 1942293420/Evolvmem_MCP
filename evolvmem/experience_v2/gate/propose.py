@@ -108,6 +108,9 @@ class ProposalService:
         if kind not in VALID_KINDS:
             raise ProposalPolicyError('invalid_experience_kind', 400)
 
+        if kind == 'habit' and op == 'add' and source_kind != 'user':
+            raise ProposalPolicyError('habit_requires_independent_user_corrections', 400)
+
         track = body.get('source_track', 'live')
         if track not in VALID_TRACKS or source_kind not in VALID_SOURCE_KINDS:
             raise ProposalPolicyError('invalid_proposal_source', 400)
