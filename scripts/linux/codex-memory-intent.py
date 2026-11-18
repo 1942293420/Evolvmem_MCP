@@ -105,6 +105,7 @@ def response_for(event, *, attribution=None):
         'solution <=90 characters (concrete actions only), reusable_experience <=50 characters (one rule without repetition). '
         'Preserve essential conditions and use only supplied or confirmed facts. Omit titles, history, and filler. '
         'Do not use an automatic extractor.',
+        'For a standing habit explicitly requested by the current user, set explicit_habit=true. Include habit_project only for a confirmed project scope. Omit these fields for an ordinary experience.',
         'If length validation rejects the entry, rewrite it shorter and retry with the same request_id. '
         'Do not truncate. Report a save only after the tool confirms it.',
     ]
