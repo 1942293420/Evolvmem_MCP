@@ -5,7 +5,7 @@
   if (!E || !root.location || !/^https?:$/.test(root.location.protocol)) return;
   const nativeFetch = root.fetch.bind(root);
   const byId = id => root.document && root.document.getElementById(id);
-  const uiKeys = ['route','theme','libraryCtx','stageFilter','inboxTrack','expSubtab','expFilters','expOffset','selectedExpId','intFilters','histQuery','histSearchRange','histScope','histDb','histSubtab','selectedProjectKey','selectedBlockId','evoSubtab','ctrlSubtab'];
+  const uiKeys = ['route','theme','libraryCtx','stageFilter','inboxTrack','expSubtab','expFilters','expOffset','selectedExpId','intFilters','histQuery','histDateFrom','histDateTo','histSearchRange','histScope','histDb','histSubtab','selectedProjectKey','selectedBlockId','evoSubtab','ctrlSubtab'];
   const defaults = E.createInitialState();
   const standaloneState=E.state, standaloneCanWrite=E.canWrite;
   const S = E.session = {status:'checking',scope:'',name:'',csrf:'',epoch:0,consoleURL:'http://192.168.1.135:9600',dataReady:false};
@@ -54,7 +54,7 @@
     const snapshot = {ui:{},draft:null};
     uiKeys.forEach(key => { if (E.state[key] !== undefined) snapshot.ui[key]=copy(E.state[key]); });
     const modal=byId('modal-backdrop'), body=byId('modal-body'), title=byId('modal-title');
-    if (modal && body && modal.classList.contains('open') && fields().length) {
+    if (modal && body && modal.classList.contains('open') && !byId('cmd-search-input') && fields().length) {
       snapshot.draft={html:body.innerHTML,title:title ? title.textContent : '',fields:fields(),editor:E.captureExperienceEditorDraft ? E.captureExperienceEditorDraft() : null};
     }
     const pendingEditor=E.captureExperienceEditorDraft ? E.captureExperienceEditorDraft() : null;
@@ -83,9 +83,10 @@
     if (!body || !modal) return;
     if(draft.editor){
       if(!E.restoreExperienceEditorDraft || !E.restoreExperienceEditorDraft(draft.editor)){draft=null;return;}
-    }else{body.innerHTML=draft.html;if(title)title.textContent=draft.title;}
+    }else if(E.openModal){E.openModal(draft.title,draft.html);}
+    else{body.innerHTML=draft.html;if(title)title.textContent=draft.title;modal.classList.add('open');}
     (draft.fields || []).forEach(field => { const el=byId(field.id); if (el && body.contains(el)) {el.value=field.value;el.checked=field.checked;} });
-    modal.classList.add('open'); draft=null;
+    draft=null;
   };
   S.discardDraft = () => {draft=null;};
   S.switchLibrary = id => {
@@ -106,6 +107,7 @@
     try {
     S.epoch++; S.dataReady=false;
     if(E.discardExperienceEditor)E.discardExperienceEditor();
+    if(E.resetOverlays)E.resetOverlays();
     E.state=cleanState();
     ['drawer-body','modal-body','workspace-main','top-nav','toast-box'].forEach(id => {const el=byId(id);if(el)el.replaceChildren();});
     ['drawer-backdrop','modal-backdrop'].forEach(id => {const el=byId(id);if(el)el.classList.remove('open');});

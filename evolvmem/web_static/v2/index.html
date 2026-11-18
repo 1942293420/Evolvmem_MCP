@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>EvolvMem Neural Matrix · 多智能体记忆同步与进化中枢</title>
+  <title>EvolvMem · 记忆工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230284c7'/%3E%3Ctext x='32' y='45' fill='%23fff' font-size='38' font-family='Consolas,monospace' font-weight='bold' text-anchor='middle'%3EE%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles/tokens-and-layout.css" />
+  <link rel="stylesheet" href="./styles/history-date-filter.css" />
 </head>
 <body>
   <header class="topbar">
@@ -13,32 +14,45 @@
       <a class="brand" href="#overview" data-act="goto-tab" data-route="overview">
         <span class="brand-mark" aria-hidden="true">E</span>
         <span class="brand-title">
-          <strong>EVOLVMEM <span class="badge badge-brand mono" style="padding:1px 7px">v2.0</span></strong>
-          <span>多智能体记忆同步与进化中枢</span>
+          <strong>EvolvMem</strong>
+          <span>记忆工作台</span>
         </span>
       </a>
 
       <nav id="top-nav" class="nav-tabs" aria-label="主导航"></nav>
 
       <div class="topbar-actions">
-        <div id="auth-controls" class="auth-controls" aria-label="当前登录" hidden>
-          <span id="auth-name" class="auth-name">正在核对登录…</span>
-          <a id="auth-login" class="btn btn-sm" href="/auth/login" hidden>飞书登录</a>
-          <button id="auth-logout" type="button" class="btn btn-ghost btn-sm" data-act="auth-logout" hidden>退出</button>
-          <a id="auth-console" class="btn btn-sm" href="http://192.168.1.135:9600">总控台</a>
-        </div>
         <select id="ctx-lib-sel" class="compact-select" aria-label="当前库权限视角" title="切换知识库访问视角">
           <option value="">正在读取授权库</option>
         </select>
-        <button type="button" class="btn btn-ghost btn-sm" data-act="open-cmd" title="全局搜索跳转 (Ctrl+K)">🔍 搜索 <kbd class="kbd">⌘K</kbd></button>
-        <select id="theme-preset" class="compact-select" aria-label="视觉风格切换">
-          <option value="light" selected>❄️ 冰川白昼</option>
-          <option value="dark">🌌 深空星链</option>
-          <option value="matrix">💠 极光矩阵</option>
-        </select>
-        <button type="button" class="btn btn-sm" data-act="open-diag" title="查看系统诊断与数据来源">
-          系统诊断
+        <button type="button" class="btn btn-ghost btn-sm topbar-jump" data-act="open-cmd" aria-label="快速跳转" title="快速跳转（Ctrl+K / ⌘K）">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15 15 4 4"/></svg>
+          <span>快速跳转</span>
         </button>
+        <details class="topbar-utilities">
+          <summary class="btn btn-sm" aria-label="账户与显示设置" title="账户与显示设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/><circle cx="9" cy="7" r="2" fill="var(--surface-solid)"/><circle cx="15" cy="12" r="2" fill="var(--surface-solid)"/><circle cx="10" cy="17" r="2" fill="var(--surface-solid)"/></svg>
+            <span>设置</span>
+          </summary>
+          <div class="topbar-utility-panel">
+            <div id="auth-controls" class="auth-controls" aria-label="当前登录" hidden>
+              <span id="auth-name" class="auth-name">正在核对登录…</span>
+              <div class="auth-actions">
+                <a id="auth-login" class="btn btn-sm" href="/auth/login" hidden>飞书登录</a>
+                <a id="auth-console" class="btn btn-sm" href="http://192.168.1.135:9600">总控台</a>
+                <button id="auth-logout" type="button" class="btn btn-ghost btn-sm" data-act="auth-logout" hidden>退出登录</button>
+              </div>
+            </div>
+            <label class="theme-field"><span>显示主题</span>
+              <select id="theme-preset" class="compact-select">
+                <option value="light" selected>冰川白昼</option>
+                <option value="dark">深空星链</option>
+                <option value="matrix">极光矩阵</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-sm" data-act="open-diag" title="查看系统诊断与数据来源">系统诊断</button>
+          </div>
+        </details>
       </div>
     </div>
   </header>
@@ -48,7 +62,7 @@
   </main>
 
   <div id="drawer-backdrop" class="drawer-backdrop">
-    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1">
       <div class="drawer-head">
         <div>
           <div id="drawer-sub" class="drawer-sub">三级溯源 · 技术明细</div>
@@ -61,7 +75,7 @@
   </div>
 
   <div id="modal-backdrop" class="modal-backdrop">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
       <div class="modal-head">
         <h2 id="modal-title" class="drawer-title">操作窗口</h2>
         <button type="button" class="btn btn-ghost btn-sm" data-act="close-modal">✕ 关闭</button>
@@ -76,6 +90,7 @@
   <script src="./js/sso-session.js"></script>
   <script src="./js/history-time.js"></script>
   <script src="./js/history-content.js"></script>
+  <script src="./js/history-date-filter.js"></script>
   <script src="./js/api-adapter.js"></script>
   <script src="./js/l3-drawers.js"></script>
   <script src="./js/render-overview-and-core.js"></script>

@@ -39,6 +39,7 @@ PUBLIC_DOCS = (
     "2026-11-17-hybrid-experience-retrieval.md",
     "2026-11-18-web-manual-experience-edit.md",
     "2026-11-18-history-reader.md",
+    "2026-11-18-workbench-ui.md",
 )
 EXCLUDED_DIRECTORIES = {
     ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",

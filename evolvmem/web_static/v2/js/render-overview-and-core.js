@@ -196,6 +196,10 @@
   E.views["review-inbox"] = function () {
     const s = E.state;
     const w = E.canWrite();
+    if (E.isProduction() && !w) return `
+      <div class="page-head"><div><h1>双轨经验审阅箱</h1><p>审阅队列只在本人库开放。</p></div></div>
+      <section class="panel"><h2>当前为授权只读视角</h2>
+        <p>此视角可在历史或经验页面查看获授权的内容。使用顶栏的知识库选择器切回本人库，即可查看审阅队列。</p></section>`;
     const list = s.proposals.filter(function (p) { return p.track === s.inboxTrack; });
     const sel = list.find(function (p) { return p.uid === s.selectedProposalUid; }) || list[0] || null;
     if (sel) s.selectedProposalUid = sel.uid;
@@ -229,9 +233,9 @@
       ${!w ? `<div class="banner banner-warn">当前正在查看他人授权库（只读视角）：可以阅读队列内容与原文证据，不能执行通过、修改或驳回操作。</div>` : ""}
 
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
-        <div class="subtabs" role="tablist">
-          <button type="button" class="subtab ${s.inboxTrack === "live" ? "active" : ""}" data-act="switch-track" data-track="live">新会话队列 (${livePending} 待审)</button>
-          <button type="button" class="subtab ${s.inboxTrack === "backfill" ? "active" : ""}" data-act="switch-track" data-track="backfill">旧聊天回填队列 (${backPending} 待审)</button>
+        <div class="subtabs" role="group" aria-label="审阅队列筛选">
+          <button type="button" id="review-live" class="subtab ${s.inboxTrack === "live" ? "active" : ""}" aria-pressed="${s.inboxTrack === "live"}" data-act="switch-track" data-track="live">新会话队列 (${livePending} 待审)</button>
+          <button type="button" id="review-backfill" class="subtab ${s.inboxTrack === "backfill" ? "active" : ""}" aria-pressed="${s.inboxTrack === "backfill"}" data-act="switch-track" data-track="backfill">旧聊天回填队列 (${backPending} 待审)</button>
         </div>
         ${s.selectedProposalUids.length ? `
           <div style="display:flex;gap:8px;align-items:center">
@@ -254,16 +258,18 @@
               const stTag = p.status === "approved" ? '<span class="badge badge-ok">已入库</span>'
                 : p.status === "rejected" ? '<span class="badge badge-danger">已驳回</span>'
                 : '<span class="badge badge-warn">待审阅</span>';
-              return `<div class="list-entry ${isAct ? "active" : ""}" data-act="select-proposal" data-uid="${esc(p.uid)}">
-                <div class="list-entry-meta">
+              return `<div class="list-entry review-item ${isAct ? "active" : ""}">
+                ${p.status === "pending" ? `<input type="checkbox" id="proposal-check-${esc(p.uid)}" class="prop-check" data-uid="${esc(p.uid)}" aria-label="批量选择：${esc(p.problem)}" ${checked ? "checked" : ""} ${w ? "" : "disabled"} />` : ""}
+                <button type="button" id="proposal-open-${esc(p.uid)}" class="review-item-open" data-act="select-proposal" data-uid="${esc(p.uid)}" aria-current="${Boolean(isAct)}">
+                <span class="list-entry-meta">
                   <span style="display:flex;align-items:center;gap:6px">
-                    ${p.status === "pending" ? `<input type="checkbox" class="prop-check" data-uid="${esc(p.uid)}" ${checked ? "checked" : ""} ${w ? "" : "disabled"} />` : ""}
                     <span class="badge">${esc(p.category)}</span>
                     ${stTag}
                   </span>
                   <span>${esc(E.KIND_ZH[p.kind] || p.kind)}</span>
-                </div>
-                <div class="list-entry-title">${esc(p.problem)}</div>
+                </span>
+                <span class="list-entry-title">${esc(p.problem)}</span>
+                </button>
               </div>`;
             }).join("")}
           </div>

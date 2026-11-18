@@ -14,6 +14,99 @@
     return `<div class="kv-cell"><span>${esc(label)}</span><b class="${isMono ? "mono" : ""}">${val}</b></div>`;
   }
 
+  const overlayLaunchers = {};
+  const focusable = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [tabindex], [contenteditable="true"]';
+  const backdrop = kind => root.document?.getElementById(kind + '-backdrop');
+  const overlayOpen = kind => !!backdrop(kind)?.classList.contains('open');
+  const topOverlay = () => overlayOpen('modal') ? 'modal' : overlayOpen('drawer') ? 'drawer' : null;
+
+  function rememberFocus(element) {
+    if (!element) return null;
+    const keys = Object.entries(element.dataset || {});
+    return {element, id: element.id, keys, tag: element.tagName, start: element.selectionStart, end: element.selectionEnd};
+  }
+
+  function canFocus(element) {
+    return !!(element?.isConnected && !element.disabled && !element.closest?.('[inert], [hidden]') && element.getClientRects?.().length);
+  }
+
+  function restoreFocus(target, fallback) {
+    const doc = root.document;
+    let node = target?.element;
+    if (!canFocus(node) && target?.id) node = doc.getElementById(target.id);
+    if (!canFocus(node) && target?.keys.length) {
+      node = Array.from(doc.querySelectorAll('[data-act], [data-uid]')).find(candidate => canFocus(candidate) &&
+        candidate.tagName === target.tag && target.keys.every(([key, value]) => candidate.dataset[key] === value));
+    }
+    if (!canFocus(node)) node = target?.element.closest?.('details')?.querySelector('summary');
+    if (!canFocus(node)) node = fallback;
+    if (!canFocus(node) || doc.activeElement === node) return;
+    node.focus({preventScroll:true});
+    if (typeof target?.start === 'number' && node === doc.getElementById(target.id) && node.setSelectionRange) {
+      node.setSelectionRange(target.start, target.end);
+    }
+  }
+
+  function dialogFocusables(kind) {
+    const dialog = backdrop(kind)?.querySelector?.('[role="dialog"]');
+    const items = Array.from(dialog?.querySelectorAll(focusable) || []).filter(el => el.tabIndex !== -1 && canFocus(el));
+    return {dialog, items};
+  }
+
+  function syncOverlay() {
+    const doc = root.document;
+    const kind = topOverlay(), active = !!kind;
+    for (const element of [doc.querySelector?.('.topbar'), doc.getElementById('workspace-main')]) {
+      if (element) element.inert = active;
+    }
+    const drawer = backdrop('drawer');
+    if (drawer) drawer.inert = kind === 'modal';
+    doc.documentElement?.classList?.toggle('overlay-open', active);
+  }
+
+  function activateOverlay(kind) {
+    const panel = backdrop(kind);
+    if (!panel) return;
+    if (!overlayOpen(kind)) overlayLaunchers[kind] = rememberFocus(root.document.activeElement);
+    panel.classList.remove('overlay-releasing');
+    panel.classList.add('open');
+    syncOverlay();
+    if (topOverlay() !== kind) return;
+    const {dialog, items} = dialogFocusables(kind);
+    const preferred = dialog?.querySelector?.('#cmd-search-input, #new-exp-cat, #rescue-cat');
+    (canFocus(preferred) ? preferred : (items[0] || dialog))?.focus({preventScroll:true});
+  }
+
+  function dismissOverlay(kind) {
+    if (!overlayOpen(kind)) return;
+    const wasTop = topOverlay() === kind;
+    const panel = backdrop(kind);
+    panel.classList.remove('open');
+    if (wasTop && root.matchMedia && !root.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      panel.classList.add('overlay-releasing');
+    }
+    const target = overlayLaunchers[kind];
+    delete overlayLaunchers[kind];
+    syncOverlay();
+    if (wasTop) {
+      const remaining = topOverlay();
+      const {dialog, items} = remaining ? dialogFocusables(remaining) : {items:[]};
+      restoreFocus(target, items[0] || dialog || root.document.getElementById('workspace-main'));
+    }
+  }
+
+  E.resetOverlays = function () {
+    E.pendingHistoryDelete = null;
+    E.drawerEpoch = (E.drawerEpoch || 0) + 1;
+    if (!root.document) return;
+    for (const kind of ['modal','drawer']) {
+      backdrop(kind)?.classList.remove('open');
+      backdrop(kind)?.classList.remove('overlay-releasing');
+      delete overlayLaunchers[kind];
+    }
+    syncOverlay();
+  };
+
   E.openDrawer = function (title, html, subLabel) {
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (typeof root.document === "undefined") return;
@@ -21,27 +114,27 @@
     if (subEl) subEl.textContent = subLabel || "三级溯源 · 技术明细";
     root.document.getElementById("drawer-title").textContent = title;
     root.document.getElementById("drawer-body").innerHTML = html;
-    root.document.getElementById("drawer-backdrop").classList.add("open");
+    activateOverlay('drawer');
   };
 
   E.closeDrawer = function () {
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (typeof root.document === "undefined") return;
-    root.document.getElementById("drawer-backdrop").classList.remove("open");
+    dismissOverlay('drawer');
   };
 
   E.openModal = function (title, html) {
     if (typeof root.document === "undefined") return;
     root.document.getElementById("modal-title").textContent = title;
     root.document.getElementById("modal-body").innerHTML = html;
-    root.document.getElementById("modal-backdrop").classList.add("open");
+    activateOverlay('modal');
   };
 
   E.closeModal = function () {
     E.pendingHistoryDelete=null;
     if(E.session && E.captureExperienceEditorDraft && E.captureExperienceEditorDraft()?.unknown)E.session.save();
     if (typeof root.document === "undefined") return;
-    root.document.getElementById("modal-backdrop").classList.remove("open");
+    dismissOverlay('modal');
   };
 
   E.renderTopNav = function () {
@@ -63,7 +156,7 @@
         else if (t.id === "experiences") badge = '<span class="nav-count">' + (m && m.active_notes != null ? m.active_notes : "—") + '</span>';
         else if (t.id === "skills") badge = '<span class="nav-count">' + (s.liveEvolution ? s.skills.length : "—") + '</span>';
       }
-      return `<button type="button" class="nav-tab ${activeTab === t.id ? "active" : ""} ${dimmed ? "dimmed" : ""}" data-act="goto-tab" data-route="${t.id}">
+      return `<button type="button" class="nav-tab ${activeTab === t.id ? "active" : ""} ${dimmed ? "dimmed" : ""}" data-act="goto-tab" data-route="${t.id}"${activeTab === t.id ? ' aria-current="page"' : ''}>
         ${t.icon}<span>${esc(t.label)}</span>${badge}
       </button>`;
     }).join("");
@@ -108,28 +201,44 @@
   function openDiagDrawer() { if (E.openDiagDrawer) E.openDiagDrawer(); }
   function openL3Drawer(act, ds) { if (E.openL3Drawer) E.openL3Drawer(act, ds); }
 
-  E.openCmdPalette = function (presetQ) {
-    const q = String(presetQ || "").toLowerCase();
-    const hits = E.MODULES.filter(function (m) { return !q || (m.label + m.desc + m.stage).toLowerCase().indexOf(q) >= 0; });
-    const exps = E.state.experiences.filter(function (x) { return x.status !== "retired" && (!q || (x.problem + x.solution + x.id).toLowerCase().indexOf(q) >= 0); }).slice(0, 4);
-    E.openModal("全局搜索与直达跳转 (Ctrl+K)", `
-      <input type="search" id="cmd-search-input" placeholder="输入模块名称、阶段号或经验正文关键词…" value="${esc(presetQ || "")}" style="width:100%" />
-      <div class="muted" style="font-size:12.5px;font-weight:700">功能模块 (${hits.length})</div>
-      <div style="display:flex;flex-direction:column;gap:6px">
-        ${hits.map(function (m) {
-          return `<button type="button" class="stage-flow-row" data-act="cmd-jump" data-route="${m.id}">
-            <span><b>${esc(m.label)}</b> <span class="muted" style="font-size:13px">· ${esc(m.desc)}</span></span>${E.statusBadge(m.status)}
-          </button>`;
-        }).join("")}
-      </div>
-      ${exps.length ? `<div class="muted" style="font-size:12.5px;font-weight:700">命中经验 (${exps.length})</div>` + exps.map(function (x) {
-        return `<button type="button" class="stage-flow-row" data-act="cmd-jump" data-route="experiences" data-expid="${esc(x.id)}">
-          <span><span class="badge">${esc(x.category)}</span> &nbsp;${esc(x.problem)}</span>
-        </button>`;
-      }).join("") : ""}
-    `);
-    const inp = root.document && root.document.getElementById("cmd-search-input");
-    if (inp) { inp.focus(); if (inp.setSelectionRange) inp.setSelectionRange(inp.value.length, inp.value.length); }
+  const jumpDescriptions = {
+    overview:'查看知识库统计与系统流程',
+    'review-inbox':'审阅本人库的新会话与旧会话候选',
+    experiences:'按分类、来源与关键词查找经验',
+    history:'按文件夹检索、分页阅读原文',
+    evolution:'查看进化能力与已有检索曝光记录',
+    skills:'浏览有权限访问的 Skill 目录',
+    control:'查看成员、授权与当前配置',
+    pipelines:'查看可读的流水线记录与调用汇总',
+    delivery:'查看常驻手册的接入状态'
+  };
+
+  function commandResults(value) {
+    const query = String(value || '').trim().toLowerCase();
+    const routes = E.NAV_TABS.map(tab => [tab.id,tab.label]);
+    if (E.canWrite()) routes.push(['pipelines','提取流水线']);
+    routes.push(['delivery','常驻手册']);
+    const hits = routes.filter(([route,label]) => (label + jumpDescriptions[route]).toLowerCase().includes(query));
+    const notes = query ? E.state.experiences.filter(note => note.status !== 'retired' &&
+      [note.problem,note.solution,note.reusable,note.id].join(' ').toLowerCase().includes(query)).slice(0,4) : [];
+    return `<p class="muted" role="status">${hits.length} 个页面${notes.length ? ` · ${notes.length} 条已加载经验` : ''}</p>` +
+      hits.map(([route,label]) => `<button type="button" class="stage-flow-row" data-act="cmd-jump" data-route="${route}"><span><strong>${esc(label)}</strong><br><span class="muted">${esc(jumpDescriptions[route])}</span></span></button>`).join('') +
+      notes.map(note => `<button type="button" class="stage-flow-row" data-act="cmd-jump" data-route="experiences" data-expid="${esc(note.id)}"><span><span class="badge">${esc(note.category)}</span> ${esc(note.problem)}</span></button>`).join('') +
+      (!hits.length && !notes.length ? '<p class="muted">没有匹配的页面或已加载经验。</p>' : '');
+  }
+
+  E.openCmdPalette = function () {
+    const doc = root.document;
+    if (!doc || (E.session && (!E.session.isReady() || !E.session.dataReady))) return;
+    if (overlayOpen('modal')) {
+      doc.getElementById('cmd-search-input')?.focus({preventScroll:true});
+      return;
+    }
+    E.openModal('快速跳转', `
+      <label for="cmd-search-input">查找页面或已加载的经验</label>
+      <input type="search" id="cmd-search-input" placeholder="输入页面名称或经验关键词…" aria-describedby="cmd-search-scope" />
+      <p class="muted" id="cmd-search-scope">完整检索请到经验库或历史会话。</p>
+      <div id="cmd-search-results" class="drawer-body">${commandResults('')}</div>`);
   };
 
   E.openNewExpModal = function () {
@@ -153,7 +262,6 @@
     const doc = root.document;
     const s = E.state;
     const actEl = doc.activeElement;
-    const focusInfo = actEl && actEl.id ? { id: actEl.id, start: actEl.selectionStart, end: actEl.selectionEnd } : null;
     doc.documentElement.setAttribute("data-theme", s.theme);
     const thSel = doc.getElementById("theme-preset");
     if (thSel && thSel.value !== s.theme) thSel.value = s.theme;
@@ -162,6 +270,7 @@
     if (ctxSel && ctxSel.value !== s.libraryCtx) ctxSel.value = s.libraryCtx;
     const navEl = doc.getElementById("top-nav");
     const mainEl = doc.getElementById("workspace-main");
+    const focusInfo = navEl?.contains(actEl) || mainEl?.contains(actEl) ? rememberFocus(actEl) : null;
     if (navEl) navEl.innerHTML = E.renderTopNav();
     if (mainEl) {
       const oldReader=doc.getElementById('history-reader-scroll'), oldList=doc.getElementById('history-list-scroll');
@@ -182,13 +291,7 @@
       }
     });
     if(E.session)E.session.syncHeader();
-    if (focusInfo) {
-      const next = doc.getElementById(focusInfo.id);
-      if (next && mainEl && mainEl.contains(next)) {
-        next.focus({preventScroll:true});
-        if (typeof focusInfo.start === "number" && next.setSelectionRange) next.setSelectionRange(focusInfo.start, focusInfo.end);
-      }
-    }
+    if (focusInfo && !topOverlay()) restoreFocus(focusInfo, mainEl);
   };
 
   E.isPlannedAction = function (act) {
@@ -199,11 +302,17 @@
     const current=currentResponse();
     if(act==='auth-logout'){if(E.session)E.session.logout();return false;}
     if(act==='auth-retry'){if(E.session)E.session.check();return false;}
+    if (act === 'close-drawer') { E.closeDrawer(); return false; }
+    if (act === 'close-modal') { E.closeModal(); return false; }
     if (act === "retry-api") { if (E.api) E.api.bootstrap(); return false; }
     if (E.isProduction() && E.isPlannedAction(act)) { E.toast("该功能待开发，尚未接通后台。", "warn"); return false; }
     if(E.session && (!E.session.isReady() || !E.session.dataReady))return false;
     if (!E.canWrite() && /^(approve-prop|reject-prop|batch-approve|batch-reject-apply|trash-exp|restore-exp|submit-new-exp|rb-dry-run|rb-apply|toggle-user|toggle-grant|toggle-r9|toggle-proj-del|confirm-history-delete)$/.test(act)) {
       E.toast("只读权限不可执行写操作", "danger");
+      return false;
+    }
+    if (act === 'toggle-r9' && E.isProduction() && !s.currentUser?.is_admin) {
+      E.toast('只有管理员可以复位提炼轨道。', 'warn');
       return false;
     }
     if (act === "goto-tab" || act === "goto-module") {
@@ -220,7 +329,7 @@
       if (ds.expid) { s.expSubtab = "list"; s.selectedExpId = ds.expid; }
       s.simMode = "normal";
       E.closeDrawer();
-      if (typeof root.location !== "undefined") root.location.hash = "#" + s.route;
+      if (!ds.fromHash && typeof root.location !== "undefined") root.location.hash = "#" + s.route;
       if (s.apiMode === "live" && E.api) E.api.loadTab(s.route);
       return true;
     }
@@ -529,10 +638,8 @@
       if (g) { g[ds.field] = !g[ds.field]; g.revision += 1; }
       return true;
     }
-    if (act === "cmd-jump") { E.applyAction("goto-tab", ds); E.closeModal(); return true; }
-    if (act === "open-cmd") { E.openCmdPalette(""); return false; }
-    if (act === "close-drawer") { E.closeDrawer(); return false; }
-    if (act === "close-modal") { E.closeModal(); return false; }
+    if (act === "cmd-jump") { E.closeModal(); return E.applyAction("goto-tab", ds); }
+    if (act === "open-cmd") { E.openCmdPalette(); return false; }
     if (act === "reset-demo") { E.state = E.createInitialState(); E.closeDrawer(); E.toast("演示状态已恢复默认"); return true; }
     if (act.indexOf("open-") === 0) { if (E.openL3Drawer) E.openL3Drawer(act, ds); return false; }
     return false;
@@ -541,9 +648,16 @@
   E.bindEvents = function () {
     const doc = root.document;
     if (!doc) return;
+    doc.addEventListener('animationend', function (ev) {
+      if (ev.animationName === 'overlay-scrim-out') ev.target.classList.remove('overlay-releasing');
+    });
     doc.addEventListener("click", function (ev) {
-      if (ev.target && ev.target.id === "drawer-backdrop") { E.closeDrawer(); return; }
-      if (ev.target && ev.target.id === "modal-backdrop") { E.closeModal(); return; }
+      if (ev.target?.id === topOverlay() + '-backdrop') {
+        if (topOverlay() === 'drawer') E.closeDrawer(); else E.closeModal();
+        return;
+      }
+      const utilities = doc.querySelector('.topbar-utilities[open]');
+      if (utilities && !topOverlay() && !utilities.contains(ev.target)) utilities.open = false;
       if (ev.target && ev.target.classList && ev.target.classList.contains("prop-check")) return;
       const el = ev.target.closest("[data-act]");
       if (!el) return;
@@ -601,11 +715,42 @@
       }
       else if (t.id === "dormant-slider") { s.dormantSlider = Number(t.value); E.renderAll(); }
       else if (t.id === "err-tester-input") { s.errorInput = t.value; E.renderAll(); }
-      else if (t.id === "cmd-search-input") { E.openCmdPalette(t.value); }
+      else if (t.id === "cmd-search-input") {
+        const results = doc.getElementById('cmd-search-results');
+        if (results) results.innerHTML = commandResults(t.value);
+      }
     });
     doc.addEventListener("keydown", function (ev) {
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") { ev.preventDefault(); E.openCmdPalette(""); }
-      if (ev.key === "Escape") { E.closeDrawer(); E.closeModal(); }
+      if (ev.defaultPrevented || ev.isComposing) return;
+      const kind = topOverlay();
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+        if ((!E.session || (E.session.isReady() && E.session.dataReady)) && (kind !== 'modal' || doc.getElementById('cmd-search-input'))) {
+          ev.preventDefault(); E.openCmdPalette();
+        }
+        return;
+      }
+      if (!kind) {
+        const utilities = ev.key === 'Escape' && doc.querySelector('.topbar-utilities[open]');
+        if (utilities) {ev.preventDefault();utilities.open=false;utilities.querySelector('summary')?.focus();}
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        if (kind === 'modal') E.closeModal(); else E.closeDrawer();
+        return;
+      }
+      if ((ev.key === 'Enter' || ev.key === 'ArrowDown') && doc.activeElement?.id === 'cmd-search-input') {
+        const result = doc.getElementById('cmd-search-results')?.querySelector('[data-act="cmd-jump"]');
+        if (result) {ev.preventDefault();if (ev.key === 'Enter') result.click(); else result.focus();}
+        return;
+      }
+      if (ev.key !== 'Tab') return;
+      const {dialog, items} = dialogFocusables(kind);
+      const index = items.indexOf(doc.activeElement);
+      if (index < 0 || (ev.shiftKey ? index === 0 : index === items.length - 1)) {
+        ev.preventDefault();
+        ((ev.shiftKey ? items.at(-1) : items[0]) || dialog)?.focus();
+      }
     });
   };
 
@@ -625,10 +770,12 @@
       }, 1000);
     });
     root.addEventListener('hashchange',function(){
-      if(!E.session || !E.session.isReady() || !E.session.dataReady)return;
-      const h=root.location.hash.replace(/^#/, '');
-      if(h && h!==E.state.route && E.MODULES.some(function(m){return m.id===h;}))E.applyAction('goto-tab',{route:h});
-      E.session.save();
+      if(E.session && (!E.session.isReady() || !E.session.dataReady))return;
+      const h=root.location.hash.replace(/^#/, '') || 'overview';
+      if(h!==E.state.route && E.MODULES.some(function(m){return m.id===h;})) {
+        if (E.applyAction('goto-tab',{route:h,fromHash:true})) E.renderAll();
+      }
+      E.session?.save();
     });
   }
 })(typeof window !== "undefined" ? window : globalThis);

@@ -42,3 +42,7 @@ def test_wheel_includes_nested_redesign_page(tmp_path):
         content = "evolvmem/web_static/v2/js/history-content.js"
         assert content in built.namelist()
         assert built.read(content) == (root / content).read_bytes()
+
+        for calendar_asset in ('evolvmem/web_static/v2/js/history-date-filter.js', 'evolvmem/web_static/v2/styles/history-date-filter.css'):
+            assert calendar_asset in built.namelist(), 'history calendar must work from an installed wheel'
+            assert built.read(calendar_asset) == (root / calendar_asset).read_bytes()

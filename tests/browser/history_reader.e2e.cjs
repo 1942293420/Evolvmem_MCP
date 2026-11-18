@@ -61,7 +61,9 @@ const server=http.createServer(async(req,res)=>{
   for(const width of [1440,1024,390]){await page.setViewportSize({width,height:900});check('no horizontal overflow '+width,await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));await page.screenshot({path:path.join(out,'layout-'+width+'.png'),fullPage:true});}
   await page.setViewportSize({width:1440,height:900});await page.locator('[data-sub="capture"]').click();const widths=await page.locator('.history-actions .btn').evaluateAll(es=>es.map(e=>e.getBoundingClientRect().width));check('capture buttons size to labels',widths.every(w=>w<400),widths);await page.screenshot({path:path.join(out,'capture.png'),fullPage:true});
   await page.locator('#top-nav [data-route="overview"]').click();await page.waitForSelector('[aria-label="会话阅读与文件夹管理说明"]');
-  check('overview explains current history flow',(await page.locator('#workspace-main').innerText()).includes('确认移入回收站'));
+  const historyHelp=page.locator('[aria-label="会话阅读与文件夹管理说明"]');
+  await historyHelp.locator('summary').click();
+  check('overview explains date scope and full-folder impact',(await historyHelp.innerText()).includes('北京时间') && (await historyHelp.innerText()).includes('整个文件夹'));
   await page.screenshot({path:path.join(out,'overview-flow.png'),fullPage:true});
   check('no browser errors',errors.length===0,errors);check('no production mutations',posts.length===0,posts);
  } catch(e){await page.screenshot({path:path.join(out,'failure.png'),fullPage:true});throw e;}

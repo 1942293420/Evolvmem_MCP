@@ -40,7 +40,10 @@ test('HTTP pipeline preserves actual circuits, segment status and cleanup regist
     backfill_cursors:[],backfill_job_stats:[],legacy_cleanups:[{cleanup_id:'actual-cleanup',deleted_total:18,migrated_keep_total:7,approved_at:'2026-11-16'}]};
   const html=E.views.pipelines();
   for (const value of ['verified-cost-limit','actual-session','deferred','actual-cleanup','actual-model']) assert.ok(html.includes(value),value);
-  assert.match(html,/data-act="toggle-r9"/);
+  assert.doesNotMatch(html,/data-act="toggle-r9"/);
+  assert.match(html,/管理员可复位/);
+  E.state.currentUser={is_admin:true};
+  assert.match(E.views.pipelines(),/data-act="toggle-r9"/);
   assert.match(html,/待开发/);
 });
 

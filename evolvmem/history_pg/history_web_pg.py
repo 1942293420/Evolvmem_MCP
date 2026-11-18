@@ -46,7 +46,7 @@ def _authorize_personal_get(hdr_lc: dict[str, Any], environ: dict[str, Any] | No
     return None
 
 
-def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig | None, *, grouping: str = '') -> PgHistoryCandidateReader:
+def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig | None, *, grouping: str = '', date_from: str = '', date_to: str = '') -> PgHistoryCandidateReader:
     env = os.environ if environ is None else environ
     cfg = pg_config if pg_config is not None else load_pg_history_config()
     dbname = str(env.get("EVOLVMEM_HISTORY_PG_DB") or "").strip() or None
@@ -67,7 +67,8 @@ def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig 
     if grouping == 'workspace':
         from evolvmem.history_pg.workspace_views import WorkspaceHistoryReader
         reader_class = WorkspaceHistoryReader
-    return reader_class(cfg, dbname=dbname, user_id=user_id, attachments_dir=att_dir)
+    extra = {'date_from': date_from, 'date_to': date_to} if grouping == 'workspace' else {}
+    return reader_class(cfg, dbname=dbname, user_id=user_id, attachments_dir=att_dir, **extra)
 
 
 def dispatch_pg_history_api(
@@ -103,7 +104,10 @@ def dispatch_pg_history_api(
             grouping = 'workspace'
         if grouping not in ('', 'workspace'):
             return 400, {'ok': False, 'error': 'invalid_history_grouping'}
-        with _reader_from_env(environ, pg_config, grouping=grouping) as reader:
+        dates = {key: params.get(key) or '' for key in ('date_from', 'date_to')} if upper == 'GET' else {}
+        if any(dates.values()) and grouping != 'workspace':
+            return 400, {'ok': False, 'error': 'invalid_history_date_grouping'}
+        with _reader_from_env(environ, pg_config, grouping=grouping, **dates) as reader:
             if upper == "POST":
                 act = "delete" if clean.endswith("/delete") else "restore"
                 res = reader.manage(

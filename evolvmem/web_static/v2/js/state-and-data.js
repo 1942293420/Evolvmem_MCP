@@ -275,6 +275,7 @@
       histSubtab: "browse",
       histScope: "projects",
       histQuery: "",
+      histDateFrom: "", histDateTo: "", histDateError: "", histDateOpen:false,
       histProjectQuery: "",
       histProjectOpen: false,
       histProjectActiveIndex: -1,

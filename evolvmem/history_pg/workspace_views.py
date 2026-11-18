@@ -10,6 +10,7 @@ from urllib.parse import unquote
 from evolvmem.history_pg.candidate_reader import (
     PgHistoryCandidateReader, _LEGACY_VISIBLE_BLOCK_SQL, _VISIBLE_BLOCK_SQL,
 )
+from evolvmem.history_pg.history_date_range import HistoryDateRange
 from evolvmem.history_pg.workspace_paths import normalize_workspace_path, workspace_key, workspace_name
 
 BLOCK_INDEX_PREFIX = 'workspace_projection:v1:block:'
@@ -35,8 +36,12 @@ def _response_time(value: str, basis: str) -> str:
 class WorkspaceHistoryReader(PgHistoryCandidateReader):
     """Use only verified native metadata; never infer a folder from a project label."""
 
-    def _blocks(self, *, include_workspace_trash: bool = False) -> list[dict[str, Any]]:
-        visibility = _LEGACY_VISIBLE_BLOCK_SQL if include_workspace_trash else _VISIBLE_BLOCK_SQL
+    def __init__(self, *args: Any, date_from: str = '', date_to: str = '', **kwargs: Any) -> None:
+        self._dates = HistoryDateRange(date_from, date_to)
+        super().__init__(*args, **kwargs)
+
+    def _blocks(self, *, include_workspace_trash: bool = False, include_all_trash: bool = False, include_memberships: bool = False, apply_dates: bool = True) -> list[dict[str, Any]]:
+        visibility = 'TRUE' if include_all_trash else _LEGACY_VISIBLE_BLOCK_SQL if include_workspace_trash else _VISIBLE_BLOCK_SQL
         with self._cfg.connect(self._dbname, role_kind='reader') as conn:
             rows = conn.execute(
                 'SELECT b.block_id,b.title,b.adapter,b.message_count,b.turn_count,'
@@ -76,7 +81,13 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
                 'workspace_path': path, 'projects': [key] if key else [],
                 'workspace_reason': 'verified' if key else reason,
             })
-        return result
+        if include_memberships and result:
+            with self._cfg.connect(self._dbname, role_kind='reader') as conn:
+                memberships = conn.execute('SELECT block_id,project FROM em_history.block_projects WHERE block_id = ANY(%s)', ([b['block_id'] for b in result],)).fetchall()
+            by_id = {b['block_id']: b for b in result}
+            for bid, project in memberships:
+                by_id[bid].setdefault('legacy_projects', []).append(project)
+        return [b for b in result if not apply_dates or self._dates.includes(b['observed_last_at'])]
 
     @staticmethod
     def _group(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -103,10 +114,18 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
         return sorted(projects.values(), key=lambda p: (str(p['last_at'] or ''), p['project']), reverse=True)
 
     def projects(self) -> dict[str, Any]:
-        blocks = self._blocks()
+        all_blocks = self._blocks(apply_dates=False)
+        blocks = [b for b in all_blocks if self._dates.includes(b['observed_last_at'])]
+        groups = self._group(all_blocks)
+        matches = {p['project']: p for p in self._group(blocks)}
+        for group in groups:
+            for field in ('block_count', 'message_count', 'turn_count', 'attachment_count'):
+                group['total_' + field] = group[field]
+                group[field] = matches.get(group['project'], {}).get(field, 0)
         return {
-            'ok': True, 'grouping': 'workspace', 'projects': self._group(blocks),
+            'ok': True, 'grouping': 'workspace', 'projects': groups,
             'unassigned_count': sum(not b['projects'] for b in blocks),
+            'total_unassigned_count': sum(not b['projects'] for b in all_blocks),
         }
 
     def unassigned(self) -> dict[str, Any]:
@@ -114,16 +133,22 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
 
     def project_overview(self, project: str) -> dict[str, Any]:
         key = unquote(project)
-        blocks = [b for b in self._blocks() if b['projects'] == [key]]
-        groups = self._group(blocks)
+        all_blocks = [b for b in self._blocks(apply_dates=False) if b['projects'] == [key]]
+        blocks = [b for b in all_blocks if self._dates.includes(b['observed_last_at'])]
+        groups = self._group(all_blocks)
         if not groups:
             return {'ok': False, 'error': 'project_not_found'}
-        return {'ok': True, 'grouping': 'workspace', **groups[0], 'blocks': blocks}
+        group = groups[0]
+        matched = self._group(blocks)
+        for field in ('block_count', 'message_count', 'turn_count', 'attachment_count'):
+            group['total_' + field] = group[field]
+            group[field] = matched[0][field] if matched else 0
+        return {'ok': True, 'grouping': 'workspace', **group, 'blocks': blocks}
 
     def block_page(self, block_id: str) -> dict[str, Any]:
         result = super().block_page(block_id)
         if result.get('ok'):
-            block = next((b for b in self._blocks() if b['block_id'] == unquote(block_id)), None)
+            block = next((b for b in self._blocks(apply_dates=False) if b['block_id'] == unquote(block_id)), None)
             if block is None:
                 return {'ok': False, 'error': 'block_not_found'}
             result['block'].update({field: block[field] for field in ('projects', 'workspace_path', 'workspace_reason', 'observed_first_at', 'observed_last_at', 'time_basis')})
@@ -135,7 +160,7 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
     def block_turn_page(self, block_id: str, *, offset: int = 0, limit: int = 50) -> dict[str, Any]:
         result = super().block_turn_page(block_id, offset=offset, limit=limit)
         if result.get('ok'):
-            block = next((b for b in self._blocks() if b['block_id'] == unquote(block_id)), None)
+            block = next((b for b in self._blocks(apply_dates=False) if b['block_id'] == unquote(block_id)), None)
             if block is None:
                 return {'ok': False, 'error': 'block_not_found'}
             result['time_basis'] = block['time_basis']
@@ -163,21 +188,45 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
     def manage(self, action: str, *, kind='block', project='', key='', title='', request_id=''):
         if action.strip().lower() == 'trash':
             result = super().manage('trash')
-            groups = {p['project']: p for p in self._group(self._blocks(include_workspace_trash=True))}
+            needs_memberships = any(it['kind'] in ('project', 'project_block') for it in result['items'])
+            blocks = self._blocks(include_all_trash=True, include_memberships=needs_memberships, apply_dates=False)
+            by_id, by_workspace, by_project = {}, {}, {}
+            for block in blocks:
+                by_id[block['block_id']] = block
+                for folder in block['projects']:
+                    by_workspace.setdefault(folder, []).append(block)
+                for project in block.get('legacy_projects', []):
+                    by_project.setdefault(project, []).append(block)
+            items = []
             for item in result['items']:
-                if item['kind'] != 'workspace':
+                kind, key = item['kind'], item['key']
+                if kind == 'workspace':
+                    group_blocks = by_workspace.get(key, [])
+                elif kind == 'project':
+                    group_blocks = by_project.get(item.get('project') or key, [])
+                else:
+                    block = by_id.get(key)
+                    group_blocks = [block] if block and (kind != 'project_block' or item.get('project') in block.get('legacy_projects', [])) else []
+                matches = [b for b in group_blocks if self._dates.includes(b['observed_last_at'])]
+                if self._dates.enabled and not matches:
                     continue
-                group = groups.get(item['key'])
-                item['workspace_path'] = group['workspace_path'] if group else ''
-                if group:
-                    for field in ('block_count', 'message_count', 'turn_count', 'attachment_count', 'first_at', 'last_at'):
-                        item[field] = group[field]
+                item['total_block_count'] = len(group_blocks)
+                item['block_count'] = len(matches)
+                item['workspace_path'] = group_blocks[0]['workspace_path'] if group_blocks and kind == 'workspace' else ''
+                if group_blocks:
+                    item['last_at'] = max((b['observed_last_at'] or '' for b in group_blocks))
+                    item['first_at'] = min((b['observed_first_at'] or '' for b in group_blocks))
+                    for field in ('message_count', 'turn_count', 'attachment_count'):
+                        item['total_' + field] = sum(b[field] for b in group_blocks)
+                        item[field] = sum(b[field] for b in matches)
+                items.append(item)
+            result['items'] = items
             return result
         if kind == 'workspace' and action.strip().lower() != 'trash':
             if not _KEY_RE.fullmatch(key) or project != key:
                 raise ValueError('invalid_workspace_key')
             if action.strip().lower() == 'delete':
-                blocks = self._blocks(include_workspace_trash=True)
+                blocks = self._blocks(include_workspace_trash=True, apply_dates=False)
                 if not any(b['projects'] == [key] for b in blocks):
                     raise ValueError('workspace_not_found')
         return super().manage(action, kind=kind, project=project, key=key, title=title, request_id=request_id)

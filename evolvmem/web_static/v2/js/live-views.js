@@ -4,31 +4,36 @@
   const preview = { overview: E.views.overview, evolution: E.views.evolution, skills: E.views.skills, control: E.views.control };
   function head(title, detail) { return '<div class="page-head"><div><h1>' + esc(title) + '</h1><p>' + esc(detail) + '</p></div></div>'; }
   function value(v, unit) { return v == null ? '待加载' : esc(v) + (unit || ''); }
-  function kpi(title, v, detail) { return '<div class="kpi-card"><div class="kpi-label">' + esc(title) + '</div><div class="kpi-value">' + v + '</div><div class="kpi-sub">' + esc(detail) + '</div></div>'; }
+  function kpi(title, v, detail, isLibraryName) { return '<div class="kpi-card"><div class="kpi-label">' + esc(title) + '</div><div class="kpi-value' + (isLibraryName ? ' overview-library-value' : '') + '">' + v + '</div><div class="kpi-sub">' + esc(detail) + '</div></div>'; }
 
   E.views.overview = function () {
     if (!E.isProduction()) return preview.overview();
     const s = E.state, m = s.liveMetrics || {};
     const total = m.pending_live == null || m.pending_backfill == null ? null : m.pending_live + m.pending_backfill;
     const flow = [
-      ['原文采集与上传', '客户端上传会话原文', 'history'], ['原文归档与阅读', '选择文件夹与搜索范围 → 分页阅读原文 → 核对来源；无可靠目录进入未归属', 'history'],
+      ['原文采集与上传', '客户端上传会话原文', 'history'], ['原文归档与阅读', '选择文件夹、关键词和日期 → 分页阅读完整原文 → 核对来源', 'history'],
       ['候选提炼与门禁', '实时与历史回填分轨处理', 'pipelines'], ['人工审阅', '核对内容与原始证据', 'review-inbox'],
       ['正式经验', '保留有效经验及来源', 'experiences'], ['按需检索', '供后续任务查询与使用', 'experiences']
     ];
-    return head('记忆与经验总览', '数量来自当前所选库的接口结果；客户端健康、灾备及效果评测尚未接入实时监测。') +
-      '<div class="kpi-grid">' + kpi('有效经验', value(m.active_notes, ' 条'), '当前有效经验总量') +
+    const library = (s.availableLibraries || []).find(function (item) { return item.id === s.libraryCtx; });
+    return head('记忆与经验总览', '查看当前知识库的会话、经验与审阅进展。') +
+      '<div class="kpi-grid overview-kpis">' + kpi('有效经验', value(m.active_notes, ' 条'), '当前有效经验总量') +
       kpi('待审阅候选', value(total, ' 条'), '新会话 ' + value(m.pending_live, ' 条') + ' · 历史回填 ' + value(m.pending_backfill, ' 条')) +
-      kpi('自动进化与 Skill 评测', '待开发', '不以预置数值表示已经达标') + '</div>' +
-      (E.session ? '<section class="panel" aria-labelledby="sso-principles-title"><h2 id="sso-principles-title">登录与知识库访问</h2><ol class="sso-flow"><li><strong>1. 飞书登录总控台</strong>总控台确认当前用户是否获准进入 EvolvMem。</li><li><strong>2. 核对内部权限</strong>沿用内部账号绑定、启停状态和角色权限。</li><li><strong>3. 打开已授权知识库</strong>继续按原归属和跨库授权查看资料。</li></ol><p>退出、账号变更或权限失效后隐藏资料；同一用户重新登录后回到当前页面。后台核对身份未发生变化时，保留正文和阅读位置；恢复输入焦点不自动滚动页面。</p></section>' : '') +
-      '<section class="panel"><div class="panel-head"><div><h2>系统工作流程</h2><p>功能关系说明，非实时健康监测。点击环节查看对应页面。</p></div></div>' +
-      '<div style="display:flex;gap:10px;flex-wrap:wrap" aria-label="原文到经验的工作流程">' + flow.map(function (step, i) {
-        return '<button type="button" class="stage-flow-row" style="flex:1 1 180px" data-act="goto-tab" data-route="' + step[2] + '"><span><b>' + (i + 1) + '. ' + step[0] + '</b><br><span class="muted">' + step[1] + '</span></span></button>';
-      }).join('') + '</div><p class="secondary">后续规划：经验交付记录 → 使用结果归因 → 可逆休眠与渐进自动化 → 习惯、手册和 Skill；这些能力尚未形成完整闭环。</p></section>' +
-      '<section class="panel" aria-label="会话阅读与文件夹管理说明"><h2>会话阅读与文件夹管理</h2><p>消息按真实角色展示，分页显示已加载数量；系统注入内容默认折叠，可展开查看原文。标题清理和排版仅作用于展示，归档内容保持完整。</p><p>搜索时保留文件夹选择与范围。管理文件夹 → 核对文件夹名称和会话数量 → 确认移入回收站；此操作影响整个文件夹。来源信息仅展示已提供的记录，不推算检索评分。</p></section>' +
+      kpi('当前知识库', esc(library && (library.display_name || library.id) || '待加载'), E.canWrite() ? '本人视角' : '授权只读视角', true) + '</div>' +
+      '<div class="overview-actions" role="group" aria-label="常用入口">' +
+      '<button type="button" class="btn btn-primary" data-act="goto-tab" data-route="history">浏览会话历史</button>' +
+      '<button type="button" class="btn" data-act="goto-tab" data-route="experiences">查找经验</button>' +
+      (E.canWrite() ? '<button type="button" class="btn" data-act="goto-tab" data-route="review-inbox">处理待审候选</button>' : '') + '</div>' +
+      '<div class="overview-workspace"><section class="panel"><div class="panel-head"><div><h2>系统工作流程</h2><p>点击环节打开对应页面。</p></div></div>' +
+      '<div class="overview-flow" aria-label="原文到经验的工作流程">' + flow.map(function (step, i) {
+        return '<button type="button" class="stage-flow-row" data-act="goto-tab" data-route="' + step[2] + '"><span><b>' + (i + 1) + '. ' + step[0] + '</b><br><span class="muted">' + step[1] + '</span></span></button>';
+      }).join('') + '</div></section>' +
       '<section class="panel"><div class="panel-head"><h2>最近经验变更</h2><button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">前往审阅箱</button></div>' +
       (s.changesStream.length ? '<div class="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>来源</th></tr></thead><tbody>' + s.changesStream.map(function (x) {
         return '<tr><td>' + esc(x.ts) + '</td><td>' + esc(x.action) + '</td><td>' + esc(x.actor) + '</td></tr>';
-      }).join('') + '</tbody></table></div>' : '<p class="muted">当前暂无变更记录。</p>') + '</section>';
+      }).join('') + '</tbody></table></div>' : '<p class="muted">当前暂无变更记录。</p>') + '</section></div>' +
+      '<details class="panel overview-help" aria-label="会话阅读与文件夹管理说明"><summary>会话阅读与文件夹管理</summary><p>可按文件夹、关键词与北京时间的最近记录日筛选。打开结果后读取完整会话，消息按真实角色展示，系统注入默认折叠。移入回收站会影响整个文件夹，确认页面显示完整影响数量。</p></details>' +
+      (E.session ? '<details class="panel overview-help"><summary>登录与知识库访问</summary><p>通过飞书登录总控台，沿用内部账号绑定与权限，打开获授权的知识库。退出或权限失效后隐藏资料；同一用户重新登录后回到当前页面。</p></details>' : '');
   };
 
   E.views.evolution = function () {
@@ -51,6 +56,9 @@
   E.views.skills = function () {
     if (!E.isProduction()) return preview.skills();
     const s = E.state, h = head('Skill 目录', '展示后端同步的真实目录。自动结晶、试用发布和反事实评测待开发。');
+    if (s.liveEvolution?.skills_catalog?.restricted === true) return h +
+      '<section class="panel"><h2>Skill 目录仅向管理员开放</h2><p>当前账号没有目录查看权限。</p></section>';
+    if (!s.liveEvolution?.skills_catalog) return h + E.unavailablePanel('Skill 目录暂未读到', '尚未取得目录结果，请稍后重新加载。');
     if (s.selectedSkillId) {
       const k = s.skills.find(function (item) { return item.id === s.selectedSkillId; });
       const back = '<button type="button" class="btn" data-act="close-skill-detail">返回 Skill 目录</button>';

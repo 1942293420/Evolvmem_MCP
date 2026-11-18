@@ -20,7 +20,8 @@
 
   function viewKey() { return E.state.libraryCtx + ":" + (E.state.libraryEpoch || 0); }
   let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0;
-  function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange]);}
+  function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
+  function historyDateQuery(){return {date_from:E.state.histDateFrom || "",date_to:E.state.histDateTo || ""};}
   function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
   function clearLiveData() {
     E.state.expTotal = null; E.state.expCategoryCounts = null; E.state.expDiagnostics = null; E.state.expLoading = false; E.state.expOffset = 0;
@@ -49,6 +50,7 @@
     if (!currentRequest(scope) || (valid && !valid())) return { status: 409, data: { ok: false, error: "stale_view" } };
     if (!result || !result.data || typeof result.data !== "object") result = { status: result ? result.status : 0, data: { ok: false, error: "invalid_json" } };
     if (result.status === 409 && ["stale_response", "stale_view", "session_not_ready"].includes(result.data.error)) return result;
+    if (method === "GET" && /^\/history(?:\?|$)/.test(path) && result.data.pg_connected === false) result = {status:503,data:{...result.data,ok:false,error:result.data.detail || "history_database_unavailable"}};
     if (method === "GET" && (result.status !== 200 || !result.data.ok) &&
         (!(options && options.preserveOnError) || [401,403].includes(result.status))) {
       clearLiveData();
@@ -364,7 +366,7 @@
       const valid=()=>currentRequest(requestScope) && epoch===historyEpoch && signature===historySignature();
       const view = viewKey();
       const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
-      const res = await req("GET", "/history" + qs({ view: "projects", grouping: "workspace", owner_id: oid }), undefined, valid);
+      const res = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "projects", grouping: "workspace", owner_id: oid }), undefined, valid);
       if (!valid() || view !== viewKey() || res.status !== 200 || !res.data.ok) return;
       s.liveHistory = res.data;
       const seen = {};
@@ -373,12 +375,12 @@
         seen[key] = true;
         return {
           key: key, title: p.display_name || key, sessions: p.block_count || 0,
-          blocks: p.block_count || 0, deleted: p.status === "deleted", kind: "workspace", workspacePath: p.workspace_path || "",
+          blocks: p.total_block_count ?? p.block_count ?? 0, matchedBlocks:p.block_count || 0, deleted: p.status === "deleted", kind: "workspace", workspacePath: p.workspace_path || "",
           lastAt: (p.last_at || "").slice(0, 16)
         };
       });
       if (E.canWrite()) {
-        const tRes = await req("GET", "/history" + qs({ view: "trash", owner_id: oid }), undefined, valid);
+        const tRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "trash", owner_id: oid }), undefined, valid);
         if (!valid() || view !== viewKey() || tRes.status !== 200 || !tRes.data.ok) return;
         if (tRes.status === 200 && tRes.data.ok) {
           (tRes.data.items || []).forEach(function (it) {
@@ -388,7 +390,7 @@
               if (hit) hit.deleted = true;
               else if (k && !seen[k]) {
                 seen[k] = true;
-                projs.push({ key: k, title: it.title || k, sessions: it.block_count || 0, blocks: it.block_count || 0, deleted: true, kind: it.kind, workspacePath: it.workspace_path || "", lastAt: (it.deleted_at || "").slice(0, 16) });
+                projs.push({ key: k, title: it.title || k, sessions: it.block_count || 0, blocks: it.total_block_count ?? it.block_count ?? 0, matchedBlocks:it.block_count || 0, deleted: true, kind: it.kind, workspacePath: it.workspace_path || "", lastAt: (it.deleted_at || "").slice(0, 16) });
               }
             }
           });
@@ -400,7 +402,7 @@
       signature=historySignature();
       const q = (s.histQuery || "").trim();
       if (s.histScope === "unassigned" && !q) {
-        const uRes = await req("GET", "/history" + qs({ view: "unassigned", grouping: "workspace", owner_id: oid }), undefined, valid);
+        const uRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "unassigned", grouping: "workspace", owner_id: oid }), undefined, valid);
         if (!valid() || view !== viewKey() || uRes.status !== 200 || !uRes.data.ok) return;
         if (uRes.status === 200 && uRes.data.ok) {
           s.historyBlocks = (uRes.data.blocks || []).map(function (b) {
@@ -413,7 +415,7 @@
         }
       } else if (q && s.histScope !== "trash") {
         if(s.histScope === "projects" && s.histSearchRange !== "all" && !s.selectedProjectKey){s.historyBlocks=[];s.selectedBlockId=null;return;}
-        const sRes = await req("GET", "/history" + qs({ view: "search", grouping: "workspace", scope: s.histScope === "unassigned" ? "unassigned" : "", project: s.histScope === "projects" && s.histSearchRange !== "all" ? s.selectedProjectKey : "", q: q, owner_id: oid }), undefined, valid);
+        const sRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "search", grouping: "workspace", scope: s.histScope === "unassigned" ? "unassigned" : "", project: s.histScope === "projects" && s.histSearchRange !== "all" ? s.selectedProjectKey : "", q: q, owner_id: oid }), undefined, valid);
         if (!valid() || view !== viewKey() || sRes.status !== 200 || !sRes.data.ok) return;
         if (sRes.status === 200 && sRes.data.ok) {
           s.historyBlocks = (sRes.data.items || []).map(function (it) {
@@ -431,7 +433,7 @@
           ? s.selectedProjectKey : (activeProjs[0] && activeProjs[0].key);
         s.selectedProjectKey = curKey || null;
         if (curKey) {
-          const pRes = await req("GET", "/history" + qs({ view: "project", grouping: "workspace", project_id: curKey, owner_id: oid }), undefined, valid);
+          const pRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "project", grouping: "workspace", project_id: curKey, owner_id: oid }), undefined, valid);
           if (!valid() || view !== viewKey() || pRes.status !== 200 || !pRes.data.ok) return;
           if (pRes.status === 200 && pRes.data.ok) {
             s.historyBlocks = (pRes.data.blocks || []).map(function (b) {

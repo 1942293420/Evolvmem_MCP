@@ -1,0 +1,12 @@
+.history-dates { position:relative; flex:0 1 auto; min-width:0; }
+.history-dates > summary { height:42px; display:flex; align-items:center; font-size:13px; cursor:pointer; overflow-wrap:anywhere; }
+.history-dates-panel { position:absolute; top:calc(100% + 6px); right:0; z-index:55; width:min(410px,calc(100vw - 32px)); padding:16px; border:1px solid var(--line); border-radius:12px; background:var(--surface-solid); box-shadow:var(--shadow-lg); }
+.history-dates-panel p { margin:8px 0; font-size:12px; color:var(--ink-muted); line-height:1.6; }
+.history-date-inputs { display:flex; flex-wrap:wrap; gap:10px; }
+.history-date-inputs label { flex:1 1 155px; min-width:0; font-size:13px; display:grid; gap:5px; }
+.history-date-inputs input { width:100%; min-width:0; }
+.history-date-buttons { display:flex; flex-wrap:wrap; gap:6px; }
+.history-date-buttons .btn { flex:1; white-space:nowrap; min-height:36px; padding:7px; }
+#hist-date-error { color:var(--danger); }
+#hist-date-error:empty { display:none; }
+@media(max-width:900px){ .history-dates-panel { position:fixed; left:16px; right:16px; top:20dvh; width:auto; max-height:70dvh; overflow:auto; } .history-dates { max-width:100%; } }
