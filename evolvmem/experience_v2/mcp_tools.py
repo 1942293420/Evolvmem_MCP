@@ -6,6 +6,7 @@ import math
 import time
 from typing import Any, Sequence
 
+from evolvmem.experience_v2.delivery import HOOK_SURFACES
 from evolvmem.experience_v2.changes_sync import changes_since, recall_pg_experiences
 from evolvmem.experience_v2.gate.dedupe import _encode_text, _resolve_gate_mode, run_l1_dedupe
 from evolvmem.experience_v2.gate.rules import SqliteHistoryEvidenceVerifier, run_l0_gate
@@ -89,7 +90,7 @@ EXPERIENCE_RECALL_SPEC = {
     "description": "Recall relevant experiences from the authenticated user's authorized owners.",
     "annotations": {"readOnlyHint": True, "openWorldHint": False},
     "inputSchema": {
-        "type": "object", "additionalProperties": False, "required": ["query"],
+        "type": "object", "additionalProperties": False, "required": ["query", "session_id"],
         "properties": {
             "query": {"type": "string", "minLength": 1, "maxLength": 4000},
             "project": {"type": "string", "maxLength": 300},
@@ -97,6 +98,7 @@ EXPERIENCE_RECALL_SPEC = {
                 "propertyNames": {"minLength": 1, "maxLength": 100},
                 "additionalProperties": {"type": "string", "maxLength": 1000}},
             "mode": {"type": "string", "enum": ["hook", "full"]},
+            "surface": {"type": "string", "enum": list(HOOK_SURFACES), "description": "Hook delivery entry point; omit for direct MCP calls."},
             "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 1800},
             "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "workstream_id": {"type": "string", "maxLength": 128,
@@ -110,6 +112,10 @@ def valid_experience_recall_args(args):
     schema = EXPERIENCE_RECALL_SPEC["inputSchema"]
     if (not isinstance(args, dict) or set(args)-set(schema["properties"])
             or "query" not in args):
+        return False
+    if not isinstance(args.get("session_id"), str) or not args["session_id"].strip():
+        return False
+    if "surface" in args and (args.get("mode") != "hook" or args["surface"] not in HOOK_SURFACES):
         return False
     query = args["query"]
     if (not isinstance(query, str) or not query.strip() or len(query) > 4000
@@ -285,7 +291,7 @@ def call_pg_experience_recall(
             return recall_pg_experiences(
                 conn, owner_id=owner_id, query=args.get('query'),
                 project=str(args.get('project') or ''), constraints=args.get('constraints'),
-                mode=str(args.get('mode') or 'full'), channel='hook' if args.get('mode') == 'hook' else channel, session_id=session_id,
+                mode=str(args.get('mode') or 'full'), channel=args.get('surface', 'prompt-submit') if args.get('mode') == 'hook' else channel, session_id=session_id,
                 agent_client=attribution.client if attribution is not None else '',
                 model=attribution.model if attribution is not None else '',
                 deadline=until, authorized_owner_ids=authorized_owner_ids,

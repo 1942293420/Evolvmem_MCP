@@ -15,6 +15,8 @@ import uuid
 import psycopg.errors
 
 from evolvmem import manual_experience_mcp, manual_experiences
+from evolvmem.experience_v2.delivery import ACK_SPEC, LIST_SPEC, TransportReceipts, confirm, list_deliveries
+from evolvmem.experience_v2.pg_experience_store import open_experience_conn
 from evolvmem.experience_v2 import mcp_tools as exp_v2_mcp
 from evolvmem.experience_v2.control.agent_identity import resolve_mcp_client_info
 from evolvmem.experience_v2.control.pg_console_store import PgConsoleStore, PgControlConfig
@@ -44,7 +46,7 @@ _MANUAL_EXP_TOOLS = tuple(manual_experience_mcp.MANUAL_EXPERIENCE_SPECS.keys())
 _TOOL_NAMES = (
     "memory_status", "context_session_start", "context_project_recall", "context_search", "context_read", "context_status",
     "continuity_begin", "continuity_find", "continuity_resume", "continuity_checkpoint", "continuity_list",
-    "experience_recall", "session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry",
+    "experience_delivery_list", "experience_delivery_confirm", "experience_recall", "session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry",
     "history_projects", "history_search", "history_block",
     *_EXP_V2_TOOLS, *_MANUAL_EXP_TOOLS,
 )
@@ -117,6 +119,8 @@ class UnifiedMcpHost:
         self.capture = PgCaptureStore(pg_config, pool=self.pool, data_dir=self.data_dir or None)
         self.continuity = PgContinuityStore(pg_config, pool=self.pool)
         self.allow_sleep_probe = bool(allow_sleep_probe or os.environ.get("EVOLVMEM_ALLOW_STAGE5_PROBES") == "1")
+        receipt_root = Path(self.data_dir) if self.data_dir else pg_config.cas_root
+        self.delivery = TransportReceipts(receipt_root / "mcp-delivery-receipts", self._exp_settings)
         self._lock = threading.Lock()
         self._principal_to_user: dict[str, str] = {}
 
@@ -209,6 +213,10 @@ class UnifiedMcpHost:
         for name in _TOOL_NAMES:
             if name == "experience_recall":
                 specs.append(deepcopy(exp_v2_mcp.EXPERIENCE_RECALL_SPEC))
+            elif name == "experience_delivery_list":
+                specs.append(deepcopy(LIST_SPEC))
+            elif name == "experience_delivery_confirm":
+                specs.append(deepcopy(ACK_SPEC))
             elif name in history_mcp.SPECS:
                 specs.append(deepcopy(history_mcp.SPECS[name]))
             elif name in exp_v2_mcp.EXPERIENCE_V2_MCP_SPECS:
@@ -235,6 +243,12 @@ class UnifiedMcpHost:
         return load_pg_experience_settings(env_override)
 
     def _handle_tool(self, user_id: str, identity: RequestIdentity, name: str, args: dict[str, Any], timeout_ms: int, *, deadline=None) -> dict[str, Any]:
+        if name == "experience_delivery_list":
+            with open_experience_conn(self._exp_settings(), role="reader") as conn:
+                return list_deliveries(conn, user_id, args)
+        if name == "experience_delivery_confirm":
+            with open_experience_conn(self._exp_settings(), role="coordinator") as conn:
+                return confirm(conn, user_id, args)
         if name in history_mcp.SPECS:
             history_mcp.validate(name, args)
         if name == "memory_status" and self.allow_sleep_probe and isinstance(args.get("_sleep_seconds"), (int, float)):
@@ -417,10 +431,22 @@ class UnifiedMcpHost:
                 raise TimeoutError("request_deadline_exceeded")
             out = dict(res)
             out["authenticated_user"] = identity.principal_id
-            publish({
+            reply = {
                 "jsonrpc": "2.0", "id": req_id,
                 "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}], "isError": False},
-            })
+            }
+            if tool_name == "experience_recall" and args.get("mode") != "hook" and out.get("results"):
+                receipt = self.delivery.prepare(user_id, args["session_id"], out["results"])
+                try:
+                    if time.monotonic() >= until:
+                        raise TimeoutError("request_deadline_exceeded")
+                    publish(reply)
+                except BaseException:
+                    receipt.unlink(missing_ok=True)
+                    raise
+                self.delivery.sent(receipt)
+            else:
+                publish(reply)
         except (LanError, FoundationError) as exc:
             code = exc.code if isinstance(exc, FoundationError) else str(exc)
             err = {"error": code, "authenticated_user": identity.principal_id}

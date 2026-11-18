@@ -169,7 +169,8 @@ def test_expired_deadline_is_not_reported_as_empty_success(db):
         search(db,deadline=time.monotonic()-1)
 
 
-def test_recall_adapter_uses_hybrid_but_keeps_exposure_and_output(db):
+@pytest.mark.parametrize("surface", ["session-start", "prompt-submit", "instant-trigger"])
+def test_recall_only_offers_candidates_until_exact_recipient_confirms(db, surface):
     from evolvmem.experience_v2.changes_sync import recall_pg_experiences
     seed(db,"adapter",problem="连接等候超时",similarity=.95)
     class Client:
@@ -178,11 +179,22 @@ def test_recall_adapter_uses_hybrid_but_keeps_exposure_and_output(db):
             assert deadline <= time.monotonic()+2
             return vec()
     out=recall_pg_experiences(db,owner_id="alice",query="database connection wait",
-        project="evolvmem",mode="hook",embedding_client=Client())
+        project="evolvmem",mode="hook",channel=surface,session_id="chat",embedding_client=Client())
     assert out["source"] == "pg_experience_v2"
     assert out["results"][0]["id"] == "adapter"
     assert out["diagnostics"]["mode"] == "hybrid"
-    assert db.execute("SELECT count(*) FROM retrieval_impressions").fetchone()[0] == 1
+    from evolvmem.experience_v2.delivery import confirm, list_deliveries
+    token = out["results"][0]["delivery_id"]
+    args = dict(session_id="chat", surface=surface, delivery_ids=[token], emitted_at="2026-11-18T10:00:00+08:00")
+    assert list_deliveries(db, "alice", {"session_id":"chat"})["deliveries"] == []
+    for other in ({"session_id":"wrong"}, {"surface":"mcp"}, {"delivery_ids":[token,str(uuid.uuid4())]}):
+        with pytest.raises(ValueError): confirm(db, "alice", {**args, **other})
+    with pytest.raises(ValueError): confirm(db, "bob", args)
+    for _ in range(2):
+        assert confirm(db, "alice", args) == {"confirmed":1}
+    rows = list_deliveries(db, "alice", {"session_id":"chat"})["deliveries"]
+    assert len(rows)==1 and rows[0]["score"]>0 and rows[0]["delivery_evidence"]=="hook_output_written"
+    assert list_deliveries(db, "bob", {"session_id":"chat"})["deliveries"] == []
 
 
 def test_recall_adapter_explicit_encoder_failure_is_keywords_only(db):

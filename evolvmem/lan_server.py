@@ -118,8 +118,8 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
                     self.wfile.flush()
                     guard.check()
             except (BrokenPipeError, ConnectionResetError):
-                if guard is not None:
-                    raise  # preserve delivery failure while the lease is held
+                if guard is not None or library_host is not None:
+                    raise  # Never acknowledge a broken MCP response as delivered.
                 pass
 
         def _authenticate(self):

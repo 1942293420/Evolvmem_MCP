@@ -18,6 +18,10 @@
       <div class="diagram-node"><strong>分页阅读原文</strong><small>真实角色、段落、代码与注入折叠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认文件夹管理</strong><small>影响整个分组，核对完整数量后确认</small></div>
     </div><p class="muted">标题清理和正文排版只改变展示，不改写归档内容。来源信息展示真实归档指针与时间，不把未提供的评分包装成已核验结果。</p>
+    <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="筛选经验、写出完整内容、核对交付回执">
+      <div class="diagram-node"><strong>选中候选</strong><small>记录来源、会话、顺位和得分</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>写出完整经验</strong><small>保留最终进入响应或 Hook 上下文的条目</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>确认曝光</strong><small>按交付回执去重，可按会话核查</small></div></div>
     <h3>桌面会话如何保存</h3><p>Codex 和 DSH 在聊天时先保存本机原文，后台定时检查并上传，不必关闭会话。断网时保留待传内容，恢复后继续。归档回执确认服务器已收到该版本。MCP 按项目定位聊天后，可以从末尾读原文或分页向后读。原文页的索引版本与归档版本相同时，才能确认读到该次上传。</p>
     <div class="diagram-flow" role="img" aria-label="桌面聊天先落盘，本机加密保存待传内容，后台上传并核对完整归档回执，再按需整理项目历史；自动整理暂停不影响原文上传">
       <div class="diagram-node"><strong>聊天落盘</strong><small>Codex / DSH 原生会话</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

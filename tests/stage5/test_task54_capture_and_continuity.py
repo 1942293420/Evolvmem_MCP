@@ -272,7 +272,7 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
             ("memory_status", {"detail": "revision"}),
             ("context_session_start", {"project": "t54-proj", "query": "task54", "workspace_path": "/tmp/ws-task54", "device_id": dev_id, "max_chars": 2000}),
             ("context_project_recall", {"query": "task54", "max_chars": 1000}),
-            ("experience_recall", {"query": "task54", "project": "t54-proj"}),
+            ("experience_recall", {"query": "task54", "session_id": sess_codex, "project": "t54-proj"}),
             ("session_archive_status", {"device_id": dev_id, "session_id": sess_codex}),
             ("session_archive_status", {"device_id": dev_id, "session_id": sess_codex, "handoff": {"sha256": sha_codex, "project": "t54-proj"}}),
         ):

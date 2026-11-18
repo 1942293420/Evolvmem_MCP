@@ -176,7 +176,7 @@ def test_host_honors_small_timeout_without_enlarging_budget(monkeypatch):
     started=time.monotonic()
     host.serve_rpc(SimpleNamespace(principal_id="p"),
         dict(id=1,method="tools/call",params=dict(name="experience_recall",
-             arguments=dict(query="q",mode="hook",timeout_ms=120))),publish=lambda x:None)
+             arguments=dict(query="q",mode="hook",session_id="session",timeout_ms=120))),publish=lambda x:None)
     assert 0<seen["deadline"]-started<.13
 
 
@@ -209,7 +209,7 @@ def test_actual_http_auth_stall_is_inside_recall_header_budget(tmp_path):
     try:
         started=time.monotonic()
         client.request("POST","/mcp",json.dumps(dict(id=1,method="tools/call",
-            params=dict(name="experience_recall",arguments=dict(query="q",mode="hook",timeout_ms=120)))),
+            params=dict(name="experience_recall",arguments=dict(query="q",mode="hook",session_id="session",timeout_ms=120)))),
             {"Content-Type":"application/json","Authorization":"Bearer synthetic-token",
              "X-EvolvMem-Recall-Budget-Ms":"120"})
         response=client.getresponse();response.read()
@@ -296,7 +296,7 @@ def test_invalid_recall_budget_header_is_rejected_before_auth(value):
     {"mode":"unknown"},{"session_id":"x"*129}])
 def test_recall_arguments_have_strict_public_contract(change):
     from evolvmem.experience_v2 import mcp_tools as m
-    assert m.call_pg_experience_recall({"query":"q",**change},owner_id="alice",
+    assert m.call_pg_experience_recall({"query":"q","session_id":"session",**change},owner_id="alice",
         settings=object()).get("error")=="invalid_arguments"
 
 
@@ -318,8 +318,8 @@ def test_hook_mode_records_hook_channel(monkeypatch):
     def recalled(conn,**kwargs): seen.update(kwargs);return {"results":[]}
     monkeypatch.setattr(m,"open_experience_deadline",opened)
     monkeypatch.setattr(m,"recall_pg_experiences",recalled)
-    m.call_pg_experience_recall(dict(query="q",mode="hook"),owner_id="alice",settings=object())
-    assert seen["channel"]=="hook"
+    m.call_pg_experience_recall(dict(query="q",mode="hook",session_id="session"),owner_id="alice",settings=object())
+    assert seen["channel"]=="prompt-submit"
 
 
 
@@ -333,7 +333,7 @@ def test_host_rejects_success_returned_after_recall_deadline(monkeypatch):
         time.sleep(.04);return {"results":[]}
     host._handle_tool=late;out=[]
     host.serve_rpc(SimpleNamespace(principal_id="p"),dict(id=1,method="tools/call",
-        params=dict(name="experience_recall",arguments=dict(query="q",timeout_ms=20))),
+        params=dict(name="experience_recall",arguments=dict(query="q",session_id="session",timeout_ms=20))),
         publish=out.append)
     assert out[0]["result"]["isError"]
     assert json.loads(out[0]["result"]["content"][0]["text"])["error"]=="request_timeout"
@@ -364,7 +364,7 @@ def test_http_auth_and_tool_share_original_budget(monkeypatch):
     try:
         start=time.monotonic()
         client.request("POST","/mcp",json.dumps(dict(id=1,method="tools/call",
-            params=dict(name="experience_recall",arguments=dict(query="q",timeout_ms=120)))),
+            params=dict(name="experience_recall",arguments=dict(query="q",session_id="session",timeout_ms=120)))),
             {"Content-Type":"application/json","Authorization":"Bearer synthetic",
              "X-EvolvMem-Recall-Budget-Ms":"120"})
         response=client.getresponse();response.read()

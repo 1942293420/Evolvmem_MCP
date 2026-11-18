@@ -1136,8 +1136,6 @@ class MemoryMCPServer:
         }
 
     def _experience_recall(self, args: dict, *, service=None) -> dict:
-        if not isinstance(args, dict) or set(args) - {"project", "query", "constraints", "workstream_id", "mode"}:
-            return self._context_error("invalid_arguments")
         if service is None and load_policy().experience_v2_enabled:
             from evolvmem.experience_v2.control.agent_identity import get_active_attribution
             from evolvmem.experience_v2.mcp_tools import call_pg_experience_recall
@@ -1146,6 +1144,8 @@ class MemoryMCPServer:
             except manual_experience_mcp.ManualMcpError as exc:
                 return {"error": str(exc)}
             return call_pg_experience_recall(args, owner_id=source['user_id'], attribution=get_active_attribution())
+        if not isinstance(args, dict) or set(args) - {"project", "query", "constraints", "workstream_id", "mode"}:
+            return self._context_error("invalid_arguments")
         error = self._context_gate_error()
         if error is not None:
             return error
@@ -1923,6 +1923,9 @@ class MemoryMCPServer:
         self._dbg("run() entered")
         self._start_init_thread()
 
+        from evolvmem.experience_v2.delivery import TransportReceipts
+        from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings
+        deliveries = TransportReceipts(self.config.data_dir / "stdio-delivery-receipts", load_pg_experience_settings)
         stdin_fd = sys.stdin.fileno()
         pending = b""
         while True:
@@ -1961,8 +1964,19 @@ class MemoryMCPServer:
             try:
                 response = self._handle_request(request)
                 if response is not None:
+                    receipt = None
+                    params = request.get("params") or {}
+                    if request.get("method") == "tools/call" and params.get("name") == "experience_recall":
+                        arguments = params.get("arguments") or {}
+                        if arguments.get("mode") != "hook" and arguments.get("session_id") and load_policy().experience_v2_enabled:
+                            body = response.get("result", {}).get("content") or []
+                            hits = json.loads(body[0]["text"]).get("results") if body else []
+                            if hits:
+                                receipt = deliveries.prepare(self._manual_experience_source()["user_id"], arguments["session_id"], hits)
                     sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                     sys.stdout.flush()
+                    if receipt:
+                        deliveries.sent(receipt)
                     self._dbg(f"responded to id={request.get('id')} method={request.get('method')}")
             except Exception:
                 self._log("Request handling error")
@@ -2058,12 +2072,10 @@ class MemoryMCPServer:
                 if load_policy().experience_v2_enabled:
                     from evolvmem.experience_v2.mcp_tools import EXPERIENCE_V2_MCP_SPECS
                     tools.extend(deepcopy(list(EXPERIENCE_V2_MCP_SPECS.values())))
-                    if not any(t["name"] == "experience_recall" for t in tools):
-                        tools.extend(
-                            {"name": s.name, "description": s.description, "annotations": deepcopy(s.annotations), "inputSchema": deepcopy(s.input_schema)}
-                            for s in tool_specs(adapter=adapter, mode=mode, health=None, catalog=True)
-                            if s.name == "experience_recall"
-                        )
+                    from evolvmem.experience_v2.mcp_tools import EXPERIENCE_RECALL_SPEC
+                    from evolvmem.experience_v2.delivery import ACK_SPEC, LIST_SPEC
+                    tools = [tool for tool in tools if tool["name"] != "experience_recall"]
+                    tools.extend(deepcopy([EXPERIENCE_RECALL_SPEC, ACK_SPEC, LIST_SPEC]))
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2088,7 +2100,17 @@ class MemoryMCPServer:
                 )
             with bind_active_attribution(active_attr):
                 from evolvmem.experience_v2.mcp_tools import EXPERIENCE_V2_MCP_SPECS
-                if isinstance(tool_name, str) and (
+                if tool_name in ("experience_delivery_confirm", "experience_delivery_list") and load_policy().experience_v2_enabled:
+                    from evolvmem.experience_v2.delivery import confirm, list_deliveries
+                    from evolvmem.experience_v2.pg_experience_store import open_experience_conn
+                    try:
+                        source = self._manual_experience_source()
+                        listing = tool_name == "experience_delivery_list"
+                        with open_experience_conn(role="reader" if listing else "coordinator") as conn:
+                            result = (list_deliveries if listing else confirm)(conn, source["user_id"], tool_args)
+                    except (ValueError, manual_experience_mcp.ManualMcpError):
+                        result = {"error": "invalid_arguments"}
+                elif isinstance(tool_name, str) and (
                     tool_name in manual_experience_mcp.MANUAL_EXPERIENCE_SPECS
                     or tool_name in EXPERIENCE_V2_MCP_SPECS
                     or (tool_name == "experience_recall" and load_policy().experience_v2_enabled)

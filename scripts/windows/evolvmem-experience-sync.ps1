@@ -20,6 +20,8 @@ function Invoke-ExperienceIncrementalSync($Config, [string]$SessionId, [string]$
         $recallArgs = [ordered]@{
             query = $Prompt
             project = $Project
+            session_id = $SessionId
+            surface = 'prompt-submit'
             mode = 'hook'
         }
         $recalled = Invoke-McpTool $Config 'experience_recall' $recallArgs

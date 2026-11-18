@@ -441,7 +441,7 @@ def get_evolution_and_skills(console: Any, session: Any, params: dict[str, Any])
             for r in conn.execute(
                 """
                 SELECT item_uid, channel, agent_client, model, COUNT(*)::int
-                FROM retrieval_impressions WHERE owner_id = %s
+                FROM retrieval_impressions WHERE owner_id = %s AND delivery_state = 'delivered'
                 GROUP BY item_uid, channel, agent_client, model
                 ORDER BY 5 DESC LIMIT 30
                 """,

@@ -36,7 +36,7 @@ class Handler(BaseHTTPRequestHandler):
         elif tool == 'memory_status':
             time.sleep(.05)
         elif tool == 'experience_recall':
-            value['results'] = [dict(summary='EXPERIENCE-CONTEXT')]
+            value['results'] = [dict(summary='EXPERIENCE-CONTEXT',delivery_id='19285c2c-7ec9-492b-bd45-87cbb5364b48')]
         result = dict(content=[dict(type='text', text=json.dumps(value))], isError=False)
         body = json.dumps(dict(jsonrpc='2.0', id=rpc.get('id'), result=result)).encode()
         if tool == 'experience_recall' and self.path not in ('/slowdrip', '/success'):

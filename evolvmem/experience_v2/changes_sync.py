@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import re
+import uuid
 from typing import Any
 
 import psycopg
@@ -229,6 +230,7 @@ def recall_pg_experiences(
                 k not in observed for k in scope if k not in ('project', 'repo'))),
             'instruction': '结合当前项目与约束核对前置条件后再执行。',
         }
+        preview['delivery_id'] = str(uuid.uuid4())
         cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
         if used_chars + cost > max_chars:
             continue
@@ -237,10 +239,11 @@ def recall_pg_experiences(
         _budget(conn, until)
         conn.execute(
             """INSERT INTO retrieval_impressions
-                (owner_id,item_uid,session_id,task_id,channel,rank,agent_client,model)
-               VALUES (%s,%s,%s,NULL,%s,%s,%s,%s)""",
-            (note['owner_id'], note['id'], session_id, channel, len(selected),
-             agent_client or '', model or ''),
+                (owner_id,item_uid,session_id,channel,rank,agent_client,model,delivery_id,recipient_id,
+                 project,score,match_types,delivery_state)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'offered')""",
+            (note['owner_id'], note['id'], session_id, channel, len(selected), agent_client or '', model or '',
+             preview['delivery_id'], owner_id, project, note['score'], list(note['match_types'])),
         )
     _budget(conn, until)
     conn.commit()

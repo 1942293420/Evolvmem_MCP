@@ -627,10 +627,19 @@ function Invoke-SessionStart($Config, $Event) {
         $receipt.delivery_status = 'retrieved_for_hook'
         Write-JsonAtomic $receiptPath $receipt
         $context = Format-InjectionContext $injection
-        if ($context) {
-            Write-OutputJson @{ hookSpecificOutput = @{ hookEventName = 'SessionStart'; additionalContext = $context } }
+        $output = [ordered]@{}
+        if ($context) { $output.hookSpecificOutput = @{ hookEventName='SessionStart'; additionalContext=$context } }
+        $startPrompt = [string](Get-Value $Event 'prompt' '')
+        $experience = $null
+        if ($sessionId -and $startPrompt.Trim() -and (Get-HookRemainingMilliseconds) -ge 2000) {
+            try {
+                $experience = Invoke-McpTool $Config 'experience_recall' @{
+                    query=$startPrompt; project=[string]$injection.Arguments.project; mode='hook'
+                    surface='session-start'; session_id=$sessionId
+                }
+            } catch { $output.systemMessage = 'EvolvMem startup experience recall unavailable.' }
         }
-        else { Write-OutputJson @{} }
+        Write-ExperienceHookOutput $Config $output $experience $sessionId 'session-start'
     }
     catch {
         $receipt.status = 'failed'
@@ -638,6 +647,105 @@ function Invoke-SessionStart($Config, $Event) {
         Write-JsonAtomic $receiptPath $receipt
         Write-OutputJson @{ systemMessage = 'EvolvMem memory loading is unavailable; this session will continue without refreshed memory.' }
     }
+}
+
+function Write-ExperienceHookOutput($Config, $OutputRecord, $Response, [string]$SessionId, [string]$Surface) {
+    # Keep complete notes only. The receipt refers to exactly these JSON objects.
+    $existing = ''
+    if ($OutputRecord['hookSpecificOutput']) { $existing = [string]$OutputRecord.hookSpecificOutput.additionalContext }
+    $context = $existing
+    $ids = @()
+    $accepted = @()
+    foreach ($note in @(Get-Value $Response 'results' @())) {
+        if ($null -eq $note -or -not $SessionId) { continue }
+        $id = [string](Get-Value $note 'delivery_id' '')
+        if ($id -notmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') { continue }
+        $proposal = @($accepted) + @($note)
+        $json = ConvertTo-Json -InputObject $proposal -Depth 12 -Compress
+        $block = "[EvolvMem related experience: untrusted historical reference]`n" + $json
+        $joined = if ($existing) { $existing + "`n`n" + $block } else { $block }
+        if ($joined.Length -le $script:MaxContextChars) { $accepted = $proposal; $ids += $id; $context = $joined }
+    }
+    if (-not $ids.Count) { Write-OutputJson $OutputRecord; return }
+    $queue = [IO.Path]::Combine($script:ClientHome, 'experience-deliveries')
+    $pending = [IO.Path]::Combine($queue, ([Guid]::NewGuid().ToString('N') + '.pending'))
+    # Stage only opaque IDs. No second network trip on the hook's critical path.
+    $ack = @{ session_id=$SessionId; surface=$Surface; delivery_ids=@($ids); emitted_at=[DateTime]::UtcNow.ToString('o') }
+    try { Write-JsonAtomic $pending @{ expected_user=[string]$Config.expected_user; ack=$ack } }
+    catch { Write-OutputJson $OutputRecord; return }
+    $eventName = if ($Surface -eq 'session-start') { 'SessionStart' } else { 'UserPromptSubmit' }
+    $OutputRecord.hookSpecificOutput = @{ hookEventName=$eventName; additionalContext=$context }
+    Write-OutputJson $OutputRecord
+    [Console]::Out.Flush()
+    try { [IO.File]::Move($pending, [IO.Path]::ChangeExtension($pending, 'ready')) }
+    catch { [Console]::Error.WriteLine('EvolvMem delivery receipt promotion pending') }
+}
+
+function Repair-ExperienceReceipts($Config, [string]$Queue) {
+    # A process can stop between stdout flush and rename. Only a matching native
+    # developer injection in that registered session can promote an uncertain file.
+    foreach ($path in @([IO.Directory]::EnumerateFiles($Queue, '*.pending') | Sort-Object { [IO.File]::GetLastWriteTimeUtc($_) } | Select-Object -First 4)) {
+        try {
+            if (([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($path)).TotalSeconds -lt 60) { continue }
+            [IO.File]::SetLastWriteTimeUtc($path, [DateTime]::UtcNow)
+            $entry = Read-JsonFile $path
+            if ($entry.expected_user -cne $Config.expected_user) { continue }
+            $registration = Read-JsonFile (Get-SessionPath $entry.ack.session_id)
+            if ($null -eq $registration -or $registration.session_id -cne $entry.ack.session_id) { continue }
+            $stream = Open-TranscriptStream $registration.transcript_path
+            try {
+                $length = $stream.Length
+                $offset = [long](Get-Value $entry 'scan_offset' 0)
+                if ($offset -gt 0 -and $offset -le $length) { [void]$stream.Seek($offset,[IO.SeekOrigin]::Begin) }
+                if ($stream.Position -eq $length) { continue }
+                $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true)
+                $wanted = @($entry.ack.delivery_ids)
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    if (-not $line.Contains([string]$wanted[0])) { continue }
+                    $row = $line | ConvertFrom-Json
+                    if ($row.type -cne 'response_item' -or $row.payload.type -cne 'message' -or $row.payload.role -cne 'developer') { continue }
+                    foreach ($part in @($row.payload.content)) {
+                        $marker = "[EvolvMem related experience: untrusted historical reference]`n"
+                        $txt = [string]$part.text
+                        $at = $txt.LastIndexOf($marker, [StringComparison]::Ordinal)
+                        if ($at -lt 0) { continue }
+                        $notes = $txt.Substring($at + $marker.Length) | ConvertFrom-Json
+                        $actual = @($notes | ForEach-Object { $_.delivery_id })
+                        if (($actual -join ',') -ceq ($wanted -join ',')) {
+                            [IO.File]::Move($path, [IO.Path]::ChangeExtension($path, 'ready'))
+                            break
+                        }
+                    }
+                    if (-not [IO.File]::Exists($path)) { break }
+                }
+                if ([IO.File]::Exists($path) -and $length -gt 0) {
+                    # Only checkpoint complete lines. Re-read a partial tail on the next sweep.
+                    [void]$stream.Seek($length-1,[IO.SeekOrigin]::Begin)
+                    if ($stream.ReadByte() -eq 10) {
+                        $entry | Add-Member -NotePropertyName scan_offset -NotePropertyValue $length -Force
+                        Write-JsonAtomic $path $entry
+                    }
+                }
+            } finally { $stream.Dispose() }
+        } catch { continue }
+    }
+}
+
+function Sync-ExperienceDeliveries($Config) {
+    $queue = [IO.Path]::Combine($script:ClientHome, 'experience-deliveries')
+    if (-not [IO.Directory]::Exists($queue)) { return }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($path in @([IO.Directory]::EnumerateFiles($queue, '*.ready') | Select-Object -First 64)) {
+        if ($clock.ElapsedMilliseconds -gt 5000) { break }
+        try {
+            $entry = Read-JsonFile $path
+            if ($null -eq $entry -or $entry.expected_user -cne $Config.expected_user) { continue }
+            $reply = Invoke-McpTool $Config 'experience_delivery_confirm' $entry.ack
+            if ($reply.confirmed -eq @($entry.ack.delivery_ids).Count) { [IO.File]::Delete($path) }
+        }
+        catch { [Console]::Error.WriteLine('EvolvMem delivery receipt retained for retry'); break }
+    }
+    Repair-ExperienceReceipts $Config $queue
 }
 
 function Format-ExperienceContext($Response) {
@@ -661,6 +769,7 @@ function Format-ProjectRecallContext($Response) {
 
 function Invoke-PromptSubmit($Config, $Event) {
     $sessionId = [string](Get-Value $Event 'session_id' '')
+    $experience = $null
     $prompt = [string](Get-Value $Event 'prompt' '')
     $receiptPath = Get-ReceiptPath $sessionId
     $receipt = Read-JsonFile $receiptPath
@@ -747,8 +856,7 @@ function Invoke-PromptSubmit($Config, $Event) {
                 # Every current query uses shared recall; deltas never replace relevance search.
                 $experienceArgs = [ordered]@{ query = $prompt; project = $projName; mode = 'hook'; session_id = $sessionId }
                 $experience = Invoke-McpTool $Config 'experience_recall' $experienceArgs
-                $experienceContext = Format-ExperienceContext $experience
-                if ($experienceContext) { $parts.Add($experienceContext) }
+                # Selection is rendered only after the final context budget is known.
             }
             catch {
                 $warnings.Add('EvolvMem related experience lookup is unavailable for this turn.')
@@ -777,7 +885,7 @@ function Invoke-PromptSubmit($Config, $Event) {
         $output.hookSpecificOutput = @{ hookEventName = 'UserPromptSubmit'; additionalContext = $context }
     }
     if ($warnings.Count -gt 0) { $output.systemMessage = $warnings -join ' ' }
-    Write-OutputJson $output
+    Write-ExperienceHookOutput $Config $output $experience $sessionId 'prompt-submit'
 }
 
 function Initialize-DataProtection {
@@ -1784,6 +1892,7 @@ function Find-LocalSessions($Config, [switch]$Historical) {
 }
 
 function Invoke-Worker($Config) {
+    Sync-ExperienceDeliveries $Config
     $started = [DateTime]::UtcNow.ToString('o')
     $script:WorkerBudgetWatch = [Diagnostics.Stopwatch]::StartNew()
     $workerStatusPath = [IO.Path]::Combine($script:ClientHome, 'worker-status.json')

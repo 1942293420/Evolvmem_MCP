@@ -192,7 +192,7 @@ def test_cross_agent_changes_since_recall_impressions_and_fail_closed(pg_exp_sch
     recalled = _rpc_call(
         server,
         'experience_recall',
-        {'project': 'evolvmem', 'query': 'PostgreSQL isolated schema search_path', 'mode': 'hook'},
+        {'project': 'evolvmem', 'query': 'PostgreSQL isolated schema search_path', 'mode': 'hook', 'session_id': 'stage2-chat'},
         client_info={'name': 'claude-code', 'version': '1.0', 'model': 'claude-sonnet-4-5'},
     )
     assert any(r['id'] == n1['id'] for r in recalled.get('results', []))
@@ -200,7 +200,7 @@ def test_cross_agent_changes_since_recall_impressions_and_fail_closed(pg_exp_sch
         'SELECT item_uid, channel, agent_client, model FROM retrieval_impressions WHERE owner_id = %s',
         ('owner-alpha',),
     ).fetchall()
-    assert any(row[0] == n1['id'] and row[1] == 'mcp' and row[2] == 'claude' for row in imps)
+    assert any(row[0] == n1['id'] and row[1] == 'prompt-submit' and row[2] == 'claude' for row in imps)
 
     # Fail closed when PG becomes unreachable (no SQLite fallback)
     monkeypatch.setenv(
@@ -209,7 +209,7 @@ def test_cross_agent_changes_since_recall_impressions_and_fail_closed(pg_exp_sch
     )
     err_changes = _rpc_call(server, 'experience_changes_since', {'cursor': 0})
     assert err_changes['error'] == 'pg_experience_unavailable'
-    err_recall = _rpc_call(server, 'experience_recall', {'project': 'evolvmem', 'query': 'search_path'})
+    err_recall = _rpc_call(server, 'experience_recall', {'project': 'evolvmem', 'query': 'search_path', 'session_id': 'stage2-chat'})
     assert err_recall['error'] == 'pg_experience_unavailable'
 
 
