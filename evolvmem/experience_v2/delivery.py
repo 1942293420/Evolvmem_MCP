@@ -27,7 +27,7 @@ ACK_SPEC = {
 
 LIST_SPEC = {
     "name": "experience_delivery_list",
-    "description": "List confirmed experience deliveries in your own specified chat session.",
+    "description": "List confirmed experience deliveries and evidence-based usage results for your own chat.",
     "annotations": {"readOnlyHint": True},
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["session_id"],
                     "properties": {"session_id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -43,7 +43,9 @@ def list_deliveries(conn, recipient, args):
         raise ValueError("invalid_delivery_query")
     cursor = conn.execute(
         """SELECT id,item_uid,owner_id,session_id,channel,rank,score,match_types,project,
-                  delivered_at::text,delivery_evidence,delivery_id::text
+                  delivered_at::text,delivery_evidence,delivery_id::text,
+                  COALESCE(usage_result,'{"adoption":"unknown","outcome":"unknown","reason":"awaiting_analysis","evidence":[],"llm_calls":0}'::jsonb)
+                    || jsonb_build_object('check_status',outcome_check_status) AS usage_result
            FROM retrieval_impressions WHERE recipient_id=%s AND session_id=%s AND delivery_state='delivered'
            AND id<%s ORDER BY id DESC LIMIT 51""", (recipient,session,before))
     rows = cursor.fetchall()

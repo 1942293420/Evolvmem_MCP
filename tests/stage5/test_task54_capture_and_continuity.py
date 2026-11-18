@@ -149,6 +149,13 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
     assert r2["status"] == "archived" and r2["current"] is True and r2["archive_id"] >= 1
     assert capture.upload("jiangli", args2) == r2
 
+    from evolvmem.experience_v2.outcome_worker import ArchiveSource
+    outcome_source = ArchiveSource(capture)
+    own_head = outcome_source.head("jiangli", sess_codex)
+    assert own_head[:4] == (r2["archive_id"], dev_id, "codex-jsonl", sha_codex)
+    assert outcome_source.read(own_head[4]) == raw_codex
+
+
     with cfg.connect(cfg.history_migration_db) as conn:
         arch_meta = conn.execute("SELECT device_id, cas_blob_sha256 FROM em_runtime.session_archives WHERE id=%s", (r2["archive_id"],)).fetchone()
         assert arch_meta == (dev_id, sha_codex)

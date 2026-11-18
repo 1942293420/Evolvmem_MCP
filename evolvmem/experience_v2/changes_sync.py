@@ -9,6 +9,8 @@ from typing import Any
 
 import psycopg
 
+from .outcome_rules import command_keys
+
 _CHANNEL_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
 _TERM_RE = re.compile(r'[A-Za-z0-9_.-]{2,}|[\u4e00-\u9fff]{1,2}')
 
@@ -240,10 +242,10 @@ def recall_pg_experiences(
         conn.execute(
             """INSERT INTO retrieval_impressions
                 (owner_id,item_uid,session_id,channel,rank,agent_client,model,delivery_id,recipient_id,
-                 project,score,match_types,delivery_state)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'offered')""",
+                 project,score,match_types,outcome_command_keys,delivery_state)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'offered')""",
             (note['owner_id'], note['id'], session_id, channel, len(selected), agent_client or '', model or '',
-             preview['delivery_id'], owner_id, project, note['score'], list(note['match_types'])),
+             preview['delivery_id'], owner_id, project, note['score'], list(note['match_types']), command_keys(preview['solution'])),
         )
     _budget(conn, until)
     conn.commit()

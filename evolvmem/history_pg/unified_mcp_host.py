@@ -490,7 +490,13 @@ def main() -> int:
         data_dir=raw.get("data_dir"),
     )
     server = lan_server.make_http_server(None, host=args.host, port=args.port, library_host=host, allow_legacy=False)
-    server.serve_forever()
+    from evolvmem.experience_v2.outcome_worker import start_worker
+    stop = start_worker(host._exp_settings, host.capture) if host.experience_config_path or os.getenv('EVOLVMEM_EXPERIENCE_PG_CONFIG') else None
+    try:
+        server.serve_forever()
+    finally:
+        if stop is not None:
+            stop.set()
     return 0
 
 

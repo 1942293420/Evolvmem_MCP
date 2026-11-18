@@ -1,0 +1,148 @@
+"""Reconcile confirmed deliveries with the recipient's own verified archive heads."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import logging
+import threading
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from evolvmem.history_pg.config import HistoryPgBusyError
+
+from evolvmem.lan_sharing import LanError
+from evolvmem.transcript_formats import CODEX_FORMAT, DSH_FORMAT
+from .outcome_rules import Exposure, attribute
+from .pg_experience_store import open_experience_conn
+
+LOG = logging.getLogger(__name__)
+
+
+class ArchiveSource:
+    def __init__(self, capture):
+        self.capture = capture
+
+    def head(self, recipient, session):
+        dbname = self.capture.config.resolve_user_history_db(recipient)
+        with self.capture.pool.connection(dbname, role_kind='reader') as db:
+            heads = db.execute("""
+                SELECT a.id,h.device_id,u.source_format,h.sha256,a.payload_path
+                FROM em_runtime.lan_session_heads h
+                JOIN em_runtime.lan_session_uploads u USING (device_id,session_id,sha256)
+                JOIN em_runtime.session_archives a ON a.id=u.archive_id
+                WHERE h.session_id=%s AND a.state='available'
+                AND u.received_bytes=u.total_bytes AND COALESCE(u.attribution_reason,'')!='subagent_session'
+                LIMIT 2
+                """, (session,)).fetchall()
+        if len(heads) > 1:
+            raise ArchiveIssue('ambiguous_archive_device')
+        return heads[0] if heads else None
+
+    def read(self, path):
+        return self.capture._read_existing_archive(path)
+
+
+class ArchiveIssue(ValueError):
+    pass
+
+
+def _rows(raw, fmt, session):
+    if fmt not in (CODEX_FORMAT, DSH_FORMAT) or not raw.endswith(b'\n'):
+        raise ArchiveIssue('unsupported_or_incomplete_archive')
+    identified = False
+    for line in io.BytesIO(raw):
+        row = json.loads(line) if line.strip() else None
+        if row is not None and not isinstance(row,dict):
+            raise ArchiveIssue('invalid_archive_record')
+        if row is not None and not identified:
+            if fmt == CODEX_FORMAT and row.get('type') == 'session_meta':
+                identified = (row.get('payload') or {}).get('id') == session
+            elif fmt == DSH_FORMAT and row.get('type') == 'session':
+                identified = row.get('id') == session and row.get('isSeeded') is False
+            if not identified:
+                raise ArchiveIssue('archive_session_mismatch')
+        yield row
+    if not identified:
+        raise ArchiveIssue('archive_session_mismatch')
+
+
+def _update_unavailable(db, tokens, reason):
+    unknown = dict(adoption='unknown',outcome='unknown',reason=reason,evidence=[],llm_calls=0)
+    # Keep verified evidence and its precise source revision if a later read fails.
+    db.execute("""UPDATE retrieval_impressions SET outcome_check_status=%s,
+            usage_result=CASE WHEN usage_result ? 'source' THEN usage_result ELSE %s END,
+            outcome_due=clock_timestamp()+interval '2 minutes'
+            WHERE delivery_id=ANY(%s::uuid[])""", (reason, Jsonb(unknown), tokens))
+
+
+def process_one(db, source):
+    candidate = db.execute("""SELECT recipient_id,session_id FROM retrieval_impressions
+        WHERE delivery_state='delivered' AND outcome_due<=now()
+        ORDER BY outcome_due,id LIMIT 1""").fetchone()
+    if not candidate:
+        return False
+    recipient, session = candidate
+    locked = db.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",
+                        ('usage:'+recipient+'\x1f'+session,)).fetchone()[0]
+    if not locked:
+        return False
+    records = db.execute("""SELECT delivery_id::text,item_uid,delivered_at,outcome_command_keys,usage_result
+        FROM retrieval_impressions WHERE recipient_id=%s AND session_id=%s
+        AND delivery_state='delivered' ORDER BY id""", (recipient,session)).fetchall()
+    exposures = [Exposure(t,n,at,tuple(keys)) for t,n,at,keys,_ in records]
+    tokens = [e.token for e in exposures]
+    try:
+        try:
+            head = source.head(recipient,session)
+        except (psycopg.Error,HistoryPgBusyError) as exc:
+            raise ArchiveIssue('archive_read_unavailable') from exc
+        if not head:
+            raise ArchiveIssue('archive_unavailable')
+        archive, device, fmt, digest, path = head
+        ref = dict(archive_id=archive, device_id=device, sha256=digest, format=fmt)
+        if any((record[-1] or {}).get('source') != ref for record in records):
+            raw = source.read(path)
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise ArchiveIssue('archive_hash_mismatch')
+            outcomes = attribute(_rows(raw,fmt,session),fmt,exposures)
+            with db.cursor() as cursor:
+                cursor.executemany("""UPDATE retrieval_impressions SET usage_result=%s
+                              WHERE delivery_id=%s AND delivery_state='delivered'""",
+                              [(Jsonb({**outcome,'source':ref}), token) for token,outcome in outcomes.items()])
+    except ArchiveIssue as exc:
+        _update_unavailable(db,tokens,str(exc))
+        return True
+    except (LanError,OSError,ValueError):
+        _update_unavailable(db,tokens,'archive_read_unavailable')
+        return True
+    # Late receipts, appended corrections and newer heads remain eligible. An
+    # unchanged head costs only a metadata read. Older sessions back off.
+    db.execute("""UPDATE retrieval_impressions SET outcome_check_status='checked',
+        outcome_due=clock_timestamp()+CASE
+            WHEN delivered_at < now()-interval '1 day' THEN interval '1 day'
+            WHEN delivered_at < now()-interval '1 hour' THEN interval '10 minutes'
+            ELSE interval '30 seconds' END WHERE delivery_id=ANY(%s::uuid[])""",(tokens,))
+    return True
+
+
+def start_worker(settings, capture):
+    stop = threading.Event()
+    source = ArchiveSource(capture)
+
+    def run():
+        while not stop.is_set():
+            try:
+                for _ in range(32):
+                    with open_experience_conn(settings()) as db:
+                        if not process_one(db,source):
+                            break
+                    if stop.is_set():
+                        break
+            except Exception as exc:
+                # Never log transcript contents, connection strings or raw tool output.
+                LOG.warning('Experience attribution retry (%s)',type(exc).__name__)
+            stop.wait(15)
+    threading.Thread(target=run,daemon=True,name='experience-usage-results').start()
+    return stop
