@@ -439,6 +439,11 @@ class PipelineScheduler:
                 continue
             proposals_cnt += 1
             uid = res['uid']
+            if res.get('replayed') and (res['state'] in ('accepted', 'merged', 'challenger', 'quarantined', 'rejected')
+                    or conn.execute("""SELECT 1 FROM proposal_decisions WHERE proposal_uid=%s AND
+                        (layer IN ('L3','L4') OR meta_json->>'held_for_category_review'='true') LIMIT 1""",
+                        (uid,)).fetchone()):
+                continue
             l0 = run_l0_gate(conn, uid, evidence_verifier=self._verifier, require_evidence=True)
             if l0['verdict'] != 'pass':
                 continue

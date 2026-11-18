@@ -8,6 +8,7 @@ from typing import Any, Callable, Literal
 import uuid
 
 from evolvmem.experience_v2.control.agent_identity import normalize_model_name
+from evolvmem.experience_v2.gate import category_policy
 from evolvmem.experience_v2.gate.rules import L0_LIMITS
 from evolvmem.experience_v2.interception_store import update_decision_meta
 from evolvmem.experience_v2.llm_meter import BudgetConfig, estimate_tokens, metered_llm
@@ -164,6 +165,10 @@ def assess_l3_shadow(
         conf = max(0.0, min(1.0, float(obj.get('confidence', 0.8))))
     except (TypeError, ValueError):
         conf = 0.8
+    score = obj.get('confidence')
+    valid_score = type(score) in (int, float) and 0 <= score <= 1
+    valid_judgment = valid_score and ((rel in ('none', 'novel', 'unrelated') and not target_id)
+                                      or (rel in RELATIONS and target_id in {c['id'] for c in candidates}))
     if rel in ('', 'none', 'novel', 'unrelated') or (rel not in RELATIONS and not target_id):
         return {
             'relation': None, 'target_note_id': None, 'incumbent': None, 'confidence': conf,
@@ -171,6 +176,7 @@ def assess_l3_shadow(
             'incumbent_scope': {}, 'challenger_scope': scope or {},
             'misbelief_problem': '', 'misbelief_solution': '', 'misbelief_reusable': '', 'misbelief_text': '',
             'candidates_checked': len(candidates), 'calls_used': 1, 'tokens_used': res.total_tokens,
+            'valid_judgment': valid_judgment,
         }
     if rel not in RELATIONS:
         rel = 'refines'
@@ -181,6 +187,7 @@ def assess_l3_shadow(
         'relation': rel,
         'target_note_id': target_id,
         'incumbent': valid_ids[target_id],
+        'valid_judgment': valid_judgment,
         'confidence': conf,
         'reason': _clip_single_line(obj.get('reason') or f'L3 判定为 {rel}', 200),
         'incumbent_scope': obj.get('incumbent_scope') if isinstance(obj.get('incumbent_scope'), dict) else {},
@@ -355,6 +362,20 @@ def run_l3_reconcile_gate(
 
     meta_l3 = {'relation': rel, 'candidates_checked': judgment.get('candidates_checked', 0), 'incumbent_scope': judgment.get('incumbent_scope') or {}, 'challenger_scope': judgment.get('challenger_scope') or {}, 'tokens_used': judgment.get('tokens_used', 0)}
     with conn.transaction():
+        if category_policy.enabled():
+            mode = category_policy.admission_mode(conn, row_data['owner_id'], row_data['source_track'],
+                                                 row_data['category'], proposal_uid)
+            incumbent = judgment.get('incumbent') or {}
+            protected = (row_data['pinned'] or row_data['importance'] >= 8
+                         or incumbent.get('pinned') or incumbent.get('importance', 0) >= 8)
+            safe_partial = rel is None and judgment['confidence'] >= 0.90
+            allow = ((mode == 'auto' or (mode == 'partial' and safe_partial))
+                     and not protected and judgment.get('valid_judgment', True))
+            gate_mode = 'auto' if allow else 'review'
+            if not allow and rel == 'duplicate':
+                meta_l3['held_for_category_review'] = True
+            if not judgment.get('valid_judgment', True):
+                verdict = 'review'
         conn.execute(
             """
             INSERT INTO proposal_decisions(
@@ -368,6 +389,10 @@ def run_l3_reconcile_gate(
             ),
         )
 
+        if verdict == 'review':
+            conn.execute("UPDATE experience_proposals SET state='review',updated_at=now() WHERE uid=%s", (proposal_uid,))
+            return dict(decision_id=decision_id, layer='L3', verdict='review', relation=None, new_note_id=None,
+                        tokens_used=judgment['tokens_used'])
         if rel is None:
             if gate_mode == 'auto':
                 new_note_id = _create_note_via_writer(
@@ -377,7 +402,7 @@ def run_l3_reconcile_gate(
                 conn.execute("UPDATE experience_proposals SET state = 'accepted', updated_at = now() WHERE uid = %s", (proposal_uid,))
             else:
                 conn.execute("UPDATE experience_proposals SET state = 'review', updated_at = now() WHERE uid = %s", (proposal_uid,))
-            return {'decision_id': decision_id, 'layer': 'L3', 'verdict': 'pass', 'relation': None, 'new_note_id': new_note_id}
+            return {'decision_id': decision_id, 'layer': 'L3', 'verdict': verdict, 'relation': None, 'new_note_id': new_note_id}
 
         inc = judgment['incumbent']
         inc_id = inc['id']

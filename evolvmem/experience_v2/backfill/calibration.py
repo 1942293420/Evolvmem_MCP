@@ -5,19 +5,10 @@ import json
 import os
 from typing import Any, Literal
 
+from evolvmem.experience_v2.gate.category_policy import qualifies, statistics
 from evolvmem.experience_v2.gate.review_inbox import ADMITTING_VERDICTS, VALID_TRACKS
 from evolvmem.experience_v2.pipeline.pilot import scrub_pilot_text
 from evolvmem.experience_v2.writer import CATEGORIES
-
-
-def _is_gate_user_agreed(gate_verdict: str | None, user_verdict: str) -> bool | None:
-    if gate_verdict is None:
-        return None
-    if gate_verdict in ('pass', 'review', 'merge'):
-        return user_verdict in ('accept', 'edit_accept')
-    if gate_verdict == 'reject':
-        return user_verdict == 'reject'
-    return None
 
 
 def get_track_precedents(
@@ -76,37 +67,11 @@ def compute_track_calibration(
     if source_track not in VALID_TRACKS or category not in CATEGORIES:
         raise ValueError('invalid_track_or_category')
 
-    rows = conn.execute(
-        """
-        SELECT r.gate_verdict, r.user_verdict
-        FROM review_decisions AS r
-        WHERE r.owner_id = %s
-          AND r.source_track = %s
-          AND r.category = %s
-        ORDER BY r.created_at DESC, r.review_id DESC
-        """,
-        (owner_id, source_track, category),
-    ).fetchall()
-
-    reviewed_total = len(rows)
-    evaluable: list[bool] = []
-    for gv, uv in rows:
-        agreed = _is_gate_user_agreed(gv, uv)
-        if agreed is not None:
-            evaluable.append(agreed)
-
-    evaluable_total = len(evaluable)
-    agreed_total = sum(1 for x in evaluable if x)
+    stats = statistics(conn, owner_id, source_track, category)
+    reviewed_total, evaluable_total, agreed_total = stats['reviewed'], stats['evaluable'], stats['agreed']
     agreement_rate = round(agreed_total / evaluable_total, 4) if evaluable_total else 0.0
-    rolling20 = evaluable[:20]
-    rolling20_rate = round(sum(1 for x in rolling20 if x) / len(rolling20), 4) if rolling20 else 0.0
-
-    if reviewed_total >= 50 and agreement_rate >= 0.90 and rolling20_rate >= 0.85:
-        recommended_mode: Literal['review', 'partial', 'auto'] = 'auto'
-    elif reviewed_total >= 20 and agreement_rate >= 0.80 and rolling20_rate >= 0.75:
-        recommended_mode = 'partial'
-    else:
-        recommended_mode = 'review'
+    rolling20_rate = round(stats['recent_agreed'] / min(20, evaluable_total), 4) if evaluable_total else 0.0
+    recommended_mode = next((m for m in ('auto', 'partial') if qualifies(m, stats)), 'review')
 
     precedents = get_track_precedents(
         conn, owner_id=owner_id, source_track=source_track, category=category, limit=precedent_limit,

@@ -52,7 +52,7 @@ def _track_agreement_stats(conn, owner_id: str) -> dict[str, dict[str, Any]]:
         evaluable = 0
         agreed = 0
         for g_verdict, u_verdict in rows:
-            if not g_verdict:
+            if g_verdict not in ('pass', 'merge', 'reject'):
                 continue
             evaluable += 1
             gate_admits = g_verdict in ('pass', 'merge')

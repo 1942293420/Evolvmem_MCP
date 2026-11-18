@@ -6,6 +6,7 @@ import math
 from typing import Any, Sequence
 import uuid
 
+from evolvmem.experience_v2.gate import category_policy
 from evolvmem.experience_v2.writer import ExperienceWriter, Op, TicketIssuer
 
 DEFAULT_DEDUPE_THRESHOLD = 0.88
@@ -60,7 +61,7 @@ def run_l1_dedupe(
     row = conn.execute(
         """
         SELECT owner_id, category, problem, solution, reusable_experience,
-               evidence_json, actor_id, agent_client, model, source_kind
+               evidence_json, actor_id, agent_client, model, source_kind, source_track, op, pinned, importance
         FROM experience_proposals
         WHERE uid = %s
         FOR UPDATE
@@ -71,14 +72,14 @@ def run_l1_dedupe(
         raise ValueError(f'proposal_not_found: {proposal_uid}')
 
     (owner_id, category, problem, solution, reusable,
-     evidence_raw, actor_id, agent_client, model, source_kind) = row
+     evidence_raw, actor_id, agent_client, model, source_kind, track, op, pinned, importance) = row
     evidence = evidence_raw if not isinstance(evidence_raw, str) else json.loads(evidence_raw)
     doc_text = f'{problem}\n{solution}\n{reusable}'
     vec_literal = to_unit_vec768_literal(_encode_text(embedder, doc_text))
 
     match = conn.execute(
         """
-        SELECT id, (1.0 - (embedding <=> %s::vector)) AS cosine_sim
+        SELECT id, (1.0 - (embedding <=> %s::vector)) AS cosine_sim, pinned, importance
         FROM experience_notes
         WHERE owner_id = %s
           AND category = %s
@@ -112,6 +113,16 @@ def run_l1_dedupe(
                 """,
                 (decision_id, proposal_uid, best_sim, detail[:200], best_id, l1_meta),
             )
+            if category_policy.enabled():
+                mode = category_policy.admission_mode(conn, owner_id, track, category, proposal_uid)
+                if (mode == 'review' or (mode == 'partial' and best_sim < 0.95) or op != 'add'
+                        or pinned or importance >= 8 or match[2] or match[3] >= 8):
+                    conn.execute("""UPDATE proposal_decisions SET meta_json=meta_json ||
+                        '{"held_for_category_review":true}'::jsonb WHERE decision_id=%s""", (decision_id,))
+                    conn.execute("UPDATE experience_proposals SET state='review',updated_at=now() WHERE uid=%s",
+                                 (proposal_uid,))
+                    return dict(decision_id=decision_id, layer='L1', verdict='merge', reason_code='duplicate',
+                                confidence=best_sim, target_note_id=best_id, detail=detail[:200], held_for_review=True)
             ticket = ticket_issuer.issue(
                 proposal_uid=proposal_uid,
                 decision_id=decision_id,

@@ -6,6 +6,7 @@ import json
 from typing import Any
 import uuid
 
+from evolvmem.experience_v2.gate import category_policy
 from evolvmem.experience_v2.gate.rules import REASON_CODES
 from evolvmem.experience_v2.writer import (
     CATEGORIES,
@@ -69,15 +70,16 @@ def _build_evidence_preview(evidence_json: Any) -> list[dict[str, str]]:
 def _latest_gate_decision(conn, proposal_uid: str) -> tuple[str | None, float | None, str | None]:
     row = conn.execute(
         """
-        SELECT verdict, confidence, reason_code
+        SELECT verdict, confidence, reason_code, layer
         FROM proposal_decisions
         WHERE proposal_uid = %s AND layer <> 'L4'
-        ORDER BY created_at DESC
+        ORDER BY CASE layer WHEN 'L3' THEN 5 WHEN 'L2b' THEN 4 WHEN 'L2a' THEN 3
+                            WHEN 'L1' THEN 2 ELSE 1 END DESC, created_at DESC, decision_id DESC
         LIMIT 1
         """,
         (proposal_uid,),
     ).fetchone()
-    if not row:
+    if not row or (row[0] == 'pass' and row[3] in ('L0', 'L1', 'L2a')):
         return None, None, None
     return row[0], (float(row[1]) if row[1] is not None else None), row[2]
 
@@ -239,7 +241,7 @@ class ReviewInboxService:
             'SELECT review_id FROM review_decisions WHERE proposal_uid = %s AND owner_id = %s LIMIT 1',
             (proposal_uid, owner_id),
         ).fetchone()
-        if existing:
+        if existing or row[17] not in ('pending', 'review', 'rejected', 'quarantined'):
             raise ReviewInboxError('proposal_already_reviewed', 409)
 
         (
@@ -253,13 +255,24 @@ class ReviewInboxService:
         decision_id: str | None = None
         applied_note: dict[str, Any] | None = None
 
+        merge = None
+        if gate_verdict == 'merge' and user_verdict == 'accept' and not edited_payload and prop_op == 'add':
+            merge = conn.execute("""SELECT target_note_id,layer FROM proposal_decisions
+                WHERE proposal_uid=%s AND verdict='merge' AND target_note_id IS NOT NULL
+                AND meta_json->>'held_for_category_review'='true'
+                ORDER BY created_at DESC, decision_id DESC LIMIT 1""", (proposal_uid,)).fetchone()
+
         if user_verdict in ADMITTING_VERDICTS:
             clean_target = str(target_uid).strip() if target_uid else ''
             if prop_op in ('update', 'retire') and not clean_target:
                 raise ReviewInboxError('missing_target_uid', 400)
 
             origin = _SOURCE_KIND_TO_ORIGIN.get(source_kind, 'agent')
-            if prop_op == 'retire':
+            if merge:
+                write_op = Op(action='merge_evidence', note_id=merge[0], owner_id=owner_id, actor_id=reviewer_id,
+                              request_id=f'review:{review_id}', origin=origin, evidence=evidence_json or [],
+                              agent_client=agent_client or '', model=model or '')
+            elif prop_op == 'retire':
                 write_op = Op(
                     action='retire',
                     note_id=clean_target,
@@ -325,7 +338,12 @@ class ReviewInboxService:
                 applied_note = write_res['experience']
             except ExperienceWriteError as exc:
                 raise ReviewInboxError(exc.code, exc.status) from None
-            new_state = 'accepted'
+            new_state = 'merged' if merge else 'accepted'
+            if merge:
+                conn.execute('UPDATE experience_proposals SET merged_into_uid=%s WHERE uid=%s', (merge[0], proposal_uid))
+                if merge[1] == 'L1':
+                    conn.execute("""INSERT INTO experience_relations(owner_id,from_uid,to_uid,relation,proposal_uid)
+                        VALUES (%s,%s,%s,'duplicate',%s)""", (owner_id, proposal_uid, merge[0], proposal_uid))
         else:
             new_state = 'rejected'
 
@@ -334,8 +352,8 @@ class ReviewInboxService:
             INSERT INTO review_decisions (
                 review_id, owner_id, reviewer_id, proposal_uid, category, source_track,
                 gate_verdict, gate_confidence, gate_reason,
-                user_verdict, user_reason, note, edited_payload, decision_id
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                user_verdict, user_reason, note, edited_payload, decision_id, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, clock_timestamp())
             """,
             (
                 review_id, owner_id, reviewer_id, proposal_uid, category, source_track,
@@ -349,6 +367,8 @@ class ReviewInboxService:
             'UPDATE experience_proposals SET state = %s, updated_at = now() WHERE uid = %s',
             (new_state, proposal_uid),
         )
+        if category_policy.enabled():
+            category_policy.evaluate_group(conn, owner_id, source_track, category)
         return {
             'ok': True,
             'review_id': review_id,
@@ -356,9 +376,9 @@ class ReviewInboxService:
             'state': new_state,
             'note': applied_note,
             'gate_agreement': (
-                None if gate_verdict is None
+                None if gate_verdict not in ('pass', 'merge', 'reject')
                 else (
-                    (gate_verdict == 'pass' and user_verdict in ADMITTING_VERDICTS)
+                    (gate_verdict in ('pass', 'merge') and user_verdict in ADMITTING_VERDICTS)
                     or (gate_verdict == 'reject' and user_verdict == 'reject')
                 )
             ),
@@ -404,6 +424,14 @@ class ReviewInboxService:
             raise ReviewInboxError('invalid_proposal_uids', 400)
         if user_verdict == 'edit_accept':
             raise ReviewInboxError('batch_edit_not_supported', 400)
+        if category_policy.enabled():
+            ordered = conn.execute("""SELECT uid FROM experience_proposals WHERE owner_id=%s AND uid=ANY(%s)
+                ORDER BY source_track, category, uid FOR UPDATE""", (owner_id, proposal_uids)).fetchall()
+            if len(ordered) != len(proposal_uids):
+                raise ReviewInboxError('invalid_or_missing_proposal', 409)
+            ordered_uids = [r[0] for r in ordered]
+        else:
+            ordered_uids = proposal_uids
         results = [
             self._apply_one(
                 conn,
@@ -414,7 +442,9 @@ class ReviewInboxService:
                 user_reason=user_reason,
                 note=note,
             )
-            for uid in proposal_uids
+            for uid in ordered_uids
         ]
+        by_uid = {r['proposal_uid']: r for r in results}
+        results = [by_uid[uid] for uid in proposal_uids]
         conn.commit()
         return {'ok': True, 'processed': len(results), 'results': results}

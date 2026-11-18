@@ -36,6 +36,41 @@
       (E.session ? '<details class="panel overview-help"><summary>登录与知识库访问</summary><p>通过飞书登录总控台，沿用内部账号绑定与权限，打开获授权的知识库。退出或权限失效后隐藏资料；同一用户重新登录后回到当前页面。</p></details>' : '');
   };
 
+  const gateModes = { review: '人工审核', partial: '部分自动', auto: '自动处理' };
+  const gateTracks = { live: '新会话', backfill: '历史回填' };
+  function agreement(agreed, count) {
+    return count ? agreed + '/' + count + '（' + (agreed / count * 100).toFixed(1).replace(/\.0$/, '') + '%）' : '暂无可比样本';
+  }
+  function categoryGates(data) {
+    const start = '<section class="panel" aria-label="按类别自动晋升与回退"><h2>按类别自动晋升与回退</h2>';
+    if (!data) return start + '<p>尚未取得校准记录。</p></section>';
+    if (!data.enabled) return start + '<p>当前使用固定入库策略。</p></section>';
+    const time = stamp => esc(E.formatHistoryTime(stamp));
+    const reasons = { threshold_met: '人工样本与一致率达标', rolling_decline: '最近 20 条一致率跌破门槛', cumulative_decline: '累计样本或一致率低于门槛' };
+    const warning = data.events.find(e => e.to_mode === 'review');
+    const levels = data.thresholds;
+    const stamps = data.groups.map(g => g.evaluated_at).filter(Boolean).sort();
+    return start + '<p>审阅箱每提交一次人工决定，就重新计算该组。后台每五分钟复核一次。</p>' +
+      (stamps.length ? '<p class="muted">最近评估于 ' + time(stamps[stamps.length - 1]) + '（北京时间）</p>' : '') +
+      (warning ? '<div class="banner banner-warn" role="status">最近回退提醒 · ' + time(warning.created_at) + ' · ' +
+        esc(gateTracks[warning.source_track]) + ' / ' + esc(warning.category) + ' 已退回人工审核。' +
+        esc(reasons[warning.reason]) + '，当时最近 20 条一致 ' + agreement(warning.recent_agreed, Math.min(20, warning.evaluable)) + '。</div>' : '') +
+      '<div class="table-wrap"><table><thead><tr><th>来源</th><th>经验类别</th><th>当前档位</th><th>人工已审</th><th>累计一致 / 可比</th><th>最近 20 条</th></tr></thead><tbody>' +
+      data.groups.map(g => '<tr><td>' + esc(gateTracks[g.source_track]) + '</td><td>' + esc(g.category) + '</td><td><strong>' + esc(gateModes[g.mode]) +
+        '</strong></td><td>' + (g.evaluated_at ? esc(g.reviewed) : '待首次评估') + '</td><td>' + agreement(g.agreed, g.evaluable) +
+        '</td><td>' + agreement(g.recent_agreed, Math.min(20, g.evaluable)) + '</td></tr>').join('') + '</tbody></table></div>' +
+      '<details><summary>档位与计算规则</summary><p>部分自动至少需要 ' + levels.partial[0] + ' 条可比人工样本，累计一致率达到 ' + levels.partial[1] +
+        '%、最近 20 条达到 ' + levels.partial[2] + '%。自动处理至少需要 ' + levels.auto[0] + ' 条，对应门槛为 ' + levels.auto[1] +
+        '% 和 ' + levels.auto[2] + '%。每次最多升一档，跌破当前门槛即退回人工审核。</p>' +
+      '<p>部分自动可放行高置信的独立新经验或合并高度相似的重复证据。自动处理继续执行已有门禁。两个自动档均保留约十分之一的候选供人工抽查，置顶或高重要性的候选继续人工审阅。</p>' +
+      '<p>只比较明确的系统建议与你的人工决定。仅打开候选、系统自行放行或缺少明确建议，都不增加可比样本。</p></details>' +
+      (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">前往审阅箱</button>' : '') +
+      '<h3>档位变更记录</h3>' + (data.events.length ? '<ul>' + data.events.map(e =>
+        '<li>' + time(e.created_at) + ' · ' + esc(gateTracks[e.source_track]) + ' / ' + esc(e.category) + ' · ' +
+        esc(gateModes[e.from_mode]) + ' → ' + esc(gateModes[e.to_mode]) + ' · ' + esc(reasons[e.reason]) + '</li>').join('') + '</ul>' :
+        '<p class="muted">尚无档位变更记录。</p>') + '</section>';
+  }
+
   E.views.evolution = function () {
     if (!E.isProduction()) return preview.evolution();
     const s = E.state, tabs = [['metrics', '进化指标'], ['habits', '个人习惯'], ['handbook', '常驻手册'], ['errsig', '报错避坑']];
@@ -45,15 +80,14 @@
     if (s.evoSubtab === 'handbook') return html + E.unavailablePanel('常驻手册', '尚未生成手册草稿或发布差异。确认发布能力接通前，不会改写 AGENTS.md 或 CLAUDE.md。') + E.plannedButton('生成与发布手册');
     if (s.evoSubtab === 'errsig') return html + E.unavailablePanel('工具报错即时避坑', '工具事件监听、报错签名匹配及实际推送尚未接入。') + E.plannedButton('运行报错匹配');
     return html + '<section class="panel"><h2>经验采用情况</h2><p>每次交付单独记录采用情况和效果。点击经验标题可查看原文。</p>' +
-      '<button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看曝光与采用记录</button></section>' +
+      '<button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看曝光与采用记录</button></section>' + categoryGates(s.liveEvolution?.category_gates) +
       '<section class="panel"><div class="panel-head"><h2>双轨效果指标</h2><span class="badge">待开发</span></div>' +
       '<div class="table-wrap"><table><thead><tr><th>指标</th><th>新会话</th><th>历史回填</th></tr></thead><tbody>' +
-      ['重复纠正率', '重复踩坑率', '注入有效使用率', '可归因的单条入库成本', '自动化校准一致率'].map(function (label) {
+      ['重复纠正率', '重复踩坑率', '注入有效使用率', '可归因的单条入库成本'].map(function (label) {
         return '<tr><td>' + label + '</td><td>尚未接入</td><td>尚未接入</td></tr>';
       }).join('') + '</tbody></table></div></section>' +
       '<section class="panel"><h2>置信度与休眠</h2><p>后台每五分钟核对一次。同一条经验在同一用户的同一会话最多计一次可信效果。至少有三个会话可计分、稳定度低于 45% 时，系统暂停主动推荐。置顶经验保留主动推荐。</p>' +
-      (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="view-dormant">查看休眠经验</button>' : '') + '</section>' +
-      E.unavailablePanel('自动晋升', '按类别自动切换仍待接入。') + E.plannedButton('调整自动化策略');
+      (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="view-dormant">查看休眠经验</button>' : '') + '</section>';
   };
 
   E.views.skills = function () {

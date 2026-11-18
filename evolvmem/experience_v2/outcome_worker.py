@@ -138,6 +138,8 @@ def start_worker(settings, capture):
     def run():
         first_sweep = True
         next_confidence = 0.0
+        next_calibration = 0.0
+        from .gate import category_policy
         while not stop.is_set():
             try:
                 for _ in range(32):
@@ -161,6 +163,15 @@ def start_worker(settings, capture):
                 except Exception as exc:
                     LOG.warning('Experience confidence retry (%s)',type(exc).__name__)
                     next_confidence = time.monotonic() + 30
+            if category_policy.enabled() and not stop.is_set() and time.monotonic() >= next_calibration:
+                try:
+                    checked, changed = category_policy.refresh_library(settings(), stop)
+                    if next_calibration == 0 or changed:
+                        print(f'Category gate sweep completed: groups={checked} changes={changed}', file=sys.stderr, flush=True)
+                    next_calibration = time.monotonic() + 300
+                except Exception as exc:
+                    LOG.warning('Category gate calibration retry (%s)', type(exc).__name__)
+                    next_calibration = time.monotonic() + 30
             stop.wait(15)
     threading.Thread(target=run,daemon=True,name='experience-usage-results').start()
     return stop

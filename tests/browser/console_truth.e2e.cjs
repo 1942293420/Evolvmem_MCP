@@ -33,7 +33,14 @@ function api(url) {
   if (url.pathname.endsWith('/experiences/test-delivery-note/trace')) return {ok:true, note:{
     id:'test-delivery-note', problem:'如何核对运单？', solution:'先核对订单。再核对运单。', reusable_experience:'逐笔比对原始单号。', category:'业务经验', revision:2}};
   if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
-  if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, skills_catalog: mode === 'restricted' ? { restricted: true, skills: [] } : { rows: [{ id: 'real-skill', name: 'actual-catalog-entry', description: '真实目录说明', file_count: 3, source: 'fixture' }] } };
+  if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, category_gates: {
+    enabled: true, thresholds: {partial:[20,80,75], auto:[50,90,85]},
+    groups: ['live','backfill'].flatMap(source_track => ['前端经验','业务经验','系统环境经验'].map(category => ({
+      source_track, category, mode: 'review', reviewed: source_track==='live' && category==='业务经验'?54:0,
+      evaluable: source_track==='live' && category==='业务经验'?54:0, agreed: source_track==='live' && category==='业务经验'?50:0,
+      recent_agreed: source_track==='live' && category==='业务经验'?16:0, evaluated_at:'2026-11-17T04:00:00Z'}))),
+    events:[{source_track:'live',category:'业务经验',from_mode:'auto',to_mode:'review',reason:'rolling_decline',evaluable:54,agreed:50,recent_agreed:16,created_at:'2026-11-17T04:00:00Z'}]
+  }, skills_catalog: mode === 'restricted' ? { restricted: true, skills: [] } : { rows: [{ id: 'real-skill', name: 'actual-catalog-entry', description: '真实目录说明', file_count: 3, source: 'fixture' }] } };
   if (url.pathname.endsWith('/pipeline')) return { ok: true, circuits: [], segments: [], llm_usage: [], backfill_cursors: [], backfill_job_stats: [], legacy_cleanups: [] };
   if (url.pathname.endsWith('/control')) return { ok: true, users: [], grants: [], model_reputation: [] };
   if (url.pathname.endsWith('/history')) return { ok: true, projects: [], items: [], blocks: [] };
@@ -88,6 +95,15 @@ const server = http.createServer(async (req, res) => {
       assert.doesNotMatch(text, /68\.5%|87\.5%|6\.2%|74\/74|2\/2|全量在线|在线健康/);
     }
     await page.locator('[data-act="goto-tab"][data-route="evolution"]').first().click();
+    const gates = page.getByRole('region', {name:'按类别自动晋升与回退'});
+    await gates.getByText('最近回退提醒', {exact:false}).waitFor();
+    assert.equal(await gates.locator('tbody tr').count(), 6);
+    assert.match(await gates.locator('tbody tr').nth(1).innerText(), /50\/54/);
+    assert.match(await gates.getByRole('status').innerText(), /16\/20/);
+    await gates.getByText('档位与计算规则', {exact:true}).click();
+    await gates.getByText('部分自动至少需要 20 条', {exact:false}).waitFor();
+    await gates.screenshot({path:path.join(output, '09-category-gates.png'),animations:'disabled'});
+    checks.push('six real calibration groups, thresholds, dated rollback and review entry');
     await page.getByRole('button',{name:'查看休眠经验'}).click({timeout:3500});
     await page.getByText('可信成功 0 次，失败 3 次',{exact:false}).waitFor();
     await page.getByRole('button',{name:'唤醒经验'}).click();
