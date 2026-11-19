@@ -1,4 +1,4 @@
-/* EvolvMem Web Console v2 — M3 Non-Write Interception Ledger (8-Layer Funnel + L1/L2/L3 + Rescue) */
+/* EvolvMem Web Console v2 — M3 Non-Write Interception Ledger (10-Layer Funnel + L1/L2/L3 + Rescue) */
 (function (root) {
   const E = (root.EvolvMemV2 = root.EvolvMemV2 || {});
   const esc = E.esc;
@@ -6,8 +6,8 @@
   E.renderL2BlindComparison = function (opts) {
     const o = opts || {};
     const chain = o.chain || [];
-    const l2aStep = E.reviewGates.lastStep(chain, d => d.layer === "L2a");
-    const l2bStep = E.reviewGates.lastStep(chain, d => d.layer === "L2b");
+    const l2aStep = E.reviewGates.lastStep(chain, function (d) { return d.layer === "L2a"; });
+    const l2bStep = E.reviewGates.lastStep(chain, function (d) { return d.layer === "L2b"; });
     const hitStep = o.finalLayer === "L2a" ? l2aStep : l2bStep;
     const mHit = (hitStep && hitStep.meta) || {};
     const mA = (l2aStep && l2aStep.meta) || {};
@@ -48,16 +48,16 @@
         </div>
         <div style="white-space:pre-wrap;color:var(--ink)">${esc(onlyPred)}</div>`;
     } else {
-      leftBody = `<div class="muted" style="font-size:13px">该历史条目未记录模型原始盲猜文本（仅保留下方评审结论）</div>`;
+      leftBody = `<div class="muted" style="font-size:13px">该历史条目未记录模型原始盲猜文本</div>`;
     }
 
     const layerTag = o.finalLayer || (l2bStep ? "L2b" : "L2a");
     const verdictStrip = o.isRejected
-      ? `<div class="callout-box" style="border-left-color:var(--danger);background:var(--danger-soft)">
+      ? `<div class="callout-box" style="border-color:var(--danger-border);border-left-color:var(--danger);background:var(--danger-soft)">
           <div style="font-weight:700;color:var(--danger);margin-bottom:4px">④ ${esc(layerTag)} 本轮建议不入库${esc(score)}</div>
           <div>${esc(rationale || E.reviewGates.reasonName(o.reasonCode) || "未记录具体原因。")}</div>
         </div>`
-      : `<div class="callout-box" style="border-left-color:var(--ok);background:var(--ok-soft)">
+      : `<div class="callout-box" style="border-color:var(--ok-border);border-left-color:var(--ok);background:var(--ok-soft)">
           <div style="font-weight:700;margin-bottom:4px">④ ${esc(layerTag)} 本轮结果 · ${esc(hitStep && hitStep.verdict === "pass" ? "通过" : "转交后续判断")}${esc(score)}</div>
           <div>${esc(rationale || "未记录具体原因。")}</div>
         </div>`;
@@ -65,24 +65,21 @@
     return `
       <div class="prose-section"><h3>L2 盲测对照诊断（${esc(layerTag)} · ${esc(o.reasonCode || "-")}）</h3></div>
       <div class="compare-card" style="background:var(--surface-solid)">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <h4>① 盲测输入题面</h4>
-          <span class="muted" style="font-size:12px">已遮蔽候选解法与误区，仅向模型提供范围与问题</span>
-        </div>
+        <h4>① 盲测输入题面</h4>
         <div style="white-space:pre-wrap;color:var(--ink-secondary)">${esc(blindPrompt)}</div>
       </div>
       <div class="grid-2">
         <div class="compare-card" style="border-color:var(--warn-border)">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
-            <h4>② 模型无经验盲猜输出 · 裸测基线</h4>
+            <h4>② 模型无经验盲猜输出</h4>
             <span class="badge badge-warn">无记忆裸测</span>
           </div>
           ${leftBody}
         </div>
         <div class="compare-card" style="border-color:var(--brand-border)">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
-            <h4>③ 会话提炼候选经验 · 本次提议</h4>
-            <span class="badge badge-brand">实战提炼候选 · ${esc(o.proposerModel || "-")}</span>
+            <h4>③ 会话提炼候选经验</h4>
+            <span class="badge badge-brand">${esc(o.proposerModel || "-")}</span>
           </div>
           <div><strong>候选解法：</strong><div style="white-space:pre-wrap;color:var(--ink);margin-top:2px">${esc(o.solution || "-")}</div></div>
           ${o.misbelief ? `<div style="padding-top:6px;border-top:1px dashed var(--line)"><strong style="color:var(--warn)">纠正误区：</strong><span class="secondary">${esc(o.misbelief)}</span></div>` : ""}
@@ -125,7 +122,7 @@
         </div>
         <div class="grid-2">
           <div class="compare-card">
-            <h4>新候选经验问题与解法</h4>
+            <h4>新候选经验</h4>
             <b>${esc(it.problem)}</b>
             <div class="secondary">${esc(it.solution)}</div>
           </div>
@@ -142,7 +139,7 @@
       const lim = meta.limits || { problem: 120, solution: 240, reusable_experience: 120 };
       const evCnt = meta.evidence_count != null ? meta.evidence_count : (it.evidence ? it.evidence.length : 0);
       return `
-        <div class="prose-section"><h3>L0 硬规则与字段边界检查 (${esc(it.reason_code)})</h3></div>
+        <div class="prose-section"><h3>L0 规则与字段边界检查 (${esc(it.reason_code)})</h3></div>
         <div class="check-grid">
           <div class="check-item"><span>problem 字数</span><b>${fl.problem} / ${lim.problem} 字</b></div>
           <div class="check-item"><span>solution 字数</span><b>${fl.solution} / ${lim.solution} 字</b></div>
@@ -161,25 +158,24 @@
       const pct = cur == null || req == null || req <= 0 ? null : Math.min(100, Math.max(0, Math.round((cur / req) * 100)));
       return `
         <div class="prose-section">
-          <h3>L3 关系调和与 Challenger 试用观察进度（关系：${esc(tr.relation || it.reason_code)}）</h3>
+          <h3>L3 关系调和与试用观察进度（${esc(tr.relation || it.reason_code)}）</h3>
           ${pct == null ? '<p class="muted">试用进度无法计算：计数未返回或要求次数非正数。</p>' : `<div class="sim-meter"><i style="width:${pct}%;background:var(--brand)"></i></div>`}
           <div class="muted" style="font-size:13px">试用成功 ${cur == null ? "未返回" : cur} / ${req == null ? "未返回" : req} 次 · 失败 ${failures == null ? "未返回" : failures} 次</div>
         </div>
-        ${tgt.problem ? `<div class="callout-box"><b>被对照旧经验 (${esc(tgt.id)})：</b>${esc(tgt.problem)}</div>` : ""}`;
+        ${tgt.problem ? `<div class="callout-box"><b>被对照旧经验：</b>${esc(tgt.problem)}</div>` : ""}`;
     }
 
     if (it.layer === "Extract" || it.layer === "Quota" || it.layer === "Moments") {
       return `
-        <div class="callout-box" style="border-left-color:var(--warn)">
-          <div style="font-weight:700;margin-bottom:4px">${esc(it.layer)} 前置拦截明细 · ${esc(it.reason_code)}</div>
+        <div class="callout-box" style="border-color:var(--warn-border);border-left-color:var(--warn);background:var(--warn-soft)">
+          <div style="font-weight:700;margin-bottom:4px">${esc(it.layer)} 前置拦截 · ${esc(it.reason_code)}</div>
           <div class="secondary">${esc(diag.moment_summary || it.detail)}</div>
-          ${it.session_id ? `<div class="muted mono" style="font-size:12px;margin-top:4px">session=${esc(it.session_id)} · model=${esc(it.model)}</div>` : ""}
         </div>`;
     }
 
     const rev = diag.review || {};
     return `
-      <div class="callout-box" style="border-left-color:var(--danger)">
+      <div class="callout-box" style="border-color:var(--danger-border);border-left-color:var(--danger);background:var(--danger-soft)">
         <div style="font-weight:700;margin-bottom:4px">${esc(it.layer)} 处理结论 · ${esc(it.reason_code)}</div>
         <div>${esc(rev.note || it.detail)}</div>
       </div>`;
@@ -191,7 +187,7 @@
     if (!w) {
       return `
         ${E.renderExpSubtabs("interceptions")}
-        <div class="banner banner-danger">🔒 为保护私有提炼过程、被拒草稿与模型调试日志，仅知识库本人可查看「未写入 / 门控拦截追踪」明细；他人只读视角仅限浏览已公开发布且处于 Active 状态的正式经验。</div>`;
+        <div class="banner banner-danger">仅知识库本人可查看「未写入 / 门控拦截」明细。</div>`;
     }
 
     const f = s.intFilters;
@@ -214,55 +210,59 @@
     if (sel) s.selectedIntId = sel.id;
 
     const totalNonStage4 = Object.keys(layerCounts).filter(function (k) { return k !== "Stage4"; }).reduce(function (a, k) { return a + (layerCounts[k] || 0); }, 0);
+    const maxNonStage4 = Math.max(1, totalNonStage4 || allItems.length);
+    const catBadge = E.catBadge || function (cat) { return `<span class="badge">${esc(cat)}</span>`; };
 
     return `
       ${E.renderExpSubtabs("interceptions")}
 
-      <section class="panel" style="padding:16px 18px;gap:12px">
+      <section class="panel funnel-panel" style="padding:12px 15px;gap:10px">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-          <div>
-            <strong>全链路未写入拦截漏斗（点击任意层级即刻定位是被哪一层拦下）</strong>
-            <div class="muted" style="font-size:13px">覆盖 Moments 0-LLM 初筛 → Extract → Quota → L0 → L1 → L2a → L2b → L3 → L4 → Stage 4</div>
+          <strong style="font-size:13.5px">拦截漏斗</strong>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span class="badge">拦截 ${totalNonStage4 || allItems.length} 条</span>
+            <span class="badge badge-ok">已救回 ${funnel.rescued_total || 0} 条</span>
           </div>
-          <span class="badge badge-ok">累计已人工救回 ${funnel.rescued_total || 0} 条</span>
         </div>
         <div class="funnel-pills">
           ${E.LAYER_META.map(function (lm) {
             const cnt = lm.key === "all" ? (totalNonStage4 || allItems.length) : (layerCounts[lm.key] != null ? layerCounts[lm.key] : 0);
+            const pct = lm.key === "all" ? 100 : lm.key === "Stage4" ? (cnt ? 100 : 0) : Math.min(100, Math.round((cnt / maxNonStage4) * 100));
             return `<button type="button" class="funnel-pill ${f.layer === lm.key ? "active" : ""}" data-act="int-layer" data-val="${esc(lm.key)}" title="${esc(lm.desc)}">
-              <span>${esc(lm.label)}</span><strong>${cnt}</strong>
+              <span class="funnel-pill-top"><span>${esc(lm.label)}</span><strong>${cnt}</strong></span>
+              <span class="funnel-pill-bar"><i style="width:${pct}%"></i></span>
             </button>`;
           }).join("")}
         </div>
         <div class="filter-bar">
-          <select id="int-f-track">
-            <option value="all" ${f.track === "all" ? "selected" : ""}>全部轨道 (live + backfill)</option>
-            <option value="live" ${f.track === "live" ? "selected" : ""}>仅新会话实时 (live)</option>
-            <option value="backfill" ${f.track === "backfill" ? "selected" : ""}>仅旧聊天回填 (backfill)</option>
+          <select id="int-f-track" aria-label="轨道筛选" style="min-height:34px;height:34px;padding:4px 10px;font-size:13px">
+            <option value="all" ${f.track === "all" ? "selected" : ""}>全部轨道</option>
+            <option value="live" ${f.track === "live" ? "selected" : ""}>新会话实时</option>
+            <option value="backfill" ${f.track === "backfill" ? "selected" : ""}>旧聊天回填</option>
           </select>
-          <select id="int-f-cat">
+          <select id="int-f-cat" aria-label="分类筛选" style="min-height:34px;height:34px;padding:4px 10px;font-size:13px">
             <option value="all" ${f.category === "all" ? "selected" : ""}>全部分类</option>
             <option value="系统环境经验" ${f.category === "系统环境经验" ? "selected" : ""}>系统环境经验</option>
             <option value="业务经验" ${f.category === "业务经验" ? "selected" : ""}>业务经验</option>
             <option value="前端经验" ${f.category === "前端经验" ? "selected" : ""}>前端经验</option>
             <option value="数据经验" ${f.category === "数据经验" ? "selected" : ""}>数据经验</option>
           </select>
-          <input type="search" id="int-f-q" value="${esc(f.q)}" placeholder="搜索未入库候选问题、拦截原因或会话 ID…" style="flex:1;min-width:220px" />
-          <span class="badge">当前命中 ${visible.length} 条</span>
+          <input type="search" id="int-f-q" value="${esc(f.q)}" placeholder="搜索被拦截问题或原因…" style="flex:1;min-width:200px;min-height:34px;height:34px;padding:4px 10px;font-size:13px" />
+          <span class="badge">${visible.length} 条</span>
         </div>
       </section>
 
       <div class="split-workspace">
         <div class="list-panel">
-          <div class="list-head"><strong>被拦截 / 未写入清单 (${visible.length})</strong><span class="muted" style="font-size:12.5px">极简 L1 摘要队列</span></div>
-          <div class="list-scroll">
-            ${visible.length === 0 ? `<div style="padding:28px" class="muted">当前过滤层级下暂无拦截记录。</div>` : visible.map(function (it) {
+          <div class="list-head"><strong>拦截明细 (${visible.length})</strong></div>
+          <div id="split-list-scroll" class="list-scroll">
+            ${visible.length === 0 ? `<div style="padding:28px" class="muted">当前过滤条件下暂无拦截记录。</div>` : visible.map(function (it) {
               const cls = it.rescued_note_id ? "badge-ok" : (it.layer === "L1" || it.layer === "L3" ? "badge-brand" : "badge-danger");
               return `<button type="button" class="list-entry ${sel && sel.id === it.id ? "active" : ""}" data-act="select-int" data-id="${esc(it.id)}">
                 <div class="list-entry-meta">
-                  <span style="display:flex;gap:6px;align-items:center">
-                    <span class="badge ${cls}">${esc(it.layer)} 拦截</span>
-                    <span class="badge">${esc(it.category)}</span>
+                  <span style="display:flex;gap:5px;align-items:center">
+                    <span class="badge ${cls}">${esc(it.layer)}</span>
+                    ${it.category ? catBadge(it.category) : ""}
                   </span>
                   <span>${esc(it.track === "backfill" ? "回填" : "实时")} · ${esc(it.created_at || "")}</span>
                 </div>
@@ -272,37 +272,36 @@
           </div>
         </div>
 
-        <section class="detail-panel" aria-label="L2 拦截原因与救回工作台">
-          ${!sel ? `<p class="muted">请从左侧队列选择一条未写入记录查看具体拦截层级与原因。</p>` : `
-            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <section id="split-detail-panel" class="detail-panel" aria-label="拦截原因与救回工作台">
+          ${!sel ? `<p class="muted">请从左侧队列选择一条未写入记录查看拦截原因。</p>` : `
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding-bottom:12px;border-bottom:1px solid var(--line)">
               <div class="tag-row">
-                <span class="badge ${sel.rescued_note_id ? "badge-ok" : "badge-danger"}">拦截层：${esc(sel.layer)}</span>
-                <span class="badge">${esc(sel.reason_code)}</span>
-                <span class="badge">${esc(sel.category)}</span>
-                ${sel.rescued_note_id ? `<span class="badge badge-ok">✅ 已人工救回入库 (${esc(sel.rescued_note_id)})</span>` : ""}
+                <span class="badge ${sel.rescued_note_id ? "badge-ok" : "badge-danger"}">${esc(sel.layer)} 拦截</span>
+                <span class="badge mono">${esc(sel.reason_code)}</span>
+                ${sel.category ? catBadge(sel.category) : ""}
+                ${sel.rescued_note_id ? `<span class="badge badge-ok">已人工救回</span>` : ""}
               </div>
-              ${sel.rescuable && !sel.rescued_note_id ? `<button type="button" class="btn btn-primary btn-sm" data-act="rescue-open" data-id="${esc(sel.id)}">🛠 人工救回入库 (签发 Ticket)</button>` : ""}
+              ${sel.rescuable && !sel.rescued_note_id ? `<button type="button" class="btn btn-primary btn-sm" data-act="rescue-open" data-id="${esc(sel.id)}">人工救回入库</button>` : ""}
             </div>
 
             <div class="prose-section">
-              <h3>核心问题与拦截原因说明</h3>
+              <h3>核心问题</h3>
               <h2 class="prose-lead">${esc(sel.problem || sel.title)}</h2>
-              ${sel.layer === "L2a" || sel.layer === "L2b" ? "" : `<p class="secondary" style="margin:8px 0 0">${esc(sel.detail)}</p>`}
+              ${sel.layer === "L2a" || sel.layer === "L2b" ? "" : `<p class="secondary" style="margin:6px 0 0">${esc(sel.detail)}</p>`}
             </div>
 
             ${renderL2LayerDiagnostic(sel)}
 
             ${sel.reusable_experience ? `
               <div class="callout-box">
-                <div style="font-size:12.5px;font-weight:700;color:var(--brand);margin-bottom:4px">候选提炼可复用原则</div>
+                <div style="font-size:12px;font-weight:700;color:var(--brand);margin-bottom:4px">候选可复用原则</div>
                 <div>${esc(sel.reusable_experience)}</div>
               </div>` : ""}
 
             <div class="l3-bar">
-              <span class="muted" style="font-size:13px">完整 L0–L4 闸门步骤条、LLM Token 成本与原文证据在三级抽屉查看</span>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
-                ${sel.evidence && sel.evidence.length ? `<button type="button" class="btn btn-sm" data-act="open-int-evidence" data-id="${esc(sel.id)}">📄 原文会话证据 (L3)</button>` : ""}
-                <button type="button" class="btn btn-sm" data-act="open-int-l3" data-id="${esc(sel.id)}">🔬 完整门禁步进链与元数据 (L3)</button>
+                ${sel.evidence && sel.evidence.length ? `<button type="button" class="btn btn-sm" data-act="open-int-evidence" data-id="${esc(sel.id)}">查看原始对话片段</button>` : ""}
+                <button type="button" class="btn btn-sm" data-act="open-int-l3" data-id="${esc(sel.id)}">门禁步进链与明细 (L3)</button>
               </div>
             </div>
           `}

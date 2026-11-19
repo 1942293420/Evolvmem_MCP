@@ -4,18 +4,24 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>EvolvMem · 记忆工作台</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230284c7'/%3E%3Ctext x='32' y='45' fill='%23fff' font-size='38' font-family='Consolas,monospace' font-weight='bold' text-anchor='middle'%3EE%3C/text%3E%3C/svg%3E" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230c6957'/%3E%3Ccircle cx='20' cy='21' r='5.5' fill='%23ffffff'/%3E%3Ccircle cx='44' cy='20' r='5' fill='%23ffffff'/%3E%3Ccircle cx='33' cy='45' r='6' fill='%23ffffff'/%3E%3Cpath d='M20 21L44 20L33 45Z' fill='none' stroke='%23ffffff' stroke-width='3.2' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="./styles/tokens-and-layout.css" />
   <link rel="stylesheet" href="./styles/history-date-filter.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-main">
-      <a class="brand" href="#overview" data-act="goto-tab" data-route="overview">
-        <span class="brand-mark" aria-hidden="true">E</span>
+      <a class="brand" href="#overview" data-act="goto-tab" data-route="overview" title="回到 EvolvMem 态势总览">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <circle cx="7.5" cy="7.5" r="2.2" fill="currentColor" stroke="none"/>
+            <circle cx="17" cy="7" r="1.9" fill="currentColor" stroke="none"/>
+            <circle cx="12.5" cy="17.2" r="2.4" fill="currentColor" stroke="none"/>
+            <path d="M7.5 7.5 17 7l-4.5 10.2Z" stroke-opacity=".88" stroke-linejoin="round"/>
+          </svg>
+        </span>
         <span class="brand-title">
           <strong>EvolvMem</strong>
-          <span>记忆工作台</span>
         </span>
       </a>
 
@@ -25,7 +31,7 @@
         <select id="ctx-lib-sel" class="compact-select" aria-label="当前库权限视角" title="切换知识库访问视角">
           <option value="">正在读取授权库</option>
         </select>
-        <button type="button" class="btn btn-ghost btn-sm topbar-jump" data-act="open-cmd" aria-label="快速跳转" title="快速跳转（Ctrl+K / ⌘K）">
+        <button type="button" class="btn btn-sm topbar-jump" data-act="open-cmd" aria-label="快速跳转" title="快速跳转（Ctrl+K / ⌘K）">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15 15 4 4"/></svg>
           <span>快速跳转</span>
         </button>
@@ -45,9 +51,9 @@
             </div>
             <label class="theme-field"><span>显示主题</span>
               <select id="theme-preset" class="compact-select">
-                <option value="light" selected>冰川白昼</option>
-                <option value="dark">深空星链</option>
-                <option value="matrix">极光矩阵</option>
+                <option value="light" selected>墨玉宣纸</option>
+                <option value="dark">玄玉夜读</option>
+                <option value="matrix">清岚素白</option>
               </select>
             </label>
             <button type="button" class="btn btn-sm" data-act="open-diag" title="查看系统诊断与数据来源">系统诊断</button>
@@ -58,7 +64,7 @@
   </header>
 
   <main id="workspace-main" class="workspace" tabindex="-1">
-    <div class="panel">正在初始化 EvolvMem 记忆与进化控制台…</div>
+    <div class="panel">正在初始化 EvolvMem 记忆工作台…</div>
   </main>
 
   <div id="drawer-backdrop" class="drawer-backdrop">

@@ -1,8 +1,8 @@
-/* EvolvMem Web Console v2 — Top Navigation Shell, Event Dispatcher & L3 Traceability Drawers */
+/* EvolvMem Web Console v2 — Top Navigation Shell, Zero-Jitter Scoped Renderer, Event Dispatcher & Overlays */
 (function (root) {
   const E = (root.EvolvMemV2 = root.EvolvMemV2 || {});
   const esc = E.esc;
-  function currentResponse(){const ticket=E.session?E.session.capture():null;return ()=>!ticket || (E.session && E.session.isCurrent(ticket));}
+  function currentResponse() { const ticket = E.session ? E.session.capture() : null; return function () { return !ticket || (E.session && E.session.isCurrent(ticket)); }; }
 
   function formatRemain(sec) {
     const h = Math.floor(sec / 3600);
@@ -10,24 +10,20 @@
     return h + "h " + (m < 10 ? "0" : "") + m + "m";
   }
 
-  function kvCell(label, val, isMono) {
-    return `<div class="kv-cell"><span>${esc(label)}</span><b class="${isMono ? "mono" : ""}">${val}</b></div>`;
-  }
-
   const overlayLaunchers = {};
   const focusable = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [tabindex], [contenteditable="true"]';
-  const backdrop = kind => root.document?.getElementById(kind + '-backdrop');
-  const overlayOpen = kind => !!backdrop(kind)?.classList.contains('open');
-  const topOverlay = () => overlayOpen('modal') ? 'modal' : overlayOpen('drawer') ? 'drawer' : null;
+  const backdrop = function (kind) { return root.document?.getElementById(kind + "-backdrop"); };
+  const overlayOpen = function (kind) { return !!backdrop(kind)?.classList.contains("open"); };
+  const topOverlay = function () { return overlayOpen("modal") ? "modal" : overlayOpen("drawer") ? "drawer" : null; };
 
   function rememberFocus(element) {
     if (!element) return null;
     const keys = Object.entries(element.dataset || {});
-    return {element, id: element.id, keys, tag: element.tagName, start: element.selectionStart, end: element.selectionEnd};
+    return { element: element, id: element.id, keys: keys, tag: element.tagName, start: element.selectionStart, end: element.selectionEnd };
   }
 
   function canFocus(element) {
-    return !!(element?.isConnected && !element.disabled && !element.closest?.('[inert], [hidden]') && element.getClientRects?.().length);
+    return !!(element?.isConnected && !element.disabled && !element.closest?.("[inert], [hidden]") && element.getClientRects?.().length);
   }
 
   function restoreFocus(target, fallback) {
@@ -35,63 +31,65 @@
     let node = target?.element;
     if (!canFocus(node) && target?.id) node = doc.getElementById(target.id);
     if (!canFocus(node) && target?.keys.length) {
-      node = Array.from(doc.querySelectorAll('[data-act], [data-uid]')).find(candidate => canFocus(candidate) &&
-        candidate.tagName === target.tag && target.keys.every(([key, value]) => candidate.dataset[key] === value));
+      node = Array.from(doc.querySelectorAll("[data-act], [data-uid]")).find(function (candidate) {
+        return canFocus(candidate) && candidate.tagName === target.tag &&
+          target.keys.every(function (pair) { return candidate.dataset[pair[0]] === pair[1]; });
+      });
     }
-    if (!canFocus(node)) node = target?.element.closest?.('details')?.querySelector('summary');
+    if (!canFocus(node)) node = target?.element.closest?.("details")?.querySelector("summary");
     if (!canFocus(node)) node = fallback;
     if (!canFocus(node) || doc.activeElement === node) return;
-    node.focus({preventScroll:true});
-    if (typeof target?.start === 'number' && node === doc.getElementById(target.id) && node.setSelectionRange) {
+    node.focus({ preventScroll: true });
+    if (typeof target?.start === "number" && node === doc.getElementById(target.id) && node.setSelectionRange) {
       node.setSelectionRange(target.start, target.end);
     }
   }
 
   function dialogFocusables(kind) {
     const dialog = backdrop(kind)?.querySelector?.('[role="dialog"]');
-    const items = Array.from(dialog?.querySelectorAll(focusable) || []).filter(el => el.tabIndex !== -1 && canFocus(el));
-    return {dialog, items};
+    const items = Array.from(dialog?.querySelectorAll(focusable) || []).filter(function (el) { return el.tabIndex !== -1 && canFocus(el); });
+    return { dialog: dialog, items: items };
   }
 
   function syncOverlay() {
     const doc = root.document;
     const kind = topOverlay(), active = !!kind;
-    for (const element of [doc.querySelector?.('.topbar'), doc.getElementById('workspace-main')]) {
+    for (const element of [doc.querySelector?.(".topbar"), doc.getElementById("workspace-main")]) {
       if (element) element.inert = active;
     }
-    const drawer = backdrop('drawer');
-    if (drawer) drawer.inert = kind === 'modal';
-    doc.documentElement?.classList?.toggle('overlay-open', active);
+    const drawer = backdrop("drawer");
+    if (drawer) drawer.inert = kind === "modal";
+    doc.documentElement?.classList?.toggle("overlay-open", active);
   }
 
   function activateOverlay(kind) {
     const panel = backdrop(kind);
     if (!panel) return;
     if (!overlayOpen(kind)) overlayLaunchers[kind] = rememberFocus(root.document.activeElement);
-    panel.classList.remove('overlay-releasing');
-    panel.classList.add('open');
+    panel.classList.remove("overlay-releasing");
+    panel.classList.add("open");
     syncOverlay();
     if (topOverlay() !== kind) return;
-    const {dialog, items} = dialogFocusables(kind);
-    const preferred = dialog?.querySelector?.('#cmd-search-input, #new-exp-cat, #rescue-cat');
-    (canFocus(preferred) ? preferred : (items[0] || dialog))?.focus({preventScroll:true});
+    const found = dialogFocusables(kind);
+    const preferred = found.dialog?.querySelector?.("#cmd-search-input, #new-exp-cat, #rescue-cat");
+    (canFocus(preferred) ? preferred : (found.items[0] || found.dialog))?.focus({ preventScroll: true });
   }
 
   function dismissOverlay(kind) {
     if (!overlayOpen(kind)) return;
     const wasTop = topOverlay() === kind;
     const panel = backdrop(kind);
-    panel.classList.remove('open');
-    if (wasTop && root.matchMedia && !root.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      panel.classList.add('overlay-releasing');
+    panel.classList.remove("open");
+    if (wasTop && root.matchMedia && !root.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      panel.classList.add("overlay-releasing");
     }
     const target = overlayLaunchers[kind];
     delete overlayLaunchers[kind];
     syncOverlay();
     if (wasTop) {
       const remaining = topOverlay();
-      const {dialog, items} = remaining ? dialogFocusables(remaining) : {items:[]};
-      restoreFocus(target, items[0] || dialog || root.document.getElementById('workspace-main'));
+      const found = remaining ? dialogFocusables(remaining) : { items: [] };
+      restoreFocus(target, found.items[0] || found.dialog || root.document.getElementById("workspace-main"));
     }
   }
 
@@ -99,9 +97,9 @@
     E.pendingHistoryDelete = null;
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (!root.document) return;
-    for (const kind of ['modal','drawer']) {
-      backdrop(kind)?.classList.remove('open');
-      backdrop(kind)?.classList.remove('overlay-releasing');
+    for (const kind of ["modal", "drawer"]) {
+      backdrop(kind)?.classList.remove("open");
+      backdrop(kind)?.classList.remove("overlay-releasing");
       delete overlayLaunchers[kind];
     }
     syncOverlay();
@@ -114,27 +112,27 @@
     if (subEl) subEl.textContent = subLabel || "三级溯源 · 技术明细";
     root.document.getElementById("drawer-title").textContent = title;
     root.document.getElementById("drawer-body").innerHTML = html;
-    activateOverlay('drawer');
+    activateOverlay("drawer");
   };
 
   E.closeDrawer = function () {
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (typeof root.document === "undefined") return;
-    dismissOverlay('drawer');
+    dismissOverlay("drawer");
   };
 
   E.openModal = function (title, html) {
     if (typeof root.document === "undefined") return;
     root.document.getElementById("modal-title").textContent = title;
     root.document.getElementById("modal-body").innerHTML = html;
-    activateOverlay('modal');
+    activateOverlay("modal");
   };
 
   E.closeModal = function () {
-    E.pendingHistoryDelete=null;
-    if(E.session && E.captureExperienceEditorDraft && E.captureExperienceEditorDraft()?.unknown)E.session.save();
+    E.pendingHistoryDelete = null;
+    if (E.session && E.captureExperienceEditorDraft && E.captureExperienceEditorDraft()?.unknown) E.session.save();
     if (typeof root.document === "undefined") return;
-    dismissOverlay('modal');
+    dismissOverlay("modal");
   };
 
   E.renderTopNav = function () {
@@ -152,11 +150,12 @@
       else if (t.id === "skills") badge = `<span class="nav-count">${draftSkills} 草</span>`;
       if (E.isProduction()) {
         const m = s.liveMetrics;
-        if (t.id === "review-inbox") badge = '<span class="nav-count">' + (m && m.pending_live != null && m.pending_backfill != null ? m.pending_live + m.pending_backfill : "—") + '</span>';
-        else if (t.id === "experiences") badge = '<span class="nav-count">' + (m && m.active_notes != null ? m.active_notes : "—") + '</span>';
-        else if (t.id === "skills") badge = '<span class="nav-count">' + (s.liveEvolution ? s.skills.length : "—") + '</span>';
+        const pSum = m && m.pending_live != null && m.pending_backfill != null ? m.pending_live + m.pending_backfill : null;
+        if (t.id === "review-inbox") badge = '<span class="nav-count' + (pSum ? " warn" : "") + '">' + (pSum != null ? pSum : "—") + "</span>";
+        else if (t.id === "experiences") badge = '<span class="nav-count">' + (m && m.active_notes != null ? m.active_notes : "—") + "</span>";
+        else if (t.id === "skills") badge = '<span class="nav-count">' + (s.liveEvolution ? s.skills.length : "—") + "</span>";
       }
-      return `<button type="button" class="nav-tab ${activeTab === t.id ? "active" : ""} ${dimmed ? "dimmed" : ""}" data-act="goto-tab" data-route="${t.id}"${activeTab === t.id ? ' aria-current="page"' : ''}>
+      return `<button type="button" class="nav-tab ${activeTab === t.id ? "active" : ""} ${dimmed ? "dimmed" : ""}" data-act="goto-tab" data-route="${t.id}"${activeTab === t.id ? ' aria-current="page"' : ""}>
         ${t.icon}<span>${esc(t.label)}</span>${badge}
       </button>`;
     }).join("");
@@ -164,7 +163,7 @@
 
   E.renderMain = function () {
     const s = E.state;
-    if(E.session && (!E.session.isReady() || !E.session.dataReady))return E.session.panel();
+    if (E.session && (!E.session.isReady() || !E.session.dataReady)) return E.session.panel();
     if (E.isProduction() && s.simMode !== "sso_login") {
       if (s.apiMode === "loading") return '<section class="panel" role="status"><h1>正在连接 EvolvMem</h1><p>正在读取当前账号和页面数据。</p></section>';
       if (s.apiError || s.apiMode === "error") return '<section class="panel" role="alert"><h1>页面数据加载失败</h1><p class="secondary">' + esc(s.apiError || "暂时无法连接服务，请重试。") + '</p><button type="button" class="btn btn-primary" data-act="retry-api">重新加载</button></section>';
@@ -181,7 +180,7 @@
     if (s.simMode === "sso_login") {
       return `<div class="panel" style="max-width:460px;margin:48px auto">
         <span class="badge badge-ok mono" style="align-self:flex-start">FEISHU OAUTH // 8h NON-SLIDING</span>
-        <h1 style="margin:0;font-size:22px">登录 EvolvMem Neural Matrix</h1>
+        <h1 style="margin:0;font-size:22px">登录 EvolvMem 记忆工作台</h1>
         <p class="secondary">仅允许控制库已登记的启用账户通过飞书身份鉴权；新建网页会话固定有效期 8 小时，停用账户同事务吊销全量凭证。</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
           ${s.apiMode === "live"
@@ -198,53 +197,51 @@
     return (E.isProduction() ? "" : '<div class="banner banner-warn" role="status">离线演示：以下为示例数据，操作不会写入正式系统。</div>') + fn();
   };
 
-  function openDiagDrawer() { if (E.openDiagDrawer) E.openDiagDrawer(); }
-  function openL3Drawer(act, ds) { if (E.openL3Drawer) E.openL3Drawer(act, ds); }
-
   const jumpDescriptions = {
-    overview:'查看知识库统计与系统流程',
-    'review-inbox':'审阅本人库的新会话与旧会话候选',
-    experiences:'按分类、来源与关键词查找经验',
-    history:'按文件夹检索、分页阅读原文',
-    evolution:'查看进化能力与已有检索曝光记录',
-    skills:'浏览有权限访问的 Skill 目录',
-    control:'查看成员、授权与当前配置',
-    pipelines:'查看可读的流水线记录与调用汇总',
-    delivery:'预览项目手册与发布记录'
+    overview: "查看知识库统计与系统流程",
+    "review-inbox": "审阅本人库的新会话与旧会话候选",
+    experiences: "按分类、来源与关键词查找经验",
+    history: "按文件夹检索、分页阅读原文",
+    evolution: "查看进化能力、自动晋升与采用记录",
+    skills: "浏览有权限访问的 Skill 目录",
+    control: "查看成员、授权与当前配置",
+    pipelines: "查看可读的流水线记录与调用汇总",
+    delivery: "预览项目手册与发布记录"
   };
 
   function commandResults(value) {
-    const query = String(value || '').trim().toLowerCase();
-    const routes = E.NAV_TABS.map(tab => [tab.id,tab.label]);
-    if (E.canWrite()) routes.push(['pipelines','提取流水线']);
-    routes.push(['delivery','常驻手册']);
-    const hits = routes.filter(([route,label]) => (label + jumpDescriptions[route]).toLowerCase().includes(query));
-    const notes = query ? E.state.experiences.filter(note => note.status !== 'retired' &&
-      [note.problem,note.solution,note.reusable,note.id].join(' ').toLowerCase().includes(query)).slice(0,4) : [];
-    return `<p class="muted" role="status">${hits.length} 个页面${notes.length ? ` · ${notes.length} 条已加载经验` : ''}</p>` +
-      hits.map(([route,label]) => `<button type="button" class="stage-flow-row" data-act="cmd-jump" data-route="${route}"><span><strong>${esc(label)}</strong><br><span class="muted">${esc(jumpDescriptions[route])}</span></span></button>`).join('') +
-      notes.map(note => `<button type="button" class="stage-flow-row" data-act="cmd-jump" data-route="experiences" data-expid="${esc(note.id)}"><span><span class="badge">${esc(note.category)}</span> ${esc(note.problem)}</span></button>`).join('') +
-      (!hits.length && !notes.length ? '<p class="muted">没有匹配的页面或已加载经验。</p>' : '');
+    const query = String(value || "").trim().toLowerCase();
+    const routes = E.NAV_TABS.map(function (tab) { return [tab.id, tab.label]; });
+    if (E.canWrite()) routes.push(["pipelines", "提取流水线"]);
+    routes.push(["delivery", "常驻手册"]);
+    const hits = routes.filter(function (pair) { return (pair[1] + jumpDescriptions[pair[0]]).toLowerCase().includes(query); });
+    const notes = query ? E.state.experiences.filter(function (note) {
+      return note.status !== "retired" && [note.problem, note.solution, note.reusable, note.id].join(" ").toLowerCase().includes(query);
+    }).slice(0, 4) : [];
+    return `<p class="muted" role="status">${hits.length} 个页面${notes.length ? ` · ${notes.length} 条已加载经验` : ""}</p>` +
+      hits.map(function (pair) { return `<button type="button" class="stage-flow-row" data-act="cmd-jump" data-route="${pair[0]}"><span><strong>${esc(pair[1])}</strong><br><span class="muted">${esc(jumpDescriptions[pair[0]])}</span></span></button>`; }).join("") +
+      notes.map(function (note) { return `<button type="button" class="stage-flow-row" data-act="cmd-jump" data-route="experiences" data-expid="${esc(note.id)}"><span><span class="badge">${esc(note.category)}</span> ${esc(note.problem)}</span></button>`; }).join("") +
+      (!hits.length && !notes.length ? '<p class="muted">没有匹配的页面或已加载经验。</p>' : "");
   }
 
   E.openCmdPalette = function () {
     const doc = root.document;
     if (!doc || (E.session && (!E.session.isReady() || !E.session.dataReady))) return;
-    if (overlayOpen('modal')) {
-      doc.getElementById('cmd-search-input')?.focus({preventScroll:true});
+    if (overlayOpen("modal")) {
+      doc.getElementById("cmd-search-input")?.focus({ preventScroll: true });
       return;
     }
-    E.openModal('快速跳转', `
+    E.openModal("快速跳转", `
       <label for="cmd-search-input">查找页面或已加载的经验</label>
       <input type="search" id="cmd-search-input" placeholder="输入页面名称或经验关键词…" aria-describedby="cmd-search-scope" />
       <p class="muted" id="cmd-search-scope">完整检索请到经验库或历史会话。</p>
-      <div id="cmd-search-results" class="drawer-body">${commandResults('')}</div>`);
+      <div id="cmd-search-results" class="drawer-body">${commandResults("")}</div>`);
   };
 
   E.openNewExpModal = function () {
     if (E.state.apiMode === "live" && E.openExperienceEditor) return E.openExperienceEditor();
     const reqId = "req-" + Date.now().toString(36);
-    E.openModal("新增结构化经验（快速直通入库）", `
+    E.openModal("新增结构化经验", `
       <div class="banner banner-info">受主库唯一写入口与 request_id 幂等保护，确保同内容重放不会重复写库。</div>
       <div class="grid-2">
         <label><div><strong>经验分类</strong></div><select id="new-exp-cat" style="width:100%"><option>系统环境经验</option><option>业务经验</option><option>前端经验</option><option>数据经验</option></select></label>
@@ -257,10 +254,45 @@
     `);
   };
 
-  E.renderAll = function () {
+  function syncHeadInPlace(liveHead, nextHead) {
+    if (!liveHead || !nextHead || liveHead.className !== nextHead.className) return false;
+    const liveH1 = liveHead.querySelector("h1"), nextH1 = nextHead.querySelector("h1");
+    if (!liveH1 || !nextH1 || liveH1.textContent !== nextH1.textContent) return false;
+    const liveTabs = liveHead.querySelectorAll(".subtab"), nextTabs = nextHead.querySelectorAll(".subtab");
+    if (liveTabs.length !== nextTabs.length) return false;
+    for (let i = 0; i < liveTabs.length; i++) {
+      if (liveTabs[i].getAttribute("data-sub") !== nextTabs[i].getAttribute("data-sub") ||
+          liveTabs[i].getAttribute("data-track") !== nextTabs[i].getAttribute("data-track")) return false;
+    }
+    for (let i = 0; i < liveTabs.length; i++) {
+      liveTabs[i].classList.toggle("active", nextTabs[i].classList.contains("active"));
+      if (nextTabs[i].hasAttribute("aria-pressed")) liveTabs[i].setAttribute("aria-pressed", nextTabs[i].getAttribute("aria-pressed"));
+      if (liveTabs[i].textContent !== nextTabs[i].textContent) liveTabs[i].textContent = nextTabs[i].textContent;
+    }
+    const liveActions = liveHead.querySelector(".topbar-actions");
+    const nextActions = nextHead.querySelector(".topbar-actions");
+    if (liveActions && nextActions) {
+      if (liveActions.innerHTML !== nextActions.innerHTML) liveActions.innerHTML = nextActions.innerHTML;
+    } else if (Boolean(liveActions) !== Boolean(nextActions)) {
+      return false;
+    }
+    return true;
+  }
+
+  let lastTopNavHtml = null;
+  let lastRenderRoute = null;
+  let lastRenderLibrary = null;
+  let pendingRenderOpts = null;
+
+  E.renderAll = function (opts) {
     if (typeof root.document === "undefined") return;
     const doc = root.document;
     const s = E.state;
+    const o = opts || pendingRenderOpts || {};
+    pendingRenderOpts = null;
+    if (lastRenderLibrary !== null && lastRenderLibrary !== s.libraryCtx) {
+      s.histSideProjQuery = "";
+    }
     const actEl = doc.activeElement;
     doc.documentElement.setAttribute("data-theme", s.theme);
     const thSel = doc.getElementById("theme-preset");
@@ -271,48 +303,128 @@
     const navEl = doc.getElementById("top-nav");
     const mainEl = doc.getElementById("workspace-main");
     const focusInfo = navEl?.contains(actEl) || mainEl?.contains(actEl) ? rememberFocus(actEl) : null;
-    if (navEl) navEl.innerHTML = E.renderTopNav();
-    if (mainEl) {
-      const oldReader=doc.getElementById('history-reader-scroll'), oldList=doc.getElementById('history-list-scroll');
-      const same=mainEl.dataset.historyLibrary===s.libraryCtx;
-      const previous=oldReader && same?{id:oldReader.dataset.blockId,y:oldReader.scrollTop,open:Array.from(oldReader.querySelectorAll('details')).map(x=>x.open)}:null;
-      const listY=oldList && same?oldList.scrollTop:0;
-      mainEl.classList.toggle('history-workspace',s.route==='history' && s.histSubtab==='browse' && s.apiMode==='live' && (!E.session || E.session.dataReady));
-      mainEl.innerHTML=E.renderMain();mainEl.dataset.historyLibrary=s.libraryCtx;
-      const next=doc.getElementById('history-reader-scroll');
-      if(next && previous && next.dataset.blockId===previous.id){next.querySelectorAll('details').forEach((el,i)=>{el.open=!!previous.open[i];});next.scrollTop=previous.y;}
-      const list=doc.getElementById('history-list-scroll');if(list)list.scrollTop=listY;
-      const bar=doc.querySelector('.topbar');if(bar)doc.documentElement.style.setProperty('--history-topbar-height',bar.getBoundingClientRect().height+'px');
-    }
-    if (E.isProduction() && mainEl) mainEl.querySelectorAll("[data-act]").forEach(function (el) {
-      if (E.isPlannedAction(el.getAttribute("data-act"))) {
-        el.disabled = true; el.title = "待开发，尚未接通后台";
-        el.textContent = el.textContent.replace(/ · 待开发$/, "") + " · 待开发";
+
+    // 1. Diff-guard top navigation bar to prevent zero-change rebuild flicker
+    if (navEl) {
+      const nextTopNav = E.renderTopNav();
+      if (nextTopNav !== lastTopNavHtml || !navEl.innerHTML) {
+        navEl.innerHTML = nextTopNav;
+        lastTopNavHtml = nextTopNav;
       }
-    });
-    if(E.session)E.session.syncHeader();
+    }
+
+    if (mainEl) {
+      const oldProj = doc.getElementById("history-proj-scroll");
+      const oldReader = doc.getElementById("history-reader-scroll");
+      const oldList = doc.getElementById("history-list-scroll");
+      const oldSplitList = doc.getElementById("split-list-scroll");
+      const oldStage = mainEl.querySelector?.(".stage-scroll");
+      const same = mainEl.dataset.historyLibrary === s.libraryCtx;
+      const previous = oldReader && same
+        ? { id: oldReader.dataset.blockId, y: oldReader.scrollTop, open: Array.from(oldReader.querySelectorAll("details")).map(function (x) { return x.open; }) }
+        : null;
+      const projY = oldProj && same ? oldProj.scrollTop : 0;
+      const listY = oldList && same ? oldList.scrollTop : 0;
+      const splitListY = oldSplitList && same ? oldSplitList.scrollTop : 0;
+      const stageY = oldStage && same && lastRenderRoute === s.route ? oldStage.scrollTop : 0;
+
+      const isNormalLive = (!E.session || (E.session.isReady() && E.session.dataReady)) &&
+        s.simMode === "normal" &&
+        !(E.isProduction() && (s.apiMode === "loading" || s.apiError || s.apiMode === "error" || s.pageLoading));
+      const isHistWorkspace = s.route === "history" && s.histSubtab === "browse" && s.apiMode === "live" && (!E.session || E.session.dataReady);
+      mainEl.classList.toggle("history-workspace", isHistWorkspace);
+      mainEl.classList.toggle("app-frame-locked", isNormalLive && !isHistWorkspace);
+
+      const nextHtml = E.renderMain();
+      const canPatchDom = typeof doc.createElement === "function" && lastRenderRoute === s.route && lastRenderLibrary === s.libraryCtx && isNormalLive;
+      let patched = false;
+
+      if (canPatchDom && o.onlyDetail) {
+        const tpl = doc.createElement("template");
+        tpl.innerHTML = nextHtml;
+        const liveList = doc.getElementById("split-list-scroll") || doc.getElementById("history-list-scroll");
+        const nextList = tpl.content.querySelector("#split-list-scroll, #history-list-scroll");
+        const liveDetail = doc.getElementById("split-detail-panel") || doc.getElementById("history-reader-panel");
+        const nextDetail = tpl.content.querySelector("#split-detail-panel, #history-reader-panel");
+        if (liveList && nextList && liveDetail && nextDetail) {
+          const liveRows = liveList.querySelectorAll(".list-entry");
+          const nextRows = nextList.querySelectorAll(".list-entry");
+          if (liveRows.length === nextRows.length) {
+            for (let i = 0; i < liveRows.length; i++) {
+              liveRows[i].classList.toggle("active", nextRows[i].classList.contains("active"));
+              const lb = liveRows[i].querySelector(".review-item-open"), nb = nextRows[i].querySelector(".review-item-open");
+              if (lb && nb && nb.hasAttribute("aria-current")) lb.setAttribute("aria-current", nb.getAttribute("aria-current"));
+            }
+            liveDetail.replaceWith(nextDetail);
+            patched = true;
+          }
+        }
+      } else if (canPatchDom && o.keepHead) {
+        const tpl = doc.createElement("template");
+        tpl.innerHTML = nextHtml;
+        const liveHead = mainEl.firstElementChild;
+        const nextHead = tpl.content.firstElementChild;
+        if (liveHead && nextHead && (liveHead.classList.contains("page-head") || liveHead.classList.contains("history-heading")) && syncHeadInPlace(liveHead, nextHead)) {
+          while (liveHead.nextSibling) mainEl.removeChild(liveHead.nextSibling);
+          nextHead.remove();
+          mainEl.appendChild(tpl.content);
+          patched = true;
+        }
+      }
+
+      if (!patched) {
+        mainEl.innerHTML = nextHtml;
+      }
+      mainEl.dataset.historyLibrary = s.libraryCtx;
+      lastRenderRoute = s.route;
+      lastRenderLibrary = s.libraryCtx;
+
+      const nextReader = doc.getElementById("history-reader-scroll");
+      if (nextReader && previous && nextReader.dataset.blockId === previous.id) {
+        nextReader.querySelectorAll("details").forEach(function (el, i) { el.open = !!previous.open[i]; });
+        nextReader.scrollTop = previous.y;
+      }
+      const nextProj = doc.getElementById("history-proj-scroll"); if (nextProj) nextProj.scrollTop = projY;
+      const nextList = doc.getElementById("history-list-scroll"); if (nextList) nextList.scrollTop = listY;
+      const nextSplitList = doc.getElementById("split-list-scroll"); if (nextSplitList && !o.onlyDetail) nextSplitList.scrollTop = splitListY;
+      const nextStage = mainEl.querySelector?.(".stage-scroll"); if (nextStage && !o.keepHead) nextStage.scrollTop = stageY;
+      const bar = doc.querySelector(".topbar");
+      if (bar && bar.getBoundingClientRect) doc.documentElement.style.setProperty("--history-topbar-height", bar.getBoundingClientRect().height + "px");
+    }
+
+    if (E.isProduction() && mainEl) {
+      mainEl.querySelectorAll("[data-act]").forEach(function (el) {
+        if (E.isPlannedAction(el.getAttribute("data-act"))) {
+          el.disabled = true;
+          el.title = "待开发，尚未接通后台";
+          el.textContent = el.textContent.replace(/ · 待开发$/, "") + " · 待开发";
+        }
+      });
+    }
+    if (E.session) E.session.syncHeader();
     if (focusInfo && !topOverlay()) restoreFocus(focusInfo, mainEl);
   };
 
   E.isPlannedAction = function (act) {
     return /^(promote-cat|demote-cat|toggle-dormant|publish-handbook|habit-confirm|habit-dismiss|eval-skill|skill-stage|simulate-sync|reset-demo|set-sim|restore-exp)$/.test(act);
   };
+
   E.applyAction = function (act, ds) {
     const s = E.state;
-    const current=currentResponse();
-    if(act==='auth-logout'){if(E.session)E.session.logout();return false;}
-    if(act==='auth-retry'){if(E.session)E.session.check();return false;}
-    if (act === 'close-drawer') { E.closeDrawer(); return false; }
-    if (act === 'close-modal') { E.closeModal(); return false; }
+    const current = currentResponse();
+    if (act === "auth-logout") { if (E.session) E.session.logout(); return false; }
+    if (act === "auth-retry") { if (E.session) E.session.check(); return false; }
+    if (act === "close-drawer") { E.closeDrawer(); return false; }
+    if (act === "close-modal") { E.closeModal(); return false; }
     if (act === "retry-api") { if (E.api) E.api.bootstrap(); return false; }
     if (E.isProduction() && E.isPlannedAction(act)) { E.toast("该功能待开发，尚未接通后台。", "warn"); return false; }
-    if(E.session && (!E.session.isReady() || !E.session.dataReady))return false;
+    if (E.session && (!E.session.isReady() || !E.session.dataReady)) return false;
     if (!E.canWrite() && /^(approve-prop|reject-prop|batch-approve|batch-reject-apply|trash-exp|restore-exp|submit-new-exp|rb-dry-run|rb-apply|toggle-user|toggle-grant|toggle-r9|toggle-proj-del|confirm-history-delete)$/.test(act)) {
       E.toast("只读权限不可执行写操作", "danger");
       return false;
     }
-    if (act === 'toggle-r9' && E.isProduction() && !s.currentUser?.is_admin) {
-      E.toast('只有管理员可以复位提炼轨道。', 'warn');
+    if (act === "toggle-r9" && E.isProduction() && !s.currentUser?.is_admin) {
+      E.toast("只有管理员可以复位提炼轨道。", "warn");
       return false;
     }
     if (act === "goto-tab" || act === "goto-module") {
@@ -334,44 +446,51 @@
       if (s.apiMode === "live" && E.api) E.api.loadTab(s.route);
       return true;
     }
-    if (act === "set-sim") { if(E.session)return false;s.simMode = ds.mode || "normal"; E.closeDrawer(); return true; }
+    if (act === "set-sim") { if (E.session) return false; s.simMode = ds.mode || "normal"; E.closeDrawer(); return true; }
     if (act === "select-agent") { s.selectedAgentName = ds.name; return true; }
-    if (act === "select-proposal") { s.selectedProposalUid = ds.uid; if (s.apiMode === "live") E.api.loadReviewGuidance(ds.uid); s.editingUid = null; s.rejectBoxOpen = false; return true; }
-    if (act === "toggle-reject-box") { s.rejectBoxOpen = !s.rejectBoxOpen; return true; }
+    if (act === "select-proposal") {
+      s.selectedProposalUid = ds.uid;
+      if (s.apiMode === "live") E.api.loadReviewGuidance(ds.uid);
+      s.editingUid = null; s.rejectBoxOpen = false;
+      pendingRenderOpts = { onlyDetail: true }; return true;
+    }
+    if (act === "toggle-reject-box") { s.rejectBoxOpen = !s.rejectBoxOpen; pendingRenderOpts = { onlyDetail: true }; return true; }
     if (act === "exp-subtab") {
       s.expSubtab = ds.sub;
       if (s.apiMode === "live" && E.api) E.api.loadTab(s.route);
-      return true;
+      pendingRenderOpts = { keepHead: true }; return true;
     }
     if (act === "view-dormant" && E.canWrite()) {
-      Object.assign(s.expFilters,{category:"all",origin:"all",q:"",status:"dormant"});
-      s.expOffset=0;
-      return E.applyAction("goto-tab",{route:"experiences",sub:"list"});
+      Object.assign(s.expFilters, { category: "all", origin: "all", q: "", status: "dormant" });
+      s.expOffset = 0;
+      return E.applyAction("goto-tab", { route: "experiences", sub: "list" });
     }
     if (act === "change-recommendation" && E.canWrite() && s.apiMode === "live") {
-      const note=s.experiences.find(x=>x.id===ds.id);
-      if (!note || note.revision!==Number(ds.rev) ||
-          !((ds.target==="wake" && note.status==="dormant") || (ds.target==="sleep" && note.status==="active"))) return false;
-      const payload={action:ds.target,note_id:note.id,owner_id:s.ownerId,expected_revision:note.revision,
-        request_id:"web-confidence-"+ds.target+"-"+note.id+"-"+note.revision};
-      E.api.writeExperience(payload).then(r=>{
-        if(r?.ok) E.toast(ds.target==="wake"?"经验已唤醒，开始新一轮反馈。":"已暂停主动推荐。");
+      const note = s.experiences.find(function (x) { return x.id === ds.id; });
+      if (!note || note.revision !== Number(ds.rev) ||
+          !((ds.target === "wake" && note.status === "dormant") || (ds.target === "sleep" && note.status === "active"))) return false;
+      const payload = {
+        action: ds.target, note_id: note.id, owner_id: s.ownerId, expected_revision: note.revision,
+        request_id: "web-confidence-" + ds.target + "-" + note.id + "-" + note.revision
+      };
+      E.api.writeExperience(payload).then(function (r) {
+        if (r?.ok) E.toast(ds.target === "wake" ? "经验已唤醒，开始新一轮反馈。" : "已暂停主动推荐。");
       });
       return false;
     }
-    if (act === "exp-page") { s.expOffset = Number(ds.offset) || 0; if (E.api) E.api.loadExperiences().then(() => E.renderAll()); return false; }
+    if (act === "exp-page") { s.expOffset = Number(ds.offset) || 0; if (E.api) E.api.loadExperiences().then(function () { E.renderAll(); }); return false; }
     if (act === "exp-cat") {
       s.expFilters.category = ds.val; s.expOffset = 0;
-      if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll(); });
-      return true;
+      if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); });
+      pendingRenderOpts = { keepHead: true }; return true;
     }
-    if (act === "select-exp") { s.selectedExpId = ds.id; return true; }
+    if (act === "select-exp") { s.selectedExpId = ds.id; pendingRenderOpts = { onlyDetail: true }; return true; }
     if (act === "int-layer") {
       s.intFilters.layer = ds.val || "all";
-      if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll(); });
-      return true;
+      if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll({ keepHead: true }); });
+      pendingRenderOpts = { keepHead: true }; return true;
     }
-    if (act === "select-int") { s.selectedIntId = ds.id; return true; }
+    if (act === "select-int") { s.selectedIntId = ds.id; pendingRenderOpts = { onlyDetail: true }; return true; }
     if (act === "rescue-open") {
       if (!E.canWrite()) { E.toast("只读权限不可救回", "danger"); return false; }
       const it = (s.interceptions || []).find(function (x) { return x.id === ds.id; });
@@ -400,10 +519,7 @@
       }
       const it = (s.interceptions || []).find(function (x) { return x.id === ds.id; });
       const newId = "exp-rescue-" + String(Date.now()).slice(-4);
-      if (it) {
-        it.rescued_note_id = newId;
-        it.rescuable = false;
-      }
+      if (it) { it.rescued_note_id = newId; it.rescuable = false; }
       if (s.interceptionFunnel) s.interceptionFunnel.rescued_total = (s.interceptionFunnel.rescued_total || 0) + 1;
       s.experiences.unshift({
         id: newId, category: payload.category, kind: (it && it.kind) || "pitfall",
@@ -419,53 +535,80 @@
       E.toast("已签发 Ticket 人工救回并写入经验库：" + newId);
       return true;
     }
-    if(act === 'history-source-info') {
-      const b=s.historyBlocks.find(x=>x.id===ds.id);if(!b)return false;
-      const p=s.historyProjects.find(x=>x.key===b.project);
-      const lineage=[[ '原生会话 ID',b.nativeSessionId ],[ '父会话 ID',b.parentSessionId ]].filter(([,id])=>id)
-        .map(([label,id])=>`<dt>${label}</dt><dd class="mono">${esc(id)}</dd>`).join('');
-      E.openModal('来源与记录信息',`<dl class="history-source-fields"><dt>文件夹</dt><dd>${esc(p?.title || (b.relatedOnly?'关联记录未返回文件夹':'未归属'))}</dd><dt>工作文件夹</dt><dd>${esc(b.workspacePath || p?.workspacePath || '没有可靠目录信息')}</dd><dt>归档指针</dt><dd class="mono">${esc(b.sourceRef || b.id)}</dd>${lineage}<dt>${b.timeBasis==='archive_fallback'?'归档入库时间':'记录开始'}</dt><dd>${esc(E.formatHistoryTime(b.firstAt))}</dd><dt>最近记录</dt><dd>${esc(E.formatHistoryTime(b.lastAt))}</dd></dl><p class="muted">${b.timeBasis==='archive_fallback'?'原对话时间未保留；入库时间不能代替发生时间。':'有明确时区的时间统一显示北京时间；未注明时区的来源保留原值。'}</p><p class="muted">当前接口未提供可核验的分项检索评分，此处只展示已读取的来源信息。</p>`);return false;
+    if (act === "history-source-info") {
+      const b = s.historyBlocks.find(function (x) { return x.id === ds.id; }); if (!b) return false;
+      const p = s.historyProjects.find(function (x) { return x.key === b.project; });
+      const lineage = [["原生会话 ID", b.nativeSessionId], ["父会话 ID", b.parentSessionId]].filter(function (pair) { return pair[1]; })
+        .map(function (pair) { return `<dt>${pair[0]}</dt><dd class="mono">${esc(pair[1])}</dd>`; }).join("");
+      E.openModal("来源与记录信息", `<dl class="history-source-fields"><dt>文件夹</dt><dd>${esc(p?.title || (b.relatedOnly ? "关联记录未返回文件夹" : "未归属"))}</dd><dt>工作文件夹</dt><dd>${esc(b.workspacePath || p?.workspacePath || "没有可靠目录信息")}</dd><dt>归档指针</dt><dd class="mono">${esc(b.sourceRef || b.id)}</dd>${lineage}<dt>${b.timeBasis === "archive_fallback" ? "归档入库时间" : "记录开始"}</dt><dd>${esc(E.formatHistoryTime(b.firstAt))}</dd><dt>最近记录</dt><dd>${esc(E.formatHistoryTime(b.lastAt))}</dd></dl><p class="muted">${b.timeBasis === "archive_fallback" ? "原对话时间未保留；入库时间不能代替发生时间。" : "有明确时区的时间统一显示北京时间；未注明时区的来源保留原值。"}</p><p class="muted">当前接口未提供可核验的分项检索评分，此处只展示已读取的来源信息。</p>`);
+      return false;
     }
-    if(act === 'history-load-more') {
-      if(s.apiMode==='live' && E.api){const work=E.api.loadBlockTurns(ds.id,true);E.renderAll();work.then(()=>{if(current())E.renderAll();});}return false;
+    if (act === "history-load-more") {
+      if (s.apiMode === "live" && E.api) {
+        const work = E.api.loadBlockTurns(ds.id, true);
+        E.renderAll({ onlyDetail: true });
+        work.then(function () { if (current()) E.renderAll({ onlyDetail: true }); });
+      }
+      return false;
     }
-    if (act === "hist-subtab") { s.histSubtab = ds.sub; return true; }
+    if (act === "hist-subtab") { s.histSubtab = ds.sub; pendingRenderOpts = { keepHead: true }; return true; }
+    if (act === "hist-pick-proj") {
+      const project = (s.historyProjects || []).find(function (p) { return !p.deleted && p.key === ds.key; });
+      if (!project) return false;
+      s.histScope = "projects";
+      s.selectedProjectKey = project.key;
+      s.histProjectOpen = false;
+      s.historyBlocks = [];
+      s.selectedBlockId = null;
+      s.libraryEpoch = (s.libraryEpoch || 0) + 1;
+      const epoch = s.libraryEpoch, ticket = E.session ? E.session.capture() : null;
+      if (s.apiMode === "live" && E.api) {
+        E.api.loadHistory().then(function () {
+          if (E.state !== s || s.libraryEpoch !== epoch || (ticket && !E.session?.isCurrent(ticket))) return;
+          E.renderAll();
+        }).catch(function () { if (E.state === s && s.libraryEpoch === epoch) E.toast("项目会话读取失败，请重试。", "danger"); });
+      }
+      return true;
+    }
+    if (act === "hist-pick-unassigned") {
+      return E.applyAction("hist-scope", { val: "unassigned" });
+    }
     if (act === "hist-scope") {
       s.histScope = ds.val;
       if (s.apiMode === "live" && E.api) { E.api.loadHistory().then(function () { E.renderAll(); }); return true; }
       return true;
     }
-    if (act === 'history-relative') {
-      const origin=s.historyBlocks.find(b=>b.id===s.selectedBlockId);
-      const target=origin && E.historyRelatives(origin).find(item=>item.id===ds.id);
+    if (act === "history-relative") {
+      const origin = s.historyBlocks.find(function (b) { return b.id === s.selectedBlockId; });
+      const target = origin && E.historyRelatives(origin).find(function (item) { return item.id === ds.id; });
       if (!target) return false;
-      if (!s.historyBlocks.some(b=>b.id===target.id)) {
-        s.historyBlocks=s.historyBlocks.filter(b=>!b.relatedOnly);
-        s.historyBlocks.push({id:target.id,relatedOnly:true,title:target.label,sourceRef:'pg:'+target.id,transcript:[]});
+      if (!s.historyBlocks.some(function (b) { return b.id === target.id; })) {
+        s.historyBlocks = s.historyBlocks.filter(function (b) { return !b.relatedOnly; });
+        s.historyBlocks.push({ id: target.id, relatedOnly: true, title: target.label, sourceRef: "pg:" + target.id, transcript: [] });
       }
     }
-    if (act === "select-block" || act === 'history-relative') {
+    if (act === "select-block" || act === "history-relative") {
       s.selectedBlockId = ds.id;
-      if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { E.renderAll(); });
-      return true;
+      if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { if (current()) E.renderAll({ onlyDetail: true }); });
+      pendingRenderOpts = { onlyDetail: true }; return true;
     }
     if (act === "hb-preview" || act === "hb-confirm") return E.handbook.act(act);
-    if (act.startsWith('pb-')) { E.pitfallBinding.act(act, ds); return false; }
-    if (act === "reload-habits") { E.api.loadEvolutionAndSkills().then(() => { if (current()) E.renderAll(); }); return false; }
-    if (['force-gate-review','resume-gate-evaluation','confirm-gate-resume'].includes(act)) {
+    if (act.startsWith("pb-")) { E.pitfallBinding.act(act, ds); return false; }
+    if (act === "reload-habits") { E.api.loadEvolutionAndSkills().then(function () { if (current()) E.renderAll(); }); return false; }
+    if (["force-gate-review", "resume-gate-evaluation", "confirm-gate-resume"].includes(act)) {
       const data = s.liveEvolution?.effects?.gate_control;
-      if (!data || s.gateControlPending || s.apiMode !== 'live' || !s.ownerId || s.ownerId !== s.libraryCtx ||
+      if (!data || s.gateControlPending || s.apiMode !== "live" || !s.ownerId || s.ownerId !== s.libraryCtx ||
           s.liveEvolution.is_owner === false || !E.canWrite()) return false;
-      if (act === 'force-gate-review' && !data.force_review) E.api.setGateControl('force_review', data.revision);
-      if (act === 'resume-gate-evaluation' && data.force_review) {
-        E.openModal('恢复按规则评估', '<p>各组保持人工档。新增的可比人工样本达到原有门槛后，才会逐档晋升。</p>' +
+      if (act === "force-gate-review" && !data.force_review) E.api.setGateControl("force_review", data.revision);
+      if (act === "resume-gate-evaluation" && data.force_review) {
+        E.openModal("恢复按规则评估", "<p>各组保持人工档。新增的可比人工样本达到原有门槛后，才会逐档晋升。</p>" +
           '<div class="history-actions"><button type="button" class="btn" data-act="close-modal">保持人工审核</button>' +
           '<button type="button" class="btn btn-primary" data-act="confirm-gate-resume" data-owner="' + esc(s.ownerId) +
           '" data-version="' + esc(data.revision) + '">确认恢复评估</button></div>');
       }
-      if (act === 'confirm-gate-resume' && data.force_review && ds.owner === s.ownerId && Number(ds.version) === data.revision) {
+      if (act === "confirm-gate-resume" && data.force_review && ds.owner === s.ownerId && Number(ds.version) === data.revision) {
         E.closeModal();
-        E.api.setGateControl('resume', data.revision);
+        E.api.setGateControl("resume", data.revision);
       }
       return false;
     }
@@ -475,28 +618,28 @@
     }
     if (act === "review-habit-accept" || act === "review-habit-reject") {
       if (s.apiMode !== "live" || !E.canWrite() || s.libraryCtx !== s.ownerId || s.habitDecisionUid) return false;
-      if (!s.liveEvolution?.personal_habits?.pending.some(h => h.uid === ds.id)) return false;
+      if (!s.liveEvolution?.personal_habits?.pending.some(function (h) { return h.uid === ds.id; })) return false;
       const note = (document.getElementById("habit-reason-" + ds.id)?.value || "").trim();
       const accept = act === "review-habit-accept";
       s.habitDecisionUid = ds.id;
       E.api.decideProposal(ds.id, accept ? "accept" : "reject", accept ? null : "other", null, note)
-        .then(async ok => {
+        .then(async function (ok) {
           if (!current()) return;
           const refreshed = await E.api.loadEvolutionAndSkills();
           if (current() && ok) {
             const message = accept ? "已确认，个人习惯已生效。" : "候选已驳回。";
             E.toast(message + (refreshed ? "" : "页面读取失败，请重新读取。"));
           }
-        }).finally(() => { s.habitDecisionUid = null; if (current()) E.renderAll(); });
+        }).finally(function () { s.habitDecisionUid = null; if (current()) E.renderAll(); });
       return false;
     }
     if (act === "evo-subtab") {
       s.pitfallBindingView = null;
       s.evoSubtab = ds.sub;
-      if (s.apiMode === 'live' && ['metrics', 'errsig'].includes(ds.sub)) E.api.loadTab(s.route);
-      return true;
+      if (s.apiMode === "live" && ["metrics", "errsig"].includes(ds.sub)) E.api.loadTab(s.route);
+      pendingRenderOpts = { keepHead: true }; return true;
     }
-    if (act === "ctrl-subtab") { s.ctrlSubtab = ds.sub; return true; }
+    if (act === "ctrl-subtab") { s.ctrlSubtab = ds.sub; pendingRenderOpts = { keepHead: true }; return true; }
     if (act === "open-skill-detail") { s.selectedSkillId = ds.id; return true; }
     if (act === "close-skill-detail") { s.selectedSkillId = null; return true; }
     if (act === "simulate-sync") {
@@ -507,11 +650,11 @@
     }
     if (act === "switch-track") {
       s.inboxTrack = ds.track; s.selectedProposalUids = []; s.rejectBoxOpen = false;
-      if (s.apiMode === "live" && E.api) E.api.loadInbox().then(function () { E.renderAll(); });
-      return true;
+      if (s.apiMode === "live" && E.api) E.api.loadInbox().then(function () { E.renderAll({ keepHead: true }); });
+      pendingRenderOpts = { keepHead: true }; return true;
     }
-    if (act === "start-edit") { s.editingUid = ds.uid; s.rejectBoxOpen = false; return true; }
-    if (act === "cancel-edit") { s.editingUid = null; return true; }
+    if (act === "start-edit") { s.editingUid = ds.uid; s.rejectBoxOpen = false; pendingRenderOpts = { onlyDetail: true }; return true; }
+    if (act === "cancel-edit") { s.editingUid = null; pendingRenderOpts = { onlyDetail: true }; return true; }
     if (act === "save-edit") {
       const p = s.proposals.find(function (x) { return x.uid === ds.uid; });
       if (p && typeof root.document !== "undefined") {
@@ -524,13 +667,13 @@
       return true;
     }
     if (act === "review-note-choice") {
-      const p=s.proposals.find(x => x.uid === ds.uid);
+      const p = s.proposals.find(function (x) { return x.uid === ds.uid; });
       if (p && p.status === "pending") {
-        const parts=(p.reasonDraft || "").split("；").filter(Boolean);
+        const parts = (p.reasonDraft || "").split("；").filter(Boolean);
         if (!parts.includes(ds.note)) parts.push(ds.note);
-        p.reasonDraft=parts.join("；").slice(0,1000);
+        p.reasonDraft = parts.join("；").slice(0, 1000);
       }
-      return true;
+      pendingRenderOpts = { onlyDetail: true }; return true;
     }
     if (act === "approve-prop") {
       const p = s.proposals.find(function (x) { return x.uid === ds.uid; });
@@ -600,7 +743,7 @@
     }
     if (act === "restore-exp") { const x = s.experiences.find(function (i) { return i.id === ds.id; }); if (x) x.status = "active"; E.toast("已恢复为 active 生效态"); return true; }
     if (act === "refresh-manual-record") { if (E.refreshExperienceEditor) E.refreshExperienceEditor(); return false; }
-    if (act === "edit-manual-exp") { const note=s.experiences.find(x=>x.id===ds.id); if (E.openExperienceEditor) E.openExperienceEditor(note); return false; }
+    if (act === "edit-manual-exp") { const note = s.experiences.find(function (x) { return x.id === ds.id; }); if (E.openExperienceEditor) E.openExperienceEditor(note); return false; }
     if (act === "open-new-exp") { E.openNewExpModal(); return false; }
     if (act === "submit-new-exp") {
       if (s.apiMode === "live" && E.submitExperienceEditor) { E.submitExperienceEditor(); return false; }
@@ -629,7 +772,7 @@
       if (sel) s.rollbackState.model = sel.value;
       if (s.apiMode === "live" && E.api) {
         E.api.rollbackDryRun(s.rollbackState.model).then(function (res) {
-          if(!current())return;
+          if (!current()) return;
           if (res.status === 200 && res.data.ok) {
             s.rollbackState.plan = res.data.plan;
             const ops = (res.data.plan && res.data.plan.operations) || [];
@@ -638,19 +781,19 @@
               return hit || { id: op.note_id, problem: (op.action || "rollback") + " · " + op.note_id, model: s.rollbackState.model };
             });
             s.rollbackState.previewed = true;
-            E.renderAll();
+            E.renderAll({ keepHead: true });
           } else E.toast("预演失败", "danger");
         });
         return false;
       }
       s.rollbackState.affected = s.experiences.filter(function (x) { return x.model === s.rollbackState.model && x.status === "active"; });
-      s.rollbackState.previewed = true; return true;
+      s.rollbackState.previewed = true; pendingRenderOpts = { keepHead: true }; return true;
     }
     if (act === "rb-apply") {
       if (E.isProduction() && !s.rollbackState.plan) { E.toast("请先完成回滚预演，当前未执行回滚。", "warn"); return false; }
       if (s.apiMode === "live" && E.api && s.rollbackState.plan) {
         E.api.rollbackExecute(s.rollbackState.plan).then(function (res) {
-          if(!current())return;
+          if (!current()) return;
           if (res.status === 200 && res.data.ok) {
             s.rollbackState.previewed = false; s.rollbackState.affected = []; s.rollbackState.plan = null;
             E.api.loadExperiences().then(function () { E.renderAll(); });
@@ -676,23 +819,27 @@
     }
     if (act === "toggle-proj-del") {
       const p = s.historyProjects.find(function (i) { return i.key === ds.key; });
-      if(!p)return false;
-      if(!p.deleted) {
-        E.pendingHistoryDelete={key:p.key,title:p.title,blocks:p.blocks,kind:p.kind,library:s.libraryCtx,state:s,ticket:E.session?E.session.capture():null};
-        E.openModal('管理'+(p.kind==='workspace'?'文件夹':'项目')+' · '+p.title,`<p>将整个${p.kind==='workspace'?'文件夹':'项目'} <strong>${esc(p.title)}</strong> 移入回收站？</p><p>影响该分组下的 <strong>${esc(p.blocks ?? '数量未知')} 个会话片段</strong>，不是仅处理当前会话。可从回收站恢复，不会删除本地文件夹或会话原文。</p><div class="history-actions"><button type="button" class="btn" data-act="close-modal">取消</button><button type="button" class="btn btn-danger" data-act="confirm-history-delete">确认将整个分组移入回收站</button></div>`);return false;
+      if (!p) return false;
+      if (!p.deleted) {
+        E.pendingHistoryDelete = { key: p.key, title: p.title, blocks: p.blocks, kind: p.kind, library: s.libraryCtx, state: s, ticket: E.session ? E.session.capture() : null };
+        E.openModal("管理" + (p.kind === "workspace" ? "文件夹" : "项目") + " · " + p.title, `<p>将整个${p.kind === "workspace" ? "文件夹" : "项目"} <strong>${esc(p.title)}</strong> 移入回收站？</p><p>影响该分组下的 <strong>${esc(p.blocks ?? "数量未知")} 个会话片段</strong>，不是仅处理当前会话。可从回收站恢复，不会删除本地文件夹或会话原文。</p><div class="history-actions"><button type="button" class="btn" data-act="close-modal">取消</button><button type="button" class="btn btn-danger" data-act="confirm-history-delete">确认将整个分组移入回收站</button></div>`);
+        return false;
       }
       if (s.apiMode === "live" && E.api) { E.api.manageHistoryProject("restore", p.key, p.title); return false; }
       if (p) { p.deleted = !p.deleted; E.toast(p.deleted ? "项目已移入回收站" : "项目已恢复正常展示"); }
       return true;
     }
-    if(act === 'confirm-history-delete') {
-      const pending=E.pendingHistoryDelete;
-      if(!pending || pending.state!==s || pending.library!==s.libraryCtx || !E.canWrite() || (pending.ticket && !E.session?.isCurrent(pending.ticket)))return false;
-      const p=s.historyProjects.find(x=>x.key===pending.key && !x.deleted);
-      if(!p || p.blocks!==pending.blocks || p.title!==pending.title || p.kind!==pending.kind){E.pendingHistoryDelete=null;E.closeModal();E.toast('分组信息已变化，请重新打开管理窗口。','warn');return false;}
-      E.pendingHistoryDelete=null;E.closeModal();
-      if(s.apiMode==='live' && E.api)E.api.manageHistoryProject('delete',p.key,p.title);
-      else {p.deleted=true;return true;}return false;
+    if (act === "confirm-history-delete") {
+      const pending = E.pendingHistoryDelete;
+      if (!pending || pending.state !== s || pending.library !== s.libraryCtx || !E.canWrite() || (pending.ticket && !E.session?.isCurrent(pending.ticket))) return false;
+      const p = s.historyProjects.find(function (x) { return x.key === pending.key && !x.deleted; });
+      if (!p || p.blocks !== pending.blocks || p.title !== pending.title || p.kind !== pending.kind) {
+        E.pendingHistoryDelete = null; E.closeModal(); E.toast("分组信息已变化，请重新打开管理窗口。", "warn"); return false;
+      }
+      E.pendingHistoryDelete = null; E.closeModal();
+      if (s.apiMode === "live" && E.api) E.api.manageHistoryProject("delete", p.key, p.title);
+      else { p.deleted = true; return true; }
+      return false;
     }
     if (act === "promote-cat") { const c = s.categoriesEvo.find(function (i) { return i.category === ds.cat; }); if (c) { c.mode = c.mode === "review" ? "partial" : "auto"; E.toast(c.category + " 已推进至 " + c.mode); } return true; }
     if (act === "demote-cat") { const c = s.categoriesEvo.find(function (i) { return i.category === ds.cat; }); if (c) { c.mode = "review"; c.liveConcordance = 0.72; E.toast(c.category + " 一致率回落，已退回人工审阅", "danger"); } return true; }
@@ -700,8 +847,8 @@
     if (act === "publish-handbook") { s.handbookPublishedCount += 1; E.toast("已发布更新至 " + s.handbookTarget + " (#" + s.handbookPublishedCount + ")"); return true; }
     if (act === "habit-confirm") { const h = s.habits.find(function (i) { return i.id === ds.id; }); if (h) h.status = "active"; E.toast("已采纳为个人工程习惯"); return true; }
     if (act === "habit-dismiss") { const h = s.habits.find(function (i) { return i.id === ds.id; }); if (h) h.status = "dismissed"; return true; }
-    if (act === "err-preset") { s.errorInput = ds.text; return true; }
-    if (act === "skill-filter") { s.skillFilter = ds.val; return true; }
+    if (act === "err-preset") { s.errorInput = ds.text; pendingRenderOpts = { keepHead: true }; return true; }
+    if (act === "skill-filter") { s.skillFilter = ds.val; pendingRenderOpts = { keepHead: true }; return true; }
     if (act === "eval-skill") { const k = s.skills.find(function (i) { return i.id === ds.id; }); if (k) { k.evalReport = { sessions: 10, errorDropPct: -72, tokenSavePct: 31 }; E.toast("反事实回放评测完成：报错率 -72%，Token 节省 +31%"); } return true; }
     if (act === "skill-stage") { const k = s.skills.find(function (i) { return i.id === ds.id; }); if (k) { k.lifecycle = ds.next; E.toast("Skill 状态已更新为 " + ds.next); } return true; }
     if (act === "toggle-user") {
@@ -731,15 +878,15 @@
   E.bindEvents = function () {
     const doc = root.document;
     if (!doc) return;
-    doc.addEventListener('animationend', function (ev) {
-      if (ev.animationName === 'overlay-scrim-out') ev.target.classList.remove('overlay-releasing');
+    doc.addEventListener("animationend", function (ev) {
+      if (ev.animationName === "overlay-scrim-out") ev.target.classList.remove("overlay-releasing");
     });
     doc.addEventListener("click", function (ev) {
-      if (ev.target?.id === topOverlay() + '-backdrop') {
-        if (topOverlay() === 'drawer') E.closeDrawer(); else E.closeModal();
+      if (ev.target?.id === topOverlay() + "-backdrop") {
+        if (topOverlay() === "drawer") E.closeDrawer(); else E.closeModal();
         return;
       }
-      const utilities = doc.querySelector('.topbar-utilities[open]');
+      const utilities = doc.querySelector(".topbar-utilities[open]");
       if (utilities && !topOverlay() && !utilities.contains(ev.target)) utilities.open = false;
       if (ev.target && ev.target.classList && ev.target.classList.contains("prop-check")) return;
       const el = ev.target.closest("[data-act]");
@@ -759,29 +906,29 @@
       }
       else if (t.id === "theme-preset") { s.theme = t.value; E.renderAll(); }
       else if (t.id === "stage-filter-sel") { s.stageFilter = t.value; E.renderAll(); }
-      else if (t.id === "chk-shadow-mode") { s.shadowMode = t.checked; E.renderAll(); }
+      else if (t.id === "chk-shadow-mode") { s.shadowMode = t.checked; E.renderAll({ onlyDetail: true }); }
       else if (t.classList.contains("prop-check")) {
         const uid = t.getAttribute("data-uid");
         if (t.checked && s.selectedProposalUids.indexOf(uid) < 0) s.selectedProposalUids.push(uid);
         else s.selectedProposalUids = s.selectedProposalUids.filter(function (i) { return i !== uid; });
         E.renderAll();
       }
-      else if (t.id === "exp-f-origin") { s.expFilters.origin = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll(); }); else E.renderAll(); }
-      else if (t.id === "exp-f-status") { s.expFilters.status = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll(); }); else E.renderAll(); }
-      else if (t.id === "int-f-track") { s.intFilters.track = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll(); }); else E.renderAll(); }
-      else if (t.id === "int-f-cat") { s.intFilters.category = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll(); }); else E.renderAll(); }
-      else if (t.id === "int-f-q") { s.intFilters.q = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll(); }); else E.renderAll(); }
-      else if (t.id === "bf-scope-mode") { s.backfillScopeMode = t.value; s.backfillScopeVal = t.value === "month" ? "2026-10" : "evolvmem-pg-prod"; E.renderAll(); }
-      else if (t.id === "bf-scope-val") { s.backfillScopeVal = t.value; E.renderAll(); }
+      else if (t.id === "exp-f-origin") { s.expFilters.origin = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
+      else if (t.id === "exp-f-status") { s.expFilters.status = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
+      else if (t.id === "int-f-track") { s.intFilters.track = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
+      else if (t.id === "int-f-cat") { s.intFilters.category = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
+      else if (t.id === "int-f-q") { s.intFilters.q = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
+      else if (t.id === "bf-scope-mode") { s.backfillScopeMode = t.value; s.backfillScopeVal = t.value === "month" ? "2026-10" : "evolvmem-pg-prod"; E.renderAll({ keepHead: true }); }
+      else if (t.id === "bf-scope-val") { s.backfillScopeVal = t.value; E.renderAll({ keepHead: true }); }
       else if (t.id === "hist-proj-sel") { s.selectedProjectKey = t.value; if (s.apiMode === "live" && E.api) E.api.loadHistory().then(function () { E.renderAll(); }); else E.renderAll(); }
-      else if (t.id === "hist-search-range") {s.histSearchRange=t.value;s.historyBlocks=[];s.selectedBlockId=null;E.renderAll();if(s.apiMode==='live' && E.api)E.api.loadHistory().then(()=>E.renderAll());}
+      else if (t.id === "hist-search-range") { s.histSearchRange = t.value; s.historyBlocks = []; s.selectedBlockId = null; E.renderAll(); if (s.apiMode === "live" && E.api) E.api.loadHistory().then(function () { E.renderAll(); }); }
       else if (t.id === "hist-db-sel") { s.histDb = t.value; E.renderAll(); }
-      else if (t.id === "hb-target") { s.handbookTarget = t.value; E.renderAll(); }
+      else if (t.id === "hb-target") { s.handbookTarget = t.value; E.renderAll({ keepHead: true }); }
       else if (t.id === "hb-project-live" || t.id === "hb-file-live") E.handbook.select(t.id === "hb-project-live" ? "project" : "filename", t.value);
       else if (t.id === "pb-note") E.pitfallBinding.select(t.dataset.token, t.value);
       else if (t.classList.contains("hb-chk")) {
         const b = s.handbookBlocks.find(function (i) { return i.id === t.getAttribute("data-id"); });
-        if (b) { b.selected = t.checked; E.renderAll(); }
+        if (b) { b.selected = t.checked; E.renderAll({ keepHead: true }); }
       }
     });
     var _histTimer = null;
@@ -789,11 +936,23 @@
       const s = E.state;
       const t = ev.target;
       if (t.dataset && t.dataset.reviewNote) {
-        const p = s.proposals.find(x => x.uid === t.dataset.reviewNote);
+        const p = s.proposals.find(function (x) { return x.uid === t.dataset.reviewNote; });
         if (p) p.reasonDraft = t.value;
       }
-      else if (t.id === "exp-f-q") { s.expFilters.q = t.value; if (s.apiMode === "live" && E.api) E.api.scheduleExperienceSearch(); else E.renderAll(); }
-      else if (t.id === "int-f-q") { s.intFilters.q = t.value; E.renderAll(); }
+      else if (t.id === "exp-f-q") { s.expFilters.q = t.value; if (s.apiMode === "live" && E.api) E.api.scheduleExperienceSearch(); else E.renderAll({ keepHead: true }); }
+      else if (t.id === "int-f-q") { s.intFilters.q = t.value; E.renderAll({ keepHead: true }); }
+      else if (t.id === "hist-side-proj-q") {
+        s.histSideProjQuery = t.value;
+        const projScroll = doc.getElementById("history-proj-scroll");
+        if (projScroll && typeof doc.createElement === "function") {
+          const tpl = doc.createElement("template");
+          tpl.innerHTML = E.views.history();
+          const fresh = tpl.content.getElementById("history-proj-scroll");
+          if (fresh) projScroll.innerHTML = fresh.innerHTML;
+        } else {
+          E.renderAll();
+        }
+      }
       else if (t.id === "hist-q") {
         s.histQuery = t.value;
         E.renderAll();
@@ -802,43 +961,43 @@
           _histTimer = setTimeout(function () { E.api.loadHistory().then(function () { E.renderAll(); }); }, 280);
         }
       }
-      else if (t.id === "dormant-slider") { s.dormantSlider = Number(t.value); E.renderAll(); }
-      else if (t.id === "err-tester-input") { s.errorInput = t.value; E.renderAll(); }
+      else if (t.id === "dormant-slider") { s.dormantSlider = Number(t.value); E.renderAll({ keepHead: true }); }
+      else if (t.id === "err-tester-input") { s.errorInput = t.value; E.renderAll({ keepHead: true }); }
       else if (t.id === "cmd-search-input") {
-        const results = doc.getElementById('cmd-search-results');
+        const results = doc.getElementById("cmd-search-results");
         if (results) results.innerHTML = commandResults(t.value);
       }
     });
     doc.addEventListener("keydown", function (ev) {
       if (ev.defaultPrevented || ev.isComposing) return;
       const kind = topOverlay();
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
-        if ((!E.session || (E.session.isReady() && E.session.dataReady)) && (kind !== 'modal' || doc.getElementById('cmd-search-input'))) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+        if ((!E.session || (E.session.isReady() && E.session.dataReady)) && (kind !== "modal" || doc.getElementById("cmd-search-input"))) {
           ev.preventDefault(); E.openCmdPalette();
         }
         return;
       }
       if (!kind) {
-        const utilities = ev.key === 'Escape' && doc.querySelector('.topbar-utilities[open]');
-        if (utilities) {ev.preventDefault();utilities.open=false;utilities.querySelector('summary')?.focus();}
+        const utilities = ev.key === "Escape" && doc.querySelector(".topbar-utilities[open]");
+        if (utilities) { ev.preventDefault(); utilities.open = false; utilities.querySelector("summary")?.focus(); }
         return;
       }
-      if (ev.key === 'Escape') {
+      if (ev.key === "Escape") {
         ev.preventDefault();
-        if (kind === 'modal') E.closeModal(); else E.closeDrawer();
+        if (kind === "modal") E.closeModal(); else E.closeDrawer();
         return;
       }
-      if ((ev.key === 'Enter' || ev.key === 'ArrowDown') && doc.activeElement?.id === 'cmd-search-input') {
-        const result = doc.getElementById('cmd-search-results')?.querySelector('[data-act="cmd-jump"]');
-        if (result) {ev.preventDefault();if (ev.key === 'Enter') result.click(); else result.focus();}
+      if ((ev.key === "Enter" || ev.key === "ArrowDown") && doc.activeElement?.id === "cmd-search-input") {
+        const result = doc.getElementById("cmd-search-results")?.querySelector('[data-act="cmd-jump"]');
+        if (result) { ev.preventDefault(); if (ev.key === "Enter") result.click(); else result.focus(); }
         return;
       }
-      if (ev.key !== 'Tab') return;
-      const {dialog, items} = dialogFocusables(kind);
-      const index = items.indexOf(doc.activeElement);
-      if (index < 0 || (ev.shiftKey ? index === 0 : index === items.length - 1)) {
+      if (ev.key !== "Tab") return;
+      const found = dialogFocusables(kind);
+      const index = found.items.indexOf(doc.activeElement);
+      if (index < 0 || (ev.shiftKey ? index === 0 : index === found.items.length - 1)) {
         ev.preventDefault();
-        ((ev.shiftKey ? items.at(-1) : items[0]) || dialog)?.focus();
+        ((ev.shiftKey ? found.items.at(-1) : found.items[0]) || found.dialog)?.focus();
       }
     });
   };
@@ -849,7 +1008,11 @@
       if (h === "principles") E.applyAction("goto-tab", { route: "overview" });
       else if (h && E.MODULES.some(function (m) { return m.id === h; })) E.applyAction("goto-tab", { route: h });
       E.bindEvents();
-      if(root.ResizeObserver){const doc=root.document;const bar=doc.querySelector('.topbar');if(bar)new root.ResizeObserver(()=>doc.documentElement.style.setProperty('--history-topbar-height',bar.getBoundingClientRect().height+'px')).observe(bar);}
+      if (root.ResizeObserver) {
+        const doc = root.document;
+        const bar = doc.querySelector(".topbar");
+        if (bar) new root.ResizeObserver(function () { doc.documentElement.style.setProperty("--history-topbar-height", bar.getBoundingClientRect().height + "px"); }).observe(bar);
+      }
       E.renderAll();
       if (E.api && E.api.bootstrap) E.api.bootstrap();
       root.setInterval(function () {
@@ -858,11 +1021,11 @@
         if (el) el.textContent = formatRemain(E.state.sessionRemainingSec);
       }, 1000);
     });
-    root.addEventListener('hashchange',function(){
-      if(E.session && (!E.session.isReady() || !E.session.dataReady))return;
-      const h=root.location.hash.replace(/^#/, '') || 'overview';
-      if(h!==E.state.route && E.MODULES.some(function(m){return m.id===h;})) {
-        if (E.applyAction('goto-tab',{route:h,fromHash:true})) E.renderAll();
+    root.addEventListener("hashchange", function () {
+      if (E.session && (!E.session.isReady() || !E.session.dataReady)) return;
+      const h = root.location.hash.replace(/^#/, "") || "overview";
+      if (h !== E.state.route && E.MODULES.some(function (m) { return m.id === h; })) {
+        if (E.applyAction("goto-tab", { route: h, fromHash: true })) E.renderAll();
       }
       E.session?.save();
     });
