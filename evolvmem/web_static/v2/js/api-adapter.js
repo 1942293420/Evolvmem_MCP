@@ -21,6 +21,7 @@
   function viewKey() { return E.state.libraryCtx + ":" + (E.state.libraryEpoch || 0); }
   let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0, evolutionEpoch = 0;
   let inboxEpoch = 0;
+  const reviewSubmissions = new Map();
   function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
   function historyDateQuery(){return {date_from:E.state.histDateFrom || "",date_to:E.state.histDateTo || ""};}
   function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
@@ -317,7 +318,6 @@
       const after = cursors[cursors.length - 1] || "";
       const epoch = ++inboxEpoch;
       const valid = () => currentRequest(requestScope) && epoch === inboxEpoch && track === s.inboxTrack;
-      const drafts = new Map(s.proposals.map(p => [p.uid, p.reasonDraft || ""]));
       const res = await req("GET", "/review-inbox" + qs({ source_track: track, view, after }), undefined, valid);
       if (!valid()) return;
       if (res.status === 200 && res.data.ok) {
@@ -326,7 +326,15 @@
           s.inboxCursors = [];
           return this.loadInbox();
         }
+        const old = new Map(s.proposals.map(p => [p.uid, p]));
         s.proposals = items.map(normalizeProp);
+        for (const p of s.proposals) {
+          const draft = old.get(p.uid);
+          if (draft && p.status === "pending") {
+            p.reasonDraft = draft.reasonDraft || p.reasonDraft;
+            if (draft._edited) Object.assign(p, {problem:draft.problem, solution:draft.solution, reusable:draft.reusable, _edited:true});
+          }
+        }
         s.inboxNext = res.data.next_cursor || null;
         const counts = res.data.counts;
         if (counts) {
@@ -335,7 +343,6 @@
         s.selectedProposalUids = (s.selectedProposalUids || []).filter(uid => s.proposals.some(p => p.uid === uid && p.status === "pending"));
         if (res.data.track_agreement) s.trackAgreement = res.data.track_agreement;
         s.shadowMode = !!res.data.shadow_mode;
-        s.proposals.forEach(p => { p.reasonDraft = p.reasonDraft || drafts.get(p.uid) || ""; });
         const chosen = s.proposals.find(p => p.track===track && p.uid===s.selectedProposalUid) || s.proposals.find(p => p.track===track);
         if (chosen) await this.loadReviewGuidance(chosen.uid);
       }
@@ -766,21 +773,44 @@
       return res.status === 200 && res.data.ok ? res.data : null;
     },
 
+    reviewSubmitting(uid) {
+      const active = reviewSubmissions.get(uid);
+      return !!active && currentRequest(active);
+    },
+
     async decideProposal(uid, verdict, reason, edits, note = "") {
-      const requestScope=requestContext();
-      const res = await req("POST", "/review-inbox/decide", { proposal_uid: uid, user_verdict: verdict, user_reason: reason, edited_payload: edits, note: note });
-      if(!currentRequest(requestScope))return null;
-      if (res.status !== 200 || !res.data.ok) {
-        const message = res.data.error === "equivalent_note_edit_conflict"
-          ? "已有相同经验，分类或重要性与本次编辑不同。请在经验库修改正式条目后再采纳，或调整本次编辑。"
-          : "提交失败：" + (res.data.error || res.status);
-        E.toast(message, "danger");
-        return false;
+      if (this.reviewSubmitting(uid)) return false;
+      const scope = requestContext();
+      const onCard = () => currentRequest(scope) && E.state.route === "review-inbox" && E.state.selectedProposalUid === uid;
+      reviewSubmissions.set(uid, scope);
+      let updated = false;
+      try {
+        if (onCard()) E.renderAll({onlyDetail:true});
+        const res = await req("POST", "/review-inbox/decide", { proposal_uid: uid, user_verdict: verdict, user_reason: reason, edited_payload: edits, note: note });
+        if (!currentRequest(scope)) return null;
+        if (res.status !== 200 || !res.data.ok) {
+          const messages = {
+            equivalent_note_edit_conflict: "已有相同经验，分类或重要性与本次编辑不同。请在经验库修改正式条目后再采纳，或调整本次编辑。",
+            review_edit_verification_unavailable: "暂时无法核对修订稿与相似经验。本次未采纳，修订内容已保留，请稍后重试。",
+            review_edit_changed: "核对期间，提案或参照经验已更新。本次未采纳，修订内容已保留，请重新核对后再提交。",
+            review_decision_busy: "这条规则正在处理，请稍后重试。"
+          };
+          const noReceipt = res.data.error === "network_unavailable" || [502,504].includes(res.status);
+          const message = messages[res.data.error] || (noReceipt
+            ? "未收到审核结果。请先查看已处理记录，确认是否还需要重试。"
+            : "提交失败：" + (res.data.error || res.status));
+          if (E.state.route !== "review-inbox" || onCard()) E.toast(message, "danger");
+          return false;
+        }
+        await this.loadInbox();
+        if (!currentRequest(scope)) return null;
+        updated = true;
+        return true;
+      } finally {
+        if (reviewSubmissions.get(uid) === scope) reviewSubmissions.delete(uid);
+        if (currentRequest(scope) && updated) E.renderAll({preserveReviewEditor:true});
+        else if (onCard()) E.renderAll({onlyDetail:true});
       }
-      await this.loadInbox();
-      if(!currentRequest(requestScope))return null;
-      E.renderAll();
-      return true;
     },
 
     async rollbackDryRun(model) {

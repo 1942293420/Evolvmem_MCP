@@ -248,3 +248,40 @@ test('conflicting explicit edits keep the draft and explain how to resolve the e
   assert.match(message,/已有相同经验，分类或重要性与本次编辑不同/);
   assert.doesNotMatch(message,/equivalent_note_edit_conflict/);
 });
+
+
+test('one in-flight decision per proposal, and an old library response cannot change the new view', async () => {
+  let release, posts=0, refreshes=0, renders=0, notices=0;
+  const E=client(async () => { posts++; return new Promise(resolve=>{release=resolve;}); });
+  Object.assign(E.state, {apiMode:'live', route:'review-inbox', ownerId:'owner', libraryCtx:'owner', selectedProposalUid:'p'});
+  E.state.proposals=[{uid:'p',status:'pending',_edited:true,problem:'edited',reasonDraft:'keep'}];
+  E.renderAll=()=>{renders++;}; E.toast=()=>{notices++;};
+  E.api.loadInbox=async()=>{refreshes++;};
+  const first=E.api.decideProposal('p','edit_accept',null,{problem:'edited'},'keep');
+  const again=E.api.decideProposal('p','accept');
+  assert.equal(posts,1);
+  assert.equal(E.api.reviewSubmitting('p'),true);
+  E.state.libraryCtx='peer'; E.state.libraryEpoch++;
+  const before=renders;
+  release(response(200,{ok:true}));
+  await Promise.all([first,again]);
+  assert.equal(E.api.reviewSubmitting('p'),false);
+  assert.deepEqual([refreshes,notices,renders-before],[0,0,0]);
+});
+
+
+for(const [error,code,expected] of [
+  ['review_edit_changed',409,'核对期间，提案或参照经验已更新'],
+  ['review_edit_verification_unavailable',503,'本次未采纳，修订内容已保留，请稍后重试'],
+  ['network_unavailable',503,'未收到审核结果'],
+  ['invalid_json',504,'未收到审核结果']
+])test('decision feedback preserves edits for '+error+' '+code, async()=>{
+  const E=client(async()=>response(code,{ok:false,error}));
+  Object.assign(E.state,{apiMode:'live',route:'review-inbox',selectedProposalUid:'p',ownerId:'owner',libraryCtx:'owner'});
+  const p={uid:'p',_edited:true,solution:'edited',reasonDraft:'reason'};
+  E.state.proposals=[p];
+  let notice;E.toast=text=>{notice=text;};
+  assert.equal(await E.api.decideProposal('p','edit_accept',null,{solution:'edited'},'reason'),false);
+  assert.ok(notice.includes(expected));assert.equal(p.solution,'edited');
+  assert.equal(p.reasonDraft,'reason');assert.equal(E.api.reviewSubmitting('p'),false);
+});

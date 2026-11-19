@@ -76,7 +76,7 @@
     </div>
     <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="系统建议、人工决定与最终写入">
       <div class="diagram-node"><strong>系统给建议</strong><small>从实际对话定位原话，跳过自动附带的规则和审批材料。检查提案和正式经验，把适用条件、动作和例外一致的新增规则归在一起。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>人工作决定</strong><small>审阅箱只列需要你判断的规则。按组查看依据，采纳、编辑采纳或驳回。系统拦截项可单独查看和救回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>人工作决定</strong><small>审阅箱只列需要你判断的规则。按组查看依据，采纳、编辑采纳或驳回。编辑采纳时以最终文字核对已有经验和新候选，条件不同的规则分别保留。系统拦截项可单独查看和救回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>执行写入</strong><small>按最终裁决处理，保留每条来源。新增副本随同一规则处理；历史积压先出明细，经确认后归并。</small></div>
     </div>
     <h3>查找经验</h3><p>搜索会在获授权的完整经验库中匹配关键词，并由常驻中文模型查找相似问题。先核对适用范围和相似程度，再合并结果；没有合适经验时可以为空。向量服务暂不可用时仍可查关键词。</p>

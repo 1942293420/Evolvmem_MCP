@@ -6,7 +6,7 @@ import json
 from typing import Any
 import uuid
 
-from evolvmem.experience_v2.gate import category_policy, review_guidance, review_deduplication as groups
+from evolvmem.experience_v2.gate import category_policy, review_edit, review_guidance, review_deduplication as groups
 from evolvmem.experience_v2.gate.review_deduplication import group_rows, group_size_expr, representative_filter
 from evolvmem.experience_v2.gate.rules import REASON_CODES
 from evolvmem.experience_v2.writer import (
@@ -263,7 +263,12 @@ class ReviewInboxService:
         edited_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._validate_decision_inputs(user_verdict, user_reason, edited_payload)
-        mark, effective_key = groups.prepare_review(conn, owner_id, proposal_uid, edited_payload)
+        try:
+            edit_check = review_edit.prepare(conn,owner_id,proposal_uid,edited_payload) if user_verdict=='edit_accept' else None
+        except review_edit.review_equivalence.VerificationUnavailable:
+            raise ReviewInboxError('review_edit_verification_unavailable',503) from None
+        mark, effective_key = groups.prepare_review(conn, owner_id, proposal_uid, edited_payload,
+            additional_keys=edit_check.keys() if edit_check else (), edited_source_key=edit_check.final_key if edit_check else None)
         row = conn.execute(
             """
             SELECT uid, op, target_uid, category, kind, problem, solution, reusable_experience,
@@ -306,6 +311,18 @@ class ReviewInboxService:
         if group_ok:
             group_ok = conn.execute(f"SELECT {groups._eligible('p')} FROM experience_proposals p WHERE uid=%s",
                                     (proposal_uid,)).fetchone()[0]
+        edit_peer = None
+        edit_receipts = []
+        writer = self._writer
+        if edit_check:
+            if not group_ok or not review_edit.current_source(conn,owner_id,proposal_uid,edited_payload,effective_key,edit_check):
+                raise ReviewInboxError('review_edit_changed',409)
+            if edit_check.projection is not None:
+                writer = ExperienceWriter(self._secret,embedding_client=edit_check.projection)
+            if edit_check.proposal:
+                edit_peer = review_edit.lock_proposal(conn,owner_id,edit_check)
+                if not edit_peer:
+                    raise ReviewInboxError('review_edit_changed',409)
         gate_verdict, gate_conf, gate_reason = _latest_gate_decision(conn, proposal_uid)
         review_id = f'rev-{uuid.uuid4().hex[:16]}'
         decision_id: str | None = None
@@ -318,17 +335,23 @@ class ReviewInboxService:
                 AND meta_json->>'held_for_category_review'='true'
                 ORDER BY created_at DESC, decision_id DESC LIMIT 1""", (proposal_uid,)).fetchone()
 
-        if mark and user_verdict in ADMITTING_VERDICTS and prop_op == 'add' and not merge:
+        if (mark or edit_check) and user_verdict in ADMITTING_VERDICTS and prop_op == 'add' and not merge:
             edits = edited_payload or {}
             fields = tuple(str(edits.get(k,v)).strip() for k,v in (
                 ('problem',problem), ('solution',solution), ('reusable_experience',reusable_experience)))
             if edits.get('category',category) not in CATEGORIES or not all(fields):
                 raise ReviewInboxError('invalid_edited_payload',400)
             match = groups.matching_notes(conn, owner_id, effective_key, fields,for_write=True)
-            if not match:
+            if not match and mark:
                 proof = conn.execute('SELECT group_proof FROM experience_review_members WHERE owner_id=%s AND proposal_uid=%s',
                                      (owner_id,proposal_uid)).fetchone()[0]
                 match = groups.certified_note(conn,owner_id,proof,(*fields,scope,kind,misbelief),for_write=True)
+            if not match and edit_check and edit_check.note:
+                final_fields = groups.edited_fields((problem,solution,reusable_experience,scope,kind,misbelief,category,source_kind),edits)
+                match = groups.certified_note(conn,owner_id,edit_check.note,final_fields,for_write=True)
+                if not match:
+                    raise ReviewInboxError('review_edit_changed',409)
+                edit_receipts.append(edit_check.note)
             match_layer='L1'
             if not match and gate_verdict=='merge' and user_verdict=='accept' and not edited_payload:
                 prior = conn.execute("""SELECT target_note_id,meta_json->>'review_target_key' FROM proposal_decisions
@@ -356,8 +379,8 @@ class ReviewInboxService:
 
             origin = _SOURCE_KIND_TO_ORIGIN.get(source_kind, 'agent')
             if merge:
-                if mark:
-                    evidence_json = groups.fresh_evidence(conn,owner_id,merge[0],evidence_json,mark[1])
+                if mark or edit_check:
+                    evidence_json = groups.fresh_evidence(conn,owner_id,merge[0],evidence_json,mark[1] if mark else '')
                 write_op = Op(action='merge_evidence', note_id=merge[0], owner_id=owner_id, actor_id=reviewer_id,
                               request_id=f'review:{review_id}', origin=origin, evidence=evidence_json or [],
                               agent_client=agent_client or '', model=model or '')
@@ -427,10 +450,10 @@ class ReviewInboxService:
                 lane='gated',
             )
             try:
-                if mark and merge:
+                if (mark or edit_check) and merge:
                     applied_note = groups.write_merge(conn,self._writer,ticket,write_op)
                 else:
-                    applied_note = self._writer.apply(conn, ticket, write_op)['experience']
+                    applied_note = writer.apply(conn, ticket, write_op)['experience']
             except ExperienceWriteError as exc:
                 raise ReviewInboxError(exc.code, exc.status) from None
             new_state = 'merged' if merge else 'accepted'
@@ -472,7 +495,15 @@ class ReviewInboxService:
         if group_ok:
             groups.close_equivalents(conn,owner_id,reviewer_id,proposal_uid,effective_key,
                                      applied_note['id'] if applied_note else None,
-                                     review_id,self._issuer,self._writer,historical=not mark)
+                                     review_id,self._issuer,self._writer,historical=not mark and not edit_check,
+                                     direct_only=bool(edit_check and not mark))
+        if edit_peer:
+            groups.close_equivalents(conn,owner_id,reviewer_id,proposal_uid,edit_check.proposal['key'],
+                applied_note['id'],review_id,self._issuer,self._writer,direct_only=True)
+            closed = groups.member(conn,owner_id,edit_peer)
+            if closed and closed[2]==proposal_uid:
+                edit_receipts.append(edit_check.proposal)
+        review_edit.record_receipts(conn,decision_id,edit_receipts)
         if category_policy.uses_calibration(conn, owner_id):
             category_policy.evaluate_group(conn, owner_id, source_track, category)
         return {

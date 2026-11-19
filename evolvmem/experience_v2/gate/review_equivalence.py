@@ -20,9 +20,14 @@ PROMPT = (
 )
 
 
+class VerificationUnavailable(RuntimeError):
+    """A human edit with a plausible candidate could not be verified."""
+
+
 def certify(conn, uid, owner, fields, nearby, *, track, session, proposer, model, transport, budget,
-            notes=(),vector=None,threshold=0.88):
-    if not transport or not model or normalize_model_name(model) == normalize_model_name(proposer):
+            notes=(),vector=None,threshold=0.88,require_result=False):
+    can_judge = bool(transport and model and normalize_model_name(model) != normalize_model_name(proposer))
+    if not can_judge and not require_result:
         return None
     from evolvmem.experience_v2.gate import review_deduplication as g
     candidates = {r['uid']:r['similarity'] for r in nearby}
@@ -83,6 +88,8 @@ def certify(conn, uid, owner, fields, nearby, *, track, session, proposer, model
             return set(re.findall(r'[A-Za-z][A-Za-z0-9_.-]*|[0-9]+(?:[.:%/-][0-9]+)*',text))
         if identifiers(fields)!=identifiers(other):
             continue
+        if not can_judge:
+            raise VerificationUnavailable()
         names = ('problem','solution','reusable_experience','scope','kind','misbelief')
         data=json.dumps({'left':dict(zip(names,fields)),'right':dict(zip(names,other))},
                         ensure_ascii=False,separators=(',',':'))
@@ -93,12 +100,18 @@ def certify(conn, uid, owner, fields, nearby, *, track, session, proposer, model
             raw=result.text.strip()
             fenced=re.fullmatch(r'```(?:json)?\s*([\s\S]*?)\s*```',raw,re.I)
             obj=json.loads(fenced[1] if fenced else raw)
-        except (BudgetDeferred,LlmTransportError,ValueError,TypeError):
+        except (BudgetDeferred,LlmTransportError,ValueError,TypeError) as exc:
+            if require_result:
+                raise VerificationUnavailable() from exc
             return None
+        if require_result and (not isinstance(obj,dict) or any(type(obj.get(k)) is not bool for k in FACETS)):
+            raise VerificationUnavailable()
         if not isinstance(obj,dict) or not all(obj.get(k) is True for k in FACETS):
             return None
         score=obj.get('confidence')
         if type(score) not in (int,float) or not 0.95<=score<=1:
+            if require_result:
+                raise VerificationUnavailable()
             return None
         target_kind = 'note' if peer in note_scores else ('historical' if peer in historical else 'proposal')
         return dict(key=key,representative=peer,target_kind=target_kind,

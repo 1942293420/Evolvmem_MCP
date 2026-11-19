@@ -373,7 +373,12 @@
       }
 
       if (!patched) {
+        const editor = o.preserveReviewEditor && s.route === "review-inbox" && mainEl.querySelector("[data-review-editor]");
         mainEl.innerHTML = nextHtml;
+        if (editor) {
+          const nextEditor = mainEl.querySelector("[data-review-editor]");
+          if (nextEditor && nextEditor.dataset.reviewEditor === editor.dataset.reviewEditor) nextEditor.replaceWith(editor);
+        }
       }
       mainEl.dataset.historyLibrary = s.libraryCtx;
       lastRenderRoute = s.route;

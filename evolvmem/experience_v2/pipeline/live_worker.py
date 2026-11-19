@@ -92,6 +92,32 @@ class _LazyEmbedder:
             self._engine = None
 
 
+DEFAULT_JUDGE_MODEL = 'deepseek-chat'
+
+
+def select_endpoint(endpoints, model: str, fallbacks: tuple[str, ...]) -> LlmEndpoint | None:
+    pool = [ep for ep in endpoints.values() if ep is not None]
+    prefix = model.split('-', 1)[0].casefold()
+    for slot in fallbacks:
+        ep = endpoints.get(slot)
+        if ep is not None and ep.model == model:
+            return ep
+    for ep in pool:
+        if ep.model == model:
+            return ep
+    for slot in fallbacks:
+        ep = endpoints.get(slot)
+        if ep is not None and ep.provider.casefold() == prefix:
+            return ep
+    for ep in pool:
+        if ep.provider.casefold() == prefix:
+            return ep
+    for slot in fallbacks:
+        if slot in endpoints:
+            return endpoints[slot]
+    return pool[0] if pool else None
+
+
 def _resolve_transports(
     flash_model: str, strong_model: str, judge_model: str,
     flash_transport: Any, strong_transport: Any, judge_transport: Any,
@@ -101,35 +127,12 @@ def _resolve_transports(
     endpoints = load_llm_endpoints_from_file()
     if not endpoints and flash_transport is None:
         raise RuntimeError('llm_credentials_unavailable')
-    pool = [ep for ep in endpoints.values() if ep is not None]
-
-    def pick(model: str, fallbacks: tuple[str, ...]) -> LlmEndpoint | None:
-        prefix = model.split('-', 1)[0].casefold()
-        for slot in fallbacks:
-            ep = endpoints.get(slot)
-            if ep is not None and ep.model == model:
-                return ep
-        for ep in pool:
-            if ep.model == model:
-                return ep
-        for slot in fallbacks:
-            ep = endpoints.get(slot)
-            if ep is not None and ep.provider.casefold() == prefix:
-                return ep
-        for ep in pool:
-            if ep.provider.casefold() == prefix:
-                return ep
-        for slot in fallbacks:
-            if slot in endpoints:
-                return endpoints[slot]
-        return pool[0] if pool else None
-
-    f_ep = pick(flash_model, ('flash', 'primary', 'fallback'))
+    f_ep = select_endpoint(endpoints, flash_model, ('flash', 'primary', 'fallback'))
     f_tr = flash_transport or (default_http_transport(f_ep) if f_ep else None)
     if f_tr is None:
         raise RuntimeError('llm_flash_transport_unavailable')
-    s_ep = pick(strong_model, ('strong', 'primary', 'fallback'))
-    j_ep = pick(judge_model, ('strong', 'primary', 'fallback'))
+    s_ep = select_endpoint(endpoints, strong_model, ('strong', 'primary', 'fallback'))
+    j_ep = select_endpoint(endpoints, judge_model, ('strong', 'primary', 'fallback'))
     s_tr = strong_transport or (default_http_transport(s_ep) if s_ep else f_tr)
     j_tr = judge_transport or (default_http_transport(j_ep) if j_ep else s_tr)
     return f_tr, s_tr, j_tr
@@ -232,7 +235,7 @@ def _advance_source(conn, scheduler, reader, owner, version, source, predecessor
 def run_live_pipeline_tick(
     conn, *, history_reader: HistoryReader, since: str, owner_id: str | None = None,
     policy: ProductPolicy | None = None, limit: int = 30, now: datetime | None = None,
-    flash_model: str = 'deepseek-v4-flash', strong_model: str = 'deepseek-chat', judge_model: str = 'deepseek-chat',
+    flash_model: str = 'deepseek-v4-flash', strong_model: str = 'deepseek-chat', judge_model: str = DEFAULT_JUDGE_MODEL,
     flash_transport: Callable[..., dict[str, Any]] | None = None,
     strong_transport: Callable[..., dict[str, Any]] | None = None,
     judge_transport: Callable[..., dict[str, Any]] | None = None,

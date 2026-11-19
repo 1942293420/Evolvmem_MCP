@@ -166,15 +166,19 @@ def group_size_expr(alias='p'):
         THEN GREATEST(1,(SELECT COUNT(*) {group_rows(alias)})) ELSE 1 END"""
 
 
-def peers(conn, owner, uid, key, historical=False):
-    return conn.execute(f"""SELECT p.uid,p.source_kind,p.agent_client,p.model,p.evidence_json,m.evidence_source
+def peers(conn, owner, uid, key, historical=False, direct_only=False):
+    rows = conn.execute(f"""SELECT p.uid,p.source_kind,p.agent_client,p.model,p.evidence_json,m.evidence_source,
+        p.problem,p.solution,p.reusable_experience,p.scope,p.kind,p.misbelief
         FROM experience_review_members m JOIN experience_proposals p ON p.uid=m.proposal_uid
         WHERE m.owner_id=%s AND p.owner_id=m.owner_id AND p.uid<>%s AND m.rule_key=%s
           AND (m.historical_anchor IS NULL OR m.historical_anchor=%s OR NOT EXISTS (
               SELECT FROM experience_proposals h WHERE h.uid=m.historical_anchor AND h.owner_id=m.owner_id
                 AND {_eligible('h')}))
           AND (NOT %s OR m.historical_anchor=%s) AND m.closed_with IS NULL AND {_eligible('p')}
-        ORDER BY p.uid FOR UPDATE OF p""", (owner, uid, key, uid, historical, uid)).fetchall()
+        AND (NOT %s OR (m.historical_anchor IS NULL AND m.content_key=m.rule_key AND p.op='add'
+              AND p.source_kind IN ('pipeline','agent') AND NOT p.pinned AND p.importance<8 AND p.kind<>'habit'))
+        ORDER BY p.uid FOR UPDATE OF p""", (owner, uid, key, uid, historical, uid, direct_only)).fetchall()
+    return [row[:6] for row in rows if not direct_only or rule_key(*row[6:])==key]
 
 
 def similar(conn, owner, uid, vector, threshold):
@@ -331,7 +335,16 @@ def write_merge(conn, writer, ticket, op):
     return _row_to_note(row)
 
 
-def prepare_review(conn, owner, uid, edits):
+def edited_fields(row, edits):
+    p,s,r,scope,kind,misbelief,category,source_kind = row
+    fields = tuple(str(edits.get(k,v)).strip() for k,v in (('problem',p),('solution',s),('reusable_experience',r)))
+    if source_kind == 'agent' or (edits.get('category',category),*fields) != (category,p,s,r):
+        from evolvmem.experience_v2.pitfall_trigger import without_signature
+        scope = without_signature(scope)
+    return (*fields,scope,kind,misbelief)
+
+
+def prepare_review(conn, owner, uid, edits, *, additional_keys=(), edited_source_key=None):
     mark = member(conn,owner,uid)
     if not mark:
         row = conn.execute("""SELECT problem,solution,reusable_experience,scope,kind,misbelief
@@ -340,7 +353,9 @@ def prepare_review(conn, owner, uid, edits):
         if not row:
             return None,None
         key = rule_key(*row)
-        lock_keys(conn,owner,[key])
+        lock_keys(conn,owner,[key,edited_source_key,*additional_keys])
+        if edited_source_key:
+            return None,edited_source_key
         linked = conn.execute("""SELECT 1 FROM experience_review_members WHERE owner_id=%s
             AND historical_anchor=%s AND closed_with IS NULL LIMIT 1""",(owner,uid)).fetchone()
         if edits and any(edits.get(field,value)!=value for field,value in zip(
@@ -351,23 +366,18 @@ def prepare_review(conn, owner, uid, edits):
     if edits:
         row = conn.execute("""SELECT problem,solution,reusable_experience,scope,kind,misbelief,category,source_kind
             FROM experience_proposals WHERE uid=%s AND owner_id=%s""",(uid,owner)).fetchone()
-        p,s,r,scope,kind,misbelief,category,source_kind = row
-        fields = tuple(str(edits.get(k,v)).strip() for k,v in (('problem',p),('solution',s),('reusable_experience',r)))
-        if source_kind == 'agent' or (edits.get('category',category),*fields) != (category,p,s,r):
-            from evolvmem.experience_v2.pitfall_trigger import without_signature
-            scope = without_signature(scope)
-        edited_key = rule_key(*fields,scope,kind,misbelief)
-        if edited_key != rule_key(p,s,r,row[3],kind,misbelief):
+        edited_key = rule_key(*edited_fields(row, edits))
+        if edited_key != rule_key(*row[:6]):
             effective_key = edited_key
-    lock_keys(conn,owner,[mark[0],effective_key])
+    lock_keys(conn,owner,[mark[0],effective_key,*additional_keys])
     return member(conn, owner, uid), effective_key
 
 
-def close_equivalents(conn, owner, reviewer, uid, key, note_id, review_id, issuer, writer, historical=False):
+def close_equivalents(conn, owner, reviewer, uid, key, note_id, review_id, issuer, writer, historical=False, direct_only=False):
     from evolvmem.experience_v2.writer import Op
     import uuid
     from evolvmem.experience_v2.gate import review_guidance
-    for peer, source_kind, client, model, evidence, source in peers(conn,owner,uid,key,historical):
+    for peer, source_kind, client, model, evidence, source in peers(conn,owner,uid,key,historical,direct_only):
         if any(ref.get('needs_check') and ref.get('proposal_uid')!=uid
                for ref in review_guidance.for_proposal(conn,owner,peer,freeze=True)):
             continue

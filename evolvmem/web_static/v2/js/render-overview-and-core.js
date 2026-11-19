@@ -228,6 +228,7 @@
     const hideGate = sel && s.shadowMode && sel.status === "pending";
     const blindTest = sel && !hideGate && E.reviewGates.lastStep(sel.gateChain, function (d) { return d.layer === "L2a" || d.layer === "L2b"; });
     const isEdit = sel && s.editingUid === sel.uid;
+    const submitting = sel && E.api?.reviewSubmitting?.(sel.uid);
 
     return `
       <div class="page-head">
@@ -306,7 +307,7 @@
             ${sel.review ? "<p><strong>你的审核理由</strong>　" + esc([sel.review.user_reason && E.reviewGates.reasonName(sel.review.user_reason), sel.review.note].filter(Boolean).join(" · ") || "当时没有填写") + "</p>" : ""}
 
             ${isEdit ? `
-              <div style="display:flex;flex-direction:column;gap:12px">
+              <div data-review-editor="${esc(sel.uid)}" style="display:flex;flex-direction:column;gap:12px">
                 <label><div><strong>核心问题描述</strong></div><input type="text" id="edit-prob-${esc(sel.uid)}" maxlength="120" style="width:100%" value="${esc(sel.problem)}" /></label>
                 <label><div><strong>验证解决办法</strong></div><textarea id="edit-sol-${esc(sel.uid)}" rows="3" maxlength="240" style="width:100%">${esc(sel.solution)}</textarea></label>
                 <label><div><strong>可复用经验准则</strong></div><input type="text" id="edit-reus-${esc(sel.uid)}" maxlength="120" style="width:100%" value="${esc(sel.reusable)}" /></label>
@@ -346,6 +347,7 @@
             `}
 
             ${sel.status === "pending" && !isEdit ? `
+              <fieldset ${submitting ? "disabled" : ""} style="display:grid;gap:12px;min-width:0;border:0;margin:0;padding:0">
               <label><strong>审核理由（选填）</strong><textarea data-review-note="${esc(sel.uid)}" maxlength="1000" rows="2" style="width:100%" placeholder="写下为什么值得存，或需要补什么。">${esc(sel.reasonDraft || "")}</textarea></label>
               <div class="tag-row" aria-label="常用审核理由">${["已有原始证据", "以后还能复用", "已写清适用范围"].map(function (x) { return '<button type="button" class="btn btn-sm" data-act="review-note-choice" data-uid="' + esc(sel.uid) + '" data-note="' + esc(x) + '">' + esc(x) + "</button>"; }).join("")}</div>
               <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
@@ -363,6 +365,8 @@
                   </div>
                 </div>
               ` : ""}
+              </fieldset>
+              ${submitting ? '<span role="status">正在提交…</span>' : ""}
             ` : ""}
 
             <div class="l3-bar">

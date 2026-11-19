@@ -344,9 +344,53 @@ const server = http.createServer(async (req, res) => {
     assert.equal(await dialog.locator('.gate-step .badge').allTextContents().then(labels => labels.every(x => x === '盲审中')), true);
     assert.doesNotMatch(await dialog.innerText(), /rule-l0|建议不入库|1\.0/);
     await page.keyboard.press('Escape');
-    await Promise.all([page.waitForResponse(r=>r.url().includes('/review-inbox?')),
-      page.getByRole('button',{name:'通过并正式入库',exact:false}).click()]);
-    assert.equal(lastReview.user_verdict,'accept'); assert.equal(lastReview.note,'已注明平台并复核运费');
+
+    await page.getByRole('button',{name:'编辑措辞',exact:false}).click();
+    await page.locator('#edit-sol-second').fill('保留并核对审核修订');
+    await page.getByRole('button',{name:'保存修订'}).click();
+    const approve=page.locator('[data-act="approve-prop"][data-uid="second"]');
+    let finishPost, startedPost, decisionRequests=0;
+    const waitingPost=new Promise(resolve=>{startedPost=resolve;});
+    const releasePost=new Promise(resolve=>{finishPost=resolve;});
+    let startedRetry, releaseRetry;
+    const retryStarted=new Promise(resolve=>{startedRetry=resolve;});
+    const finishRetry=new Promise(resolve=>{releaseRetry=resolve;});
+    await page.route('**/api/console-v2/review-inbox/decide', async route=>{
+      decisionRequests++;
+      if(decisionRequests===1){
+        startedPost(); await releasePost;
+        return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({ok:false,error:'review_edit_verification_unavailable'})});
+      }
+      if(decisionRequests===2){startedRetry();await finishRetry;}
+      return route.continue();
+    });
+    const btnBox=await approve.boundingBox();
+    await page.mouse.dblclick(btnBox.x+btnBox.width/2,btnBox.y+btnBox.height/2);
+    await waitingPost;
+    try {
+      await page.getByRole('status').filter({hasText:'正在提交'}).waitFor({timeout:3000});
+      assert.equal(await approve.isDisabled(),true);
+      assert.equal(decisionRequests,1);
+    } finally { finishPost(); }
+    await page.getByText('暂时无法核对修订稿与相似经验。本次未采纳，修订内容已保留，请稍后重试。').waitFor();
+    assert.equal(await approve.isEnabled(),true);
+    assert.equal(await noteField.inputValue(),'已注明平台并复核运费');
+    await page.getByText('保留并核对审核修订',{exact:true}).waitFor();
+    await approve.click(); await retryStarted;
+    try {
+      await page.locator('#proposal-open-first').click();
+      await page.getByRole('button',{name:'编辑措辞',exact:false}).click();
+      await page.locator('#edit-sol-first').fill('正在编辑另一张卡');
+      const refreshed=page.waitForResponse(r=>r.url().includes('/review-inbox?'));
+      releaseRetry(); await refreshed;
+      await page.getByRole('button',{name:'新会话队列 (2)',exact:true}).waitFor();
+      assert.equal(await page.locator('#edit-sol-first').inputValue(),'正在编辑另一张卡');
+      await page.getByRole('button',{name:'取消',exact:true}).click();
+    } finally { releaseRetry(); }
+    checks.push('double-click sends one edited decision, retry preserves edits and a delayed response preserves the next open editor');
+    assert.equal(decisionRequests,2); assert.equal(lastReview.user_verdict,'edit_accept');
+    assert.equal(lastReview.edited_payload.solution,'保留并核对审核修订'); assert.equal(lastReview.note,'已注明平台并复核运费');
+    await page.unroute('**/api/console-v2/review-inbox/decide');
     await page.getByRole('button',{name:'新会话队列 (2)',exact:true}).waitFor();
     assert.equal(await proposal.count(),0);
     await page.getByRole('button',{name:'已处理记录',exact:true}).click();
