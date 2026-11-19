@@ -106,7 +106,8 @@ def get_overview(console: Any, policy: Any, session: Any, params: dict[str, Any]
             """
             SELECT COUNT(*) FILTER (WHERE status = 'active' AND deleted_at IS NULL)::int,
                    COUNT(*) FILTER (WHERE status = 'challenger' AND deleted_at IS NULL)::int,
-                   COUNT(*) FILTER (WHERE status = 'retired')::int
+                   COUNT(*) FILTER (WHERE status = 'retired')::int,
+                   COUNT(*) FILTER (WHERE status = 'active' AND deleted_at IS NULL AND kind = 'habit')::int
             FROM experience_notes
             WHERE owner_id = %s
             """,
@@ -115,11 +116,51 @@ def get_overview(console: Any, policy: Any, session: Any, params: dict[str, Any]
         active_cnt = int(notes_row[0]) if notes_row else 0
         probation_cnt = int(notes_row[1]) if (notes_row and is_owner) else 0
         retired_cnt = int(notes_row[2]) if (notes_row and is_owner) else 0
+        active_habits_cnt = int(notes_row[3]) if notes_row else 0
+
+        category_counts: dict[str, int] = {
+            '系统环境经验': 0,
+            '业务经验': 0,
+            '前端经验': 0,
+            '数据经验': 0,
+        }
+        for cat, cnt in conn.execute(
+            """
+            SELECT category, COUNT(*)::int
+            FROM experience_notes
+            WHERE owner_id = %s AND status = 'active' AND deleted_at IS NULL
+            GROUP BY category
+            """,
+            (owner_id,),
+        ).fetchall():
+            category_counts[str(cat)] = int(cnt)
+
+        overview_notes = [
+            {
+                'id': r[0], 'category': r[1], 'kind': r[2] or 'pitfall',
+                'problem': r[3], 'reusable_experience': r[4] or '',
+                'stability': r[5], 'pinned': bool(r[6]), 'status': r[7],
+                'updated_at': iso(r[8]),
+            }
+            for r in conn.execute(
+                """
+                SELECT id, category, kind, problem, reusable_experience,
+                       stability, pinned, status, updated_at
+                FROM experience_notes
+                WHERE owner_id = %s AND status = 'active' AND deleted_at IS NULL
+                ORDER BY pinned DESC, importance DESC, updated_at DESC
+                LIMIT 12
+                """,
+                (owner_id,),
+            ).fetchall()
+        ]
 
         pending_live = 0
         pending_backfill = 0
+        promoted_groups = 0
         circuits: list[dict[str, Any]] = []
         recent_events: list[dict[str, Any]] = []
+        reputation: list[dict[str, Any]] = []
         funnel = None
         if is_owner:
             for tr, cnt in conn.execute(
@@ -140,6 +181,15 @@ def get_overview(console: Any, policy: Any, session: Any, params: dict[str, Any]
                     pending_live = int(cnt)
                 elif tr == 'backfill':
                     pending_backfill = int(cnt)
+            pg_row = conn.execute(
+                """
+                SELECT COUNT(*)::int
+                FROM category_gate_policy
+                WHERE owner_id = %s AND mode IN ('partial', 'auto')
+                """,
+                (owner_id,),
+            ).fetchone()
+            promoted_groups = int(pg_row[0]) if pg_row else 0
             circuits = [
                 {'track': c[0], 'paused': bool(c[1]), 'pause_reason': c[2] or '', 'updated_at': iso(c[3])}
                 for c in conn.execute(
@@ -167,6 +217,7 @@ def get_overview(console: Any, policy: Any, session: Any, params: dict[str, Any]
                     (owner_id,),
                 ).fetchall()
             ]
+            reputation = _model_reputation_rollup(conn, owner_id)
             funnel = query_interception_funnel(conn, owner_id=owner_id)
 
     return {
@@ -180,11 +231,16 @@ def get_overview(console: Any, policy: Any, session: Any, params: dict[str, Any]
             'active_notes': active_cnt,
             'probation_notes': probation_cnt,
             'retired_notes': retired_cnt,
+            'active_habits': active_habits_cnt,
+            'promoted_groups': promoted_groups if is_owner else None,
             'pending_live': pending_live,
             'pending_backfill': pending_backfill,
             'intercepted_total': (funnel or {}).get('total_intercepted', 0),
             'rescued_total': (funnel or {}).get('rescued_total', 0),
         },
+        'category_counts': category_counts,
+        'overview_notes': overview_notes,
+        'model_reputation': reputation,
         'interception_funnel': funnel,
         'circuits': circuits,
         'recent_events': recent_events,

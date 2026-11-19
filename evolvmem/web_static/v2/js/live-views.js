@@ -3,11 +3,246 @@
   const E = root.EvolvMemV2, esc = E.esc;
   const preview = { overview: E.views.overview, evolution: E.views.evolution, skills: E.views.skills, control: E.views.control };
   function value(v, unit) { return v == null ? "待加载" : esc(v) + (unit || ""); }
-  function kpi(title, v, badge, sub, isLibraryName) {
-    return '<div class="kpi-card"><div class="kpi-label"><span>' + esc(title) + '</span>' +
-      (badge ? '<span class="badge">' + esc(badge) + '</span>' : '') +
-      '</div><div class="kpi-value' + (isLibraryName ? ' overview-library-value' : '') + '">' + v + '</div>' +
-      (sub ? '<div class="kpi-sub">' + esc(sub) + '</div>' : '') + '</div>';
+  function kpi(title, v, dotColor, badge, actAttr, isLibraryName) {
+    const tag = actAttr ? "button" : "div";
+    const extra = actAttr ? ' type="button" ' + actAttr : "";
+    return '<' + tag + ' class="kpi-card"' + extra + '><div class="kpi-label"><span>' + esc(title) + '</span>' +
+      (badge ? '<span class="badge">' + esc(badge) + '</span>' :
+        (dotColor ? '<span class="metric-accent-dot" style="background:' + dotColor + '"></span>' : '')) +
+      '</div><div class="kpi-value' + (isLibraryName ? ' overview-library-value' : '') + '">' + v + '</div></' + tag + '>';
+  }
+
+  const OBS_CATEGORIES = ["系统环境经验", "业务经验", "前端经验", "数据经验"];
+  const OBS_CAT_META = {
+    "系统环境经验": { short: "系统环境", code: "SYS", color: "var(--cat-sys)", lensColor: "var(--cat-sys-lens)", cx: 215, cy: 86, rx: 144, ry: 50, seed: 20261119 },
+    "业务经验": { short: "业务", code: "BIZ", color: "var(--cat-biz)", lensColor: "var(--cat-biz-lens)", cx: 545, cy: 86, rx: 140, ry: 50, seed: 20271091 },
+    "前端经验": { short: "前端", code: "FE", color: "var(--cat-fe)", lensColor: "var(--cat-fe-lens)", cx: 235, cy: 158, rx: 134, ry: 40, seed: 20282063 },
+    "数据经验": { short: "数据", code: "DATA", color: "var(--cat-data)", lensColor: "var(--cat-data-lens)", cx: 545, cy: 158, rx: 130, ry: 40, seed: 20293037 }
+  };
+
+  function mulberry32(seed) {
+    return function () {
+      let t = (seed += 0x6d2b79f5);
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  let cachedStarsKey = "";
+  let cachedStars = null;
+  function getLiveClusterStars(byCat) {
+    const key = OBS_CATEGORIES.map(function (c) { return byCat[c] || 0; }).join(",");
+    if (cachedStars && cachedStarsKey === key) return cachedStars;
+    const out = [];
+    OBS_CATEGORIES.forEach(function (cat) {
+      const c = OBS_CAT_META[cat];
+      const rand = mulberry32(c.seed);
+      const count = Math.max(0, Math.min(220, Number(byCat[cat]) || 0));
+      for (let i = 0; i < count; i++) {
+        const angle = rand() * Math.PI * 2;
+        const dist = Math.pow(rand(), 0.62);
+        const x = Math.max(28, Math.min(752, c.cx + Math.cos(angle) * c.rx * dist));
+        const y = Math.max(22, Math.min(200, c.cy + Math.sin(angle) * c.ry * dist));
+        const r = 1.3 + rand() * 1.6;
+        out.push({ x: x.toFixed(1), y: y.toFixed(1), r: r.toFixed(2), cat: cat });
+      }
+    });
+    cachedStarsKey = key;
+    cachedStars = out;
+    return out;
+  }
+
+  function getLiveCategoryCounts(s) {
+    const src = (s.liveMetrics && s.liveMetrics._categoryCounts) || s.expCategoryCounts || null;
+    const byCat = { "系统环境经验": 0, "业务经验": 0, "前端经验": 0, "数据经验": 0 };
+    if (src && typeof src === "object") {
+      OBS_CATEGORIES.forEach(function (cat) { byCat[cat] = Math.max(0, Number(src[cat]) || 0); });
+    }
+    const catSum = OBS_CATEGORIES.reduce(function (acc, cat) { return acc + byCat[cat]; }, 0);
+    const activeTotal = s.liveMetrics && s.liveMetrics.active_notes != null ? Number(s.liveMetrics.active_notes) || 0 : catSum;
+    return { byCat: byCat, total: src ? catSum : activeTotal, hasBreakdown: !!src };
+  }
+
+  function getOverviewLandmarks(s) {
+    const pool = (Array.isArray(s.overviewNotes) && s.overviewNotes.length)
+      ? s.overviewNotes
+      : (Array.isArray(s.experiences) ? s.experiences.filter(function (x) { return x.status === "active"; }) : []);
+    const perCatIdx = { "系统环境经验": 0, "业务经验": 0, "前端经验": 0, "数据经验": 0 };
+    const offsets = [
+      [0, 0], [-56, -16], [54, 14], [-34, 24], [48, -22], [-78, 10],
+      [78, -6], [-18, -26], [24, 26], [-64, 22], [68, 20], [10, -14]
+    ];
+    return pool.slice(0, 12).map(function (note) {
+      const cat = OBS_CAT_META[note.category] ? note.category : "系统环境经验";
+      const m = OBS_CAT_META[cat];
+      const idx = perCatIdx[cat]++;
+      const off = offsets[idx % offsets.length];
+      const x = Math.max(46, Math.min(734, m.cx + off[0]));
+      const y = Math.max(34, Math.min(188, m.cy + off[1]));
+      return { note: note, x: x, y: y };
+    });
+  }
+
+  E.renderLiveStarDockInner = function (note, activeTotal) {
+    if (!note) {
+      const msg = activeTotal > 0
+        ? "当前知识库共有 " + esc(activeTotal) + " 条有效经验，可按四分类检索或新增结构化经验。"
+        : "当前知识库暂无有效经验；审阅入库或手工新增后将在此实时点亮记忆星云。";
+      return '<div style="min-width:0;flex:1"><div class="star-dock-title">' + msg + '</div></div>' +
+        '<button type="button" class="btn btn-primary btn-sm" style="flex-shrink:0" data-act="goto-tab" data-route="experiences">进入经验库 →</button>';
+    }
+    const meta = OBS_CAT_META[note.category] || OBS_CAT_META["系统环境经验"];
+    const stabTxt = note.stability != null ? "稳定度 " + Math.round(Number(note.stability) * 100) + "%" : "待首次验证";
+    const sub = note.reusable ? note.reusable + " · " + stabTxt : stabTxt;
+    return '<div style="display:flex;align-items:center;gap:9px;min-width:0;flex:1">' +
+      '<span style="display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:4px;background:rgba(255,255,255,0.09);color:' + meta.lensColor + ';font-size:11.5px;font-weight:660;flex-shrink:0">' +
+      '<span class="dot" style="background:' + meta.lensColor + '"></span>' + esc(meta.short) + '</span>' +
+      '<div style="min-width:0;flex:1"><div class="star-dock-title truncate">' + esc(note.problem) + '</div>' +
+      '<div class="star-dock-meta truncate">' + esc(sub) + '</div></div></div>' +
+      '<button type="button" class="btn btn-primary btn-sm" style="flex-shrink:0" data-act="click-star" data-expid="' + esc(note.id) + '">阅读详情 →</button>';
+  };
+
+  function renderLiveObservatory(s) {
+    const catStats = getLiveCategoryCounts(s);
+    const filterCat = s.starCatFilter || "all";
+    const mode = s.obsViewMode || "constellation";
+
+    if (mode === "distribution") {
+      const denom = Math.max(1, catStats.total);
+      return '<div class="cat-dist-stack">' + OBS_CATEGORIES.map(function (cat) {
+        const m = OBS_CAT_META[cat];
+        const cnt = catStats.byCat[cat] || 0;
+        const pct = catStats.total > 0 ? Math.round((cnt / denom) * 100) : 0;
+        return '<button type="button" class="cat-dist-row" data-act="jump-exp-cat" data-val="' + esc(cat) + '">' +
+          '<span style="display:inline-flex;align-items:center;gap:6px;font-weight:640">' +
+          '<span class="dot" style="background:' + m.color + '"></span>' + esc(m.short) + '</span>' +
+          '<div class="cat-dist-track"><div class="cat-dist-fill" style="width:' + pct + '%;background:' + m.color + '"></div></div>' +
+          '<span class="mono" style="text-align:right;font-weight:660;color:var(--ink-secondary)">' + cnt + ' <small class="muted">(' + pct + '%)</small></span></button>';
+      }).join("") + '</div>';
+    }
+
+    const bgStars = getLiveClusterStars(catStats.byCat);
+    const landmarkNodes = getOverviewLandmarks(s);
+    const hovered = landmarkNodes.find(function (ln) { return ln.note.id === s.overviewHoveredStarId; }) || landmarkNodes[0] || null;
+    const edges = [];
+    for (let i = 0; i < landmarkNodes.length; i++) {
+      for (let j = i + 1; j < landmarkNodes.length; j++) {
+        const a = landmarkNodes[i], b = landmarkNodes[j];
+        const dx = a.x - b.x, dy = a.y - b.y;
+        const dist = Math.hypot(dx, dy);
+        if ((a.note.category === b.note.category && dist < 190) || (edges.length < 9 && dist < 240)) {
+          edges.push([i, j]);
+          if (edges.length >= 10) break;
+        }
+      }
+      if (edges.length >= 10) break;
+    }
+
+    return '<div class="observatory-lens">' +
+      '<svg class="observatory-svg" viewBox="0 0 780 222" role="img" aria-label="四分类进化记忆星云观测台">' +
+      '<defs><radialGradient id="liveJadeCoreGlow" cx="50%" cy="50%" r="52%">' +
+      '<stop offset="0%" stop-color="#34d399" stop-opacity="0.16" />' +
+      '<stop offset="65%" stop-color="#0c6957" stop-opacity="0.06" />' +
+      '<stop offset="100%" stop-color="#0a1612" stop-opacity="0" />' +
+      '</radialGradient></defs>' +
+      '<ellipse cx="390" cy="111" rx="315" ry="96" fill="url(#liveJadeCoreGlow)" />' +
+      '<ellipse cx="390" cy="111" rx="284" ry="84" fill="none" stroke="var(--lens-grid)" stroke-dasharray="3 6" />' +
+      '<ellipse cx="390" cy="111" rx="166" ry="50" fill="none" stroke="var(--lens-grid)" stroke-dasharray="2 5" />' +
+      '<line x1="26" y1="111" x2="754" y2="111" stroke="var(--lens-grid)" stroke-opacity="0.55" />' +
+      '<line x1="390" y1="14" x2="390" y2="208" stroke="var(--lens-grid)" stroke-opacity="0.55" />' +
+      '<text x="42" y="28" fill="var(--lens-muted)" font-size="10" font-family="var(--font-mono)" opacity="0.74">SYS · ' + catStats.byCat["系统环境经验"] + '</text>' +
+      '<text x="738" y="28" text-anchor="end" fill="var(--lens-muted)" font-size="10" font-family="var(--font-mono)" opacity="0.74">BIZ · ' + catStats.byCat["业务经验"] + '</text>' +
+      '<text x="42" y="206" fill="var(--lens-muted)" font-size="10" font-family="var(--font-mono)" opacity="0.74">FE · ' + catStats.byCat["前端经验"] + '</text>' +
+      '<text x="738" y="206" text-anchor="end" fill="var(--lens-muted)" font-size="10" font-family="var(--font-mono)" opacity="0.74">DATA · ' + catStats.byCat["数据经验"] + '</text>' +
+      '<g>' + bgStars.map(function (st) {
+        const meta = OBS_CAT_META[st.cat] || OBS_CAT_META["系统环境经验"];
+        const dim = filterCat !== "all" && filterCat !== st.cat;
+        return '<circle cx="' + st.x + '" cy="' + st.y + '" r="' + st.r + '" fill="' + meta.lensColor + '" opacity="' + (dim ? "0.10" : "0.48") + '" />';
+      }).join("") + '</g>' +
+      '<g>' + edges.map(function (pair) {
+        const a = landmarkNodes[pair[0]], b = landmarkNodes[pair[1]];
+        const dim = filterCat !== "all" && filterCat !== a.note.category && filterCat !== b.note.category;
+        return '<line class="synapse-link" x1="' + a.x + '" y1="' + a.y + '" x2="' + b.x + '" y2="' + b.y + '" stroke="#6ee7b7" stroke-opacity="' + (dim ? "0.08" : "0.34") + '" stroke-width="1.15" stroke-dasharray="4 5" />';
+      }).join("") + '</g>' +
+      '<g>' + landmarkNodes.map(function (ln) {
+        const n = ln.note;
+        const meta = OBS_CAT_META[n.category] || OBS_CAT_META["系统环境经验"];
+        const dim = filterCat !== "all" && filterCat !== n.category;
+        const isSel = hovered && hovered.note.id === n.id;
+        const r = n.pinned ? 6.2 : 5.1;
+        return '<g class="star-node" tabindex="0" role="button" aria-label="' + esc(n.problem) + '" data-act="click-star" data-expid="' + esc(n.id) + '" data-star-hover="' + esc(n.id) + '" style="opacity:' + (dim ? "0.22" : "1") + '">' +
+          '<circle cx="' + ln.x + '" cy="' + ln.y + '" r="14" fill="transparent" />' +
+          '<circle class="star-halo" cx="' + ln.x + '" cy="' + ln.y + '" r="12.5" fill="' + meta.lensColor + '" opacity="' + (isSel ? "0.28" : "0") + '" />' +
+          '<circle class="star-ring" cx="' + ln.x + '" cy="' + ln.y + '" r="9.5" fill="none" stroke="' + meta.lensColor + '" stroke-width="1.2" opacity="' + (isSel ? "0.8" : "0") + '" />' +
+          '<circle class="star-core" cx="' + ln.x + '" cy="' + ln.y + '" r="' + r + '" fill="' + meta.lensColor + '" stroke="#081410" stroke-width="1.8" /></g>';
+      }).join("") + '</g>' +
+      '</svg>' +
+      '<div class="star-dock" id="star-dock">' + E.renderLiveStarDockInner(hovered ? hovered.note : null, catStats.total) + '</div>' +
+      '</div>' +
+      '<div class="observatory-footer">' +
+        '<div class="obs-pill-group">' +
+          '<button type="button" class="btn btn-sm ' + (filterCat === "all" ? "btn-primary" : "") + '" data-act="star-cat" data-val="all">全部 (' + catStats.total + ')</button>' +
+          OBS_CATEGORIES.map(function (cat) {
+            const m = OBS_CAT_META[cat];
+            const cnt = catStats.byCat[cat] || 0;
+            return '<button type="button" class="btn btn-sm ' + (filterCat === cat ? "btn-primary" : "") + '" data-act="star-cat" data-val="' + esc(cat) + '">' +
+              '<span class="dot" style="background:' + m.color + '"></span>' + esc(m.short) + ' (' + cnt + ')</button>';
+          }).join("") +
+        '</div>' +
+        '<span class="obs-hint">悬停亮点预览 · 点击直达经验阅读</span>' +
+      '</div>';
+  }
+
+  function renderLiveRightPulsePanel(s, libraryName) {
+    const rep = Array.isArray(s.overviewReputation) ? s.overviewReputation : [];
+    const circuits = Array.isArray(s.overviewCircuits) ? s.overviewCircuits : [];
+    const changes = Array.isArray(s.changesStream) ? s.changesStream : [];
+    const tab = s.overviewHubTab || ((rep.length || circuits.length) ? "agents" : "changes");
+    const m = s.liveMetrics || {};
+
+    if (tab === "changes") {
+      return (changes.length
+        ? '<div class="change-feed">' + changes.slice(0, 6).map(function (c) {
+            return '<div class="change-item"><div style="min-width:0;flex:1">' +
+              '<div style="font-weight:620;color:var(--ink);line-height:1.42">' + esc(c.action) + '</div>' +
+              '<div class="muted mono" style="font-size:11.4px">' + esc(c.actor || "system") + (c.model && c.model !== "unknown" ? " · " + esc(c.model) : "") + '</div></div>' +
+              '<span class="muted mono" style="font-size:11.4px;white-space:nowrap">' + esc(c.ts) + '</span></div>';
+          }).join("") + '</div>'
+        : '<div class="hub-banner"><div style="font-weight:660;font-size:13.2px">PostgreSQL 17 权威记忆库</div>' +
+          '<span class="badge ' + (E.canWrite() ? "badge-brand" : "") + '">' + (E.canWrite() ? "本人可读写" : "授权只读") + '</span></div>' +
+          '<p class="muted" style="font-size:13px;padding:6px 2px">当前暂无近期经验变更记录。</p>') +
+        '<div class="hub-foot"><span class="truncate muted">近期记录 ' + esc(changes.length) + ' 条</span>' +
+        (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">审阅箱 →</button>' :
+          '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="experiences">经验库 →</button>') + '</div>';
+    }
+
+    const trackNames = { live: "新会话提炼通道", backfill: "历史回填通道" };
+    const maxRepRows = circuits.length ? 3 : 5;
+    return '<div class="hub-banner">' +
+      '<div style="font-weight:700;font-size:13.4px;color:var(--ink)">PostgreSQL 17 权威记忆库</div>' +
+      '<span class="badge ' + (s.r9Tripped ? "badge-danger" : (E.canWrite() ? "badge-ok" : "")) + '">' +
+      (s.r9Tripped ? "存在熔断暂停" : (E.canWrite() ? "本人可读写" : "授权只读")) + '</span></div>' +
+      '<div class="hub-list">' +
+      (rep.length ? rep.slice(0, maxRepRows).map(function (r) {
+        const throttled = r.alert === "low_acceptance_rate";
+        return '<div class="hub-row"><div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+          '<span class="dot ' + (throttled ? "dot-warn" : "dot-ok") + '"></span>' +
+          '<div style="min-width:0"><div class="truncate" style="font-weight:640;font-size:13px;color:var(--ink)">' + esc(r.agent_client) + '</div>' +
+          '<div class="muted mono truncate" style="font-size:11.4px">' + esc(r.model) + ' · 提议 ' + esc(r.proposed) + ' · 入库 ' + esc(r.accepted) + '</div></div></div>' +
+          '<span class="badge ' + (throttled ? "badge-warn" : "badge-brand") + '" style="flex-shrink:0">' + (throttled ? "限流" : "配额 " + esc(r.effective_quota)) + '</span></div>';
+      }).join("") : "") +
+      (circuits.length ? circuits.map(function (c) {
+        return '<div class="hub-row"><div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+          '<span class="dot ' + (c.paused ? "dot-warn" : "dot-ok") + '"></span>' +
+          '<span class="truncate" style="font-weight:620;font-size:13px">' + esc(trackNames[c.track] || c.track) + '</span></div>' +
+          '<span class="badge ' + (c.paused ? "badge-danger" : "badge-ok") + '">' + (c.paused ? "已暂停" : "运行中") + '</span></div>';
+      }).join("") : "") +
+      (!rep.length && !circuits.length ? '<p class="muted" style="font-size:13px;padding:6px 2px">当前库尚无模型提炼或管线记录。</p>' : "") +
+      '</div>' +
+      '<div class="hub-foot"><div class="truncate"><strong>' + esc(libraryName) + '</strong>' +
+      (m.intercepted_total ? ' <span class="muted">· 已拦截 ' + esc(m.intercepted_total) + ' · 救回 ' + esc(m.rescued_total || 0) + '</span>' : '') +
+      '</div><button type="button" class="btn btn-sm" style="flex-shrink:0" data-act="goto-tab" data-route="control">权限底座 →</button></div>';
   }
 
   function catDotClass(cat) {
@@ -59,37 +294,61 @@
   E.views.overview = function () {
     if (!E.isProduction()) return preview.overview();
     const s = E.state, m = s.liveMetrics || {};
-    const total = m.pending_live == null || m.pending_backfill == null ? null : m.pending_live + m.pending_backfill;
-    const flow = [
-      ["原文采集与上传", "多端会话原文归档", "history"],
-      ["原文检索与阅读", "文件夹、关键词与日期筛选", "history"],
-      ["提炼与门禁", "实时与历史回填双轨处理", "pipelines"],
-      ["人工审阅", "核对建议与原文后入库", "review-inbox"],
-      ["正式经验", "四分类经验与可逆休眠", "experiences"],
-      ["按需检索", "混合检索与主动交付", "experiences"]
-    ];
+    const totalPending = m.pending_live == null || m.pending_backfill == null ? null : m.pending_live + m.pending_backfill;
     const library = (s.availableLibraries || []).find(function (item) { return item.id === s.libraryCtx; });
+    const libraryName = (library && (library.display_name || library.id)) || "待加载";
+    const obsMode = s.obsViewMode || "constellation";
+    const rep = Array.isArray(s.overviewReputation) ? s.overviewReputation : [];
+    const circuits = Array.isArray(s.overviewCircuits) ? s.overviewCircuits : [];
+    const changes = Array.isArray(s.changesStream) ? s.changesStream : [];
+    const hubTab = s.overviewHubTab || ((rep.length || circuits.length) ? "agents" : "changes");
+
+    const flow = [
+      { num: "01", title: "多端采集", meta: "原文归档", desc: "多端会话原文加密上传", act: 'data-act="goto-tab" data-route="history"' },
+      { num: "02", title: "对话历史", meta: "三栏阅读", desc: "文件夹、关键词与日期筛选", act: 'data-act="goto-tab" data-route="history"' },
+      { num: "03", title: "提炼门禁", meta: m.intercepted_total != null ? esc(m.intercepted_total) + " 拦截" : "双轨门禁", desc: "实时与回填双轨过滤拦截", act: 'data-act="goto-exp-sub" data-sub="interceptions"' },
+      { num: "04", title: "人工审阅", meta: totalPending != null ? esc(totalPending) + " 待审" : "双轨审阅", desc: "核对建议与原文后入库", act: 'data-act="goto-tab" data-route="review-inbox"' },
+      { num: "05", title: "四类经验", meta: m.active_notes != null ? esc(m.active_notes) + " 条" : "正式库", desc: "四分类混合检索与可逆休眠", act: 'data-act="goto-tab" data-route="experiences"' },
+      { num: "06", title: "自动进化", meta: m.promoted_groups != null ? esc(m.promoted_groups) + "/8 组" : "进化闭环", desc: "晋升校准、习惯与手册", act: 'data-act="goto-tab" data-route="evolution"' }
+    ];
+
     return '<div class="page-head"><div class="page-head-left"><h1>记忆与经验总览</h1></div>' +
       '<div class="overview-actions" role="group" aria-label="常用入口">' +
-      '<button type="button" class="btn btn-primary btn-sm" data-act="goto-tab" data-route="history">浏览会话历史</button>' +
-      '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="experiences">查找经验</button>' +
-      (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">处理待审候选</button>' : "") + '</div></div>' +
+      (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="open-new-exp">+ 新增经验</button>' : "") +
+      (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">审阅待办' + (totalPending != null ? ' (' + esc(totalPending) + ')' : '') + ' →</button>' : "") +
+      '<button type="button" class="btn btn-primary btn-sm" data-act="goto-tab" data-route="history">浏览会话历史</button></div></div>' +
       '<div class="stage-scroll">' +
-      '<div class="kpi-grid overview-kpis">' +
-      kpi("有效经验", value(m.active_notes, " 条"), "", "") +
-      kpi("待审阅候选", value(total, " 条"), "", "新会话 " + value(m.pending_live, " 条") + " · 回填 " + value(m.pending_backfill, " 条")) +
-      kpi("当前知识库", esc(library && (library.display_name || library.id) || "待加载"), E.canWrite() ? "本人" : "只读", "", true) + '</div>' +
-      '<div class="overview-workspace"><section class="panel"><div class="panel-head"><h2>系统工作流程</h2></div>' +
-      '<div class="overview-flow" aria-label="原文到经验的工作流程">' + flow.map(function (step, i) {
-        return '<button type="button" class="stage-flow-row" data-act="goto-tab" data-route="' + step[2] + '"><span><span class="flow-step-num">0' + (i + 1) + '</span><br><b>' + step[0] + '</b><br><span class="muted" style="font-size:12.4px">' + step[1] + '</span></span></button>';
+      '<div class="kpi-grid overview-kpis" aria-label="核心运行指标">' +
+      kpi("生效经验", value(m.active_notes, " 条"), "var(--ok)", "", 'data-act="goto-tab" data-route="experiences"') +
+      kpi("待审候选", value(totalPending, " 条"), totalPending ? "var(--warn)" : "var(--ink-muted)", "", 'data-act="goto-tab" data-route="review-inbox"') +
+      kpi("自动晋升", m.promoted_groups != null ? esc(m.promoted_groups) + " / 8 <small>组</small>" : "—", "var(--evolve)", "", 'data-act="goto-tab" data-route="evolution"') +
+      kpi("个人习惯", m.active_habits != null ? esc(m.active_habits) + " <small>项</small>" : "—", "var(--cat-data)", "", 'data-act="goto-evo-sub" data-sub="habits"') +
+      kpi("当前知识库", esc(libraryName), "", E.canWrite() ? "本人" : "只读", "", true) + '</div>' +
+      '<div class="grid-observatory">' +
+        '<section class="panel"><div class="panel-head"><h2>记忆星云</h2>' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            '<div class="subtabs" role="tablist">' +
+              '<button type="button" class="subtab ' + (obsMode !== "distribution" ? "active" : "") + '" style="min-height:26px;padding:3px 9px;font-size:12px" data-act="obs-mode" data-val="constellation">星云拓扑</button>' +
+              '<button type="button" class="subtab ' + (obsMode === "distribution" ? "active" : "") + '" style="min-height:26px;padding:3px 9px;font-size:12px" data-act="obs-mode" data-val="distribution">分类占比</button>' +
+            '</div>' +
+            '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="experiences">经验库 →</button>' +
+          '</div></div>' + renderLiveObservatory(s) + '</section>' +
+        '<section class="panel"><div class="panel-head"><h2>实时脉搏与变更</h2>' +
+          '<div class="subtabs" role="tablist">' +
+            '<button type="button" class="subtab ' + (hubTab === "agents" ? "active" : "") + '" style="min-height:26px;padding:3px 9px;font-size:12px" data-act="hub-tab" data-val="agents">通道与模型' + (rep.length ? ' (' + rep.length + ')' : '') + '</button>' +
+            '<button type="button" class="subtab ' + (hubTab === "changes" ? "active" : "") + '" style="min-height:26px;padding:3px 9px;font-size:12px" data-act="hub-tab" data-val="changes">变更流' + (changes.length ? ' (' + changes.length + ')' : '') + '</button>' +
+          '</div></div>' + renderLiveRightPulsePanel(s, libraryName) + '</section>' +
+      '</div>' +
+      '<section class="panel"><div class="panel-head"><h2>记忆进化链路</h2><button type="button" class="btn btn-sm" data-act="goto-tab" data-route="experiences">进入经验库 →</button></div>' +
+      '<div class="pipeline-rail" aria-label="原文到经验的工作流程">' + flow.map(function (st) {
+        return '<button type="button" class="pipeline-node stage-flow-row" ' + st.act + '>' +
+          '<div class="pipeline-node-head"><span>' + st.num + '</span><span class="muted">' + st.meta + '</span></div>' +
+          '<strong>' + st.title + '</strong><span class="pipeline-node-desc">' + st.desc + '</span></button>';
       }).join("") + '</div></section>' +
-      '<section class="panel"><div class="panel-head"><h2>最近经验变更</h2><button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">审阅箱</button></div>' +
-      (s.changesStream.length ? '<div class="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>来源</th></tr></thead><tbody>' + s.changesStream.map(function (x) {
-        return '<tr><td class="mono">' + esc(x.ts) + '</td><td>' + esc(x.action) + '</td><td>' + esc(x.actor) + '</td></tr>';
-      }).join("") + '</tbody></table></div>' : '<p class="muted">当前暂无变更记录。</p>') + '</section></div>' +
+      '<div class="overview-help-strip">' +
       '<details class="panel overview-help" aria-label="会话阅读与文件夹管理说明"><summary>会话阅读与文件夹管理</summary><p>可按文件夹、关键词与北京时间的最近记录日筛选。打开结果后读取完整会话，消息按真实角色展示，系统注入默认折叠。移入回收站会影响整个文件夹，确认页面显示完整影响数量。</p></details>' +
       (E.session ? '<details class="panel overview-help"><summary>登录与知识库访问</summary><p>通过飞书登录总控台，沿用内部账号绑定与权限，打开获授权的知识库。退出或权限失效后隐藏资料；同一用户重新登录后回到当前页面。</p></details>' : "") +
-      '</div>';
+      '</div></div>';
   };
 
   const gateModes = { review: "人工审核", partial: "部分自动", auto: "自动处理" };

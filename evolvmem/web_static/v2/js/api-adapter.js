@@ -25,6 +25,7 @@
   function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
   function clearLiveData() {
     E.state.expTotal = null; E.state.expCategoryCounts = null; E.state.expDiagnostics = null; E.state.expLoading = false; E.state.expOffset = 0;
+    E.state.overviewHoveredStarId = null; E.state.overviewNotes = []; E.state.overviewReputation = []; E.state.overviewCircuits = [];
     if (typeof E.clearLiveData === "function") { E.clearLiveData(); return; }
     Object.keys(E.state).forEach(function (key) { if (Array.isArray(E.state[key]) && key !== "availableLibraries") E.state[key] = []; });
     ["liveMetrics", "liveEvolution", "livePipeline", "liveHistory", "liveControl"].forEach(function (key) { E.state[key] = null; });
@@ -228,7 +229,14 @@
       const res = await req("GET", "/overview" + qs({ owner_id: oid }), undefined, undefined, options);
       if(!currentRequest(requestScope))return null;
       if (res.status === 200 && res.data.ok) {
-        s.liveMetrics = res.data.metrics;
+        const metrics = Object.assign({}, res.data.metrics || {});
+        if (res.data.category_counts && typeof res.data.category_counts === "object") {
+          metrics._categoryCounts = res.data.category_counts;
+        }
+        s.liveMetrics = metrics;
+        s.overviewNotes = Array.isArray(res.data.overview_notes) ? res.data.overview_notes.map(normalizeExp) : [];
+        s.overviewReputation = Array.isArray(res.data.model_reputation) ? res.data.model_reputation : [];
+        s.overviewCircuits = Array.isArray(res.data.circuits) ? res.data.circuits : [];
         s.changesStream = [];
         if (res.data.interception_funnel) s.interceptionFunnel = res.data.interception_funnel;
         if (res.data.policy && typeof res.data.policy.shadow_mode === "boolean") s.shadowMode = res.data.policy.shadow_mode;

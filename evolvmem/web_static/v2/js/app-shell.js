@@ -448,6 +448,25 @@
     }
     if (act === "set-sim") { if (E.session) return false; s.simMode = ds.mode || "normal"; E.closeDrawer(); return true; }
     if (act === "select-agent") { s.selectedAgentName = ds.name; return true; }
+    if (act === "obs-mode") { s.obsViewMode = ds.val === "distribution" ? "distribution" : "constellation"; pendingRenderOpts = { keepHead: true }; return true; }
+    if (act === "star-cat") { s.starCatFilter = ds.val || "all"; pendingRenderOpts = { keepHead: true }; return true; }
+    if (act === "hub-tab") { s.overviewHubTab = ds.val === "changes" ? "changes" : "agents"; pendingRenderOpts = { keepHead: true }; return true; }
+    if (act === "click-star") {
+      Object.assign(s.expFilters, { category: "all", origin: "all", q: "", status: "active" });
+      s.expOffset = 0;
+      return E.applyAction("goto-tab", { route: "experiences", sub: "list", expid: ds.expid });
+    }
+    if (act === "jump-exp-cat") {
+      Object.assign(s.expFilters, { category: ds.val || "all", origin: "all", q: "", status: "active" });
+      s.expOffset = 0;
+      return E.applyAction("goto-tab", { route: "experiences", sub: "list" });
+    }
+    if (act === "goto-evo-sub") {
+      return E.applyAction("goto-tab", { route: "evolution", sub: ds.sub || "metrics" });
+    }
+    if (act === "goto-exp-sub") {
+      return E.applyAction("goto-tab", { route: "experiences", sub: ds.sub || "list" });
+    }
     if (act === "select-proposal") {
       s.selectedProposalUid = ds.uid;
       if (s.apiMode === "live") E.api.loadReviewGuidance(ds.uid);
@@ -968,8 +987,40 @@
         if (results) results.innerHTML = commandResults(t.value);
       }
     });
+    function syncStarDockPreview(starEl) {
+      if (!starEl || E.state.route !== "overview") return;
+      const expId = starEl.getAttribute("data-star-hover");
+      if (!expId || E.state.overviewHoveredStarId === expId) return;
+      E.state.overviewHoveredStarId = expId;
+      const pool = (Array.isArray(E.state.overviewNotes) && E.state.overviewNotes.length) ? E.state.overviewNotes : E.state.experiences;
+      const note = (pool || []).find(function (x) { return x.id === expId; });
+      const dock = doc.getElementById("star-dock");
+      if (dock && note && E.renderLiveStarDockInner) {
+        dock.innerHTML = E.renderLiveStarDockInner(note, E.state.liveMetrics?.active_notes || 0);
+      }
+      doc.querySelectorAll(".observatory-svg .star-node").forEach(function (node) {
+        const hit = node.getAttribute("data-star-hover") === expId;
+        const halo = node.querySelector(".star-halo");
+        const ring = node.querySelector(".star-ring");
+        if (halo) halo.setAttribute("opacity", hit ? "0.28" : "0");
+        if (ring) ring.setAttribute("opacity", hit ? "0.8" : "0");
+      });
+    }
+    doc.addEventListener("mouseover", function (ev) {
+      const star = ev.target && ev.target.closest ? ev.target.closest("[data-star-hover]") : null;
+      if (star) syncStarDockPreview(star);
+    });
+    doc.addEventListener("focusin", function (ev) {
+      const star = ev.target && ev.target.closest ? ev.target.closest("[data-star-hover]") : null;
+      if (star) syncStarDockPreview(star);
+    });
     doc.addEventListener("keydown", function (ev) {
       if (ev.defaultPrevented || ev.isComposing) return;
+      if ((ev.key === "Enter" || ev.key === " ") && ev.target && ev.target.matches && ev.target.matches(".star-node[data-act='click-star']")) {
+        ev.preventDefault();
+        if (E.applyAction("click-star", ev.target.dataset || {})) E.renderAll();
+        return;
+      }
       const kind = topOverlay();
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
         if ((!E.session || (E.session.isReady() && E.session.dataReady)) && (kind !== "modal" || doc.getElementById("cmd-search-input"))) {
