@@ -5,6 +5,7 @@ const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evo
 const output = process.env.EVOLVMEM_SCREENSHOTS || '/tmp/console-truth-browser';
 const me = { ok: true, current_user: { id: 'owner', is_admin: true }, libraries: [{ id: 'owner', display_name: '本人库', can_manage_history: true, can_manage_experience: true }, { id: 'peer', display_name: '授权库', can_read_history: true, can_read_experience: true }], policy: { experience_gate_mode: 'review' } };
 let mode = 'normal', posts = 0, lastReview = null;
+const inboxRows = ['first', 'second', 'third'].map((uid, i) => ({uid, source_track:'live', state:'review', group_size:uid==='second' ? 2 : 1, problem:'待审问题 ' + (i+1)}));
 const pitfallNote = {id:'pitfall-original-1',revision:3,manual:true,problem:'运费接口重复返回同一页',
   solution:'核对原始游标和第二页的第一条订单。',reusable_experience:'游标未变化时先停止翻页。',
   requirements:[{key:'os',value:'linux'},{key:'tool',value:'bash'}]};
@@ -61,9 +62,19 @@ function api(url) {
   }
   if (url.pathname.endsWith('/experiences/test-delivery-note/trace')) return {ok:true, note:{
     id:'test-delivery-note', problem:'如何核对运单？', solution:'先核对订单。再核对运单。', reusable_experience:'逐笔比对原始单号。', category:'业务经验', revision:2}};
+  if (url.pathname.endsWith('/review-inbox/sources')) return {ok:true,next_cursor:null,items:[
+    {uid:'second',source_track:'live',session_id:'fixture-new',category:'业务经验',evidence:[{ref:'archive:121#3',quote:'来源甲'}]},
+    {uid:'from-backfill',source_track:'backfill',session_id:'fixture-old',category:'系统环境经验',evidence:[{ref:'archive:122#4',quote:'来源乙'}]}]};
   if (url.pathname.endsWith('/review-inbox/guidance')) return {ok:true, items:url.searchParams.get('proposal_uid')==='second' ? [
     {review_id:'real-review-fixture',proposal_uid:'prior',verdict:'reject',reason:'wrong_scope',note:'请写清适用平台',problem:'此前运单校验',solution:'按平台核对运费',reusable_experience:'逐单查运费',changed:{},check:'核对适用平台、环境或范围是否写清',reviewed_at:'2026-11-18T04:00:00Z'}] : []};
-  if (url.pathname.endsWith('/review-inbox')) return { ok: true, items: [...['first', 'second'].map((uid, i) => ({ uid, proposal_uid: uid, source_track: 'live', status: 'pending', problem: '待审问题 ' + (i + 1) })), reviewed], track_agreement: { live: { evaluable_total: 0 }, backfill: { evaluable_total: 0 } }, shadow_mode: true };
+  if (url.pathname.endsWith('/review-inbox')) {
+    const history = url.searchParams.get('view') === 'reviewed';
+    const rows = url.searchParams.get('source_track') === 'backfill' ? [] : history ? [reviewed] : inboxRows;
+    const index = rows.findIndex(row => row.uid === url.searchParams.get('after')) + 1;
+    const items = rows.slice(index, index + 2);
+    return {ok:true, items, counts:{live:inboxRows.length,backfill:0}, next_cursor:rows.length > index+2 ? items[1].uid : null,
+      track_agreement:{live:{evaluable_total:0},backfill:{evaluable_total:0}}, shadow_mode:true};
+  }
   if (url.pathname.endsWith('/evolution-and-skills')) return { ok: true, personal_habits: habits, handbook_targets:hbTargets,
     owner_id:url.searchParams.get('owner_id') || 'owner',is_owner:!url.searchParams.has('owner_id'),
     pitfall_events: url.searchParams.get('include_pitfalls')==='1' ? pitfallEvents : null, category_gates: {
@@ -106,6 +117,8 @@ const server = http.createServer(async (req, res) => {
       if (url.pathname.endsWith('/review-inbox/decide')) {
         let raw=''; for await (const chunk of req) raw+=chunk;
         lastReview=JSON.parse(raw);
+        const inboxIndex = inboxRows.findIndex(row => row.uid === lastReview.proposal_uid);
+        if (inboxIndex >= 0) inboxRows.splice(inboxIndex, 1);
         const index = habits.pending.findIndex(h => h.uid === lastReview.proposal_uid);
         if (index >= 0) {
           const [candidate] = habits.pending.splice(index, 1);
@@ -297,10 +310,20 @@ const server = http.createServer(async (req, res) => {
     await page.locator('[data-act="goto-tab"][data-route="review-inbox"]').first().click();
     const proposal = page.locator('button[data-act="select-proposal"][data-uid="second"]');
     await proposal.waitFor({ timeout: 5000 });
+    await page.getByRole('button',{name:'下一页'}).click();
+    await page.locator('[data-act="select-proposal"][data-uid="third"]').waitFor();
+    await page.getByRole('button',{name:'上一页'}).click();
+    await proposal.waitFor();
     await proposal.focus();
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => EvolvMemV2.state.selectedProposalUid === 'second');
     assert.equal(await proposal.evaluate(el => el === document.activeElement), true);
+    await page.getByRole('button',{name:'查看同组来源',exact:false}).click();
+    const sourceGroup = page.getByRole('region',{name:'同组提案来源'});
+    await sourceGroup.getByRole('button',{name:'archive:122#4'}).waitFor();
+    assert.match(await sourceGroup.innerText(), /from-backfill/);
+    assert.match(await sourceGroup.innerText(), /fixture-new/);
+    await page.getByRole('button',{name:'收起来源',exact:false}).click();
     const guidance = page.getByRole('region',{name:'相似候选的审核依据'});
     await guidance.getByText('上次驳回', {exact:false}).waitFor();
     await guidance.locator('summary').click();
@@ -324,6 +347,9 @@ const server = http.createServer(async (req, res) => {
     await Promise.all([page.waitForResponse(r=>r.url().includes('/review-inbox?')),
       page.getByRole('button',{name:'通过并正式入库',exact:false}).click()]);
     assert.equal(lastReview.user_verdict,'accept'); assert.equal(lastReview.note,'已注明平台并复核运费');
+    await page.getByRole('button',{name:'新会话队列 (2)',exact:true}).waitFor();
+    assert.equal(await proposal.count(),0);
+    await page.getByRole('button',{name:'已处理记录',exact:true}).click();
     await page.locator('[data-act="select-proposal"][data-uid="reviewed"]').click();
     await page.getByText('人工已采纳 · 已入库', {exact:true}).waitFor();
     const summary = page.getByRole('region', {name: '系统建议'});

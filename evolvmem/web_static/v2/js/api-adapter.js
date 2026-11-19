@@ -20,10 +20,13 @@
 
   function viewKey() { return E.state.libraryCtx + ":" + (E.state.libraryEpoch || 0); }
   let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0, evolutionEpoch = 0;
+  let inboxEpoch = 0;
   function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
   function historyDateQuery(){return {date_from:E.state.histDateFrom || "",date_to:E.state.histDateTo || ""};}
   function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
   function clearLiveData() {
+    inboxEpoch++;
+    E.state.inboxCursors = []; E.state.inboxNext = null; E.state.inboxView = "actionable";
     E.state.expTotal = null; E.state.expCategoryCounts = null; E.state.expDiagnostics = null; E.state.expLoading = false; E.state.expOffset = 0;
     E.state.overviewHoveredStarId = null; E.state.overviewNotes = []; E.state.overviewReputation = []; E.state.overviewCircuits = [];
     if (typeof E.clearLiveData === "function") { E.clearLiveData(); return; }
@@ -109,7 +112,7 @@
   function normalizeProp(p) {
     const ev = (p.evidence_preview && p.evidence_preview[0]) || {};
     return {
-      uid: p.uid, track: p.source_track || "live", model: p.model || "unknown",
+      uid: p.uid, groupSize: Number(p.group_size) || 1, track: p.source_track || "live", model: p.model || "unknown",
       agent: p.agent_client || "pipeline", category: p.category, kind: p.kind || "pitfall",
       problem: p.problem, solution: p.solution, reusable: p.reusable_experience || "",
       misbelief: p.misbelief || "", scope: p.scope || {},
@@ -117,7 +120,8 @@
       op: p.op, gateVerdict: p.gate_verdict, gateReason: p.gate_reason || "",
       confidence: p.gate_confidence ?? null,
       gateChain: p.gate_chain || null, review: p.review || null,
-      l0Warnings: [], status: p.review ? (p.review.user_verdict === "reject" ? "rejected" : "approved") : "pending",
+      l0Warnings: [], status: p.review ? (p.review.user_verdict === "reject" ? "rejected" : "approved")
+        : (p.state === "review" ? "pending" : p.state === "accepted" ? "approved" : "closed"),
       rejectReason: p.review ? p.review.user_reason : null
     };
   }
@@ -308,18 +312,52 @@
       if (E.state.apiMode !== "live" || !E.canWrite()) return;
       const s=E.state;
       const track = s.inboxTrack;
+      const view = s.inboxView || "actionable";
+      const cursors = s.inboxCursors || [];
+      const after = cursors[cursors.length - 1] || "";
+      const epoch = ++inboxEpoch;
+      const valid = () => currentRequest(requestScope) && epoch === inboxEpoch && track === s.inboxTrack;
       const drafts = new Map(s.proposals.map(p => [p.uid, p.reasonDraft || ""]));
-      const res = await req("GET", "/review-inbox" + qs({ source_track: track, include_decided: "1" }));
-      if(!currentRequest(requestScope) || track !== s.inboxTrack)return null;
+      const res = await req("GET", "/review-inbox" + qs({ source_track: track, view, after }), undefined, valid);
+      if (!valid()) return;
       if (res.status === 200 && res.data.ok) {
-        const others = s.proposals.filter(function (p) { return p.track !== s.inboxTrack; });
-        s.proposals = (res.data.items || []).map(normalizeProp).concat(others);
+        const items = res.data.items || [];
+        if (!items.length && after) {
+          s.inboxCursors = [];
+          return this.loadInbox();
+        }
+        s.proposals = items.map(normalizeProp);
+        s.inboxNext = res.data.next_cursor || null;
+        const counts = res.data.counts;
+        if (counts) {
+          s.liveMetrics = Object.assign({}, s.liveMetrics, {pending_live: counts.live, pending_backfill: counts.backfill});
+        }
+        s.selectedProposalUids = (s.selectedProposalUids || []).filter(uid => s.proposals.some(p => p.uid === uid && p.status === "pending"));
         if (res.data.track_agreement) s.trackAgreement = res.data.track_agreement;
         s.shadowMode = !!res.data.shadow_mode;
         s.proposals.forEach(p => { p.reasonDraft = p.reasonDraft || drafts.get(p.uid) || ""; });
         const chosen = s.proposals.find(p => p.track===track && p.uid===s.selectedProposalUid) || s.proposals.find(p => p.track===track);
         if (chosen) await this.loadReviewGuidance(chosen.uid);
       }
+    },
+
+    async loadReviewSources(p, after = "") {
+      if (!E.canWrite() || !E.state.proposals.includes(p) || p.sourcesLoading) return;
+      const ctx = requestContext();
+      const valid = () => currentRequest(ctx) && E.state.proposals.includes(p);
+      p.sourcesLoading = true;
+      p.sourcesError = "";
+      const res = await req("GET", "/review-inbox/sources" + qs({proposal_uid:p.uid, after}),
+        undefined, valid, {preserveOnError:true});
+      if (!valid()) return;
+      p.sourcesLoading = false;
+      if (res.status === 200 && res.data.ok) {
+        p.sources = (after ? p.sources || [] : []).concat(res.data.items || []);
+        p.sourcesNext = res.data.next_cursor || null;
+      } else {
+        p.sourcesError = res.status === 404 ? "队列已变化，请重新打开审阅箱。" : "读取来源失败，请重试。";
+      }
+      E.renderAll({onlyDetail:true});
     },
 
     async loadReviewGuidance(uid) {
@@ -733,7 +771,10 @@
       const res = await req("POST", "/review-inbox/decide", { proposal_uid: uid, user_verdict: verdict, user_reason: reason, edited_payload: edits, note: note });
       if(!currentRequest(requestScope))return null;
       if (res.status !== 200 || !res.data.ok) {
-        E.toast("提交失败：" + (res.data.error || res.status), "danger");
+        const message = res.data.error === "equivalent_note_edit_conflict"
+          ? "已有相同经验，分类或重要性与本次编辑不同。请在经验库修改正式条目后再采纳，或调整本次编辑。"
+          : "提交失败：" + (res.data.error || res.status);
+        E.toast(message, "danger");
         return false;
       }
       await this.loadInbox();

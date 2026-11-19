@@ -22,6 +22,7 @@ from evolvmem.web_v2.api_interceptions_and_inbox import (
     get_evidence_context,
     get_review_inbox,
     get_review_guidance,
+    get_review_sources,
     list_interceptions,
     post_review_decide,
     rescue_interception,
@@ -112,6 +113,8 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
     if method == 'POST' and rel == '/interceptions/rescue':
         return 200, rescue_interception(console, session, params)
 
+    if method == 'GET' and rel == '/review-inbox/sources':
+        return 200, get_review_sources(console, session, params)
     if method == 'GET' and rel == '/review-inbox/guidance':
         return 200, get_review_guidance(console, session, params)
     if method == 'GET' and rel == '/review-inbox':

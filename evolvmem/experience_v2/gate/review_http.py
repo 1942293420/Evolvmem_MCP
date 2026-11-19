@@ -60,6 +60,8 @@ def dispatch_review_inbox(
                     owner_id=owner_id,
                     source_track=track,
                     include_decided=include_decided,
+                    reviewed_only=params_or_body.get('view') == 'reviewed',
+                    after=str(params_or_body.get('after') or ''),
                     limit=int(raw_limit),
                 )
                 return 200, 'application/json', res

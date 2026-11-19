@@ -116,8 +116,10 @@ def _resolve_verified_evidence(
     native_positions: bool = False,
 ) -> list[dict[str, Any]]:
     src = moment.session_id
-    if native_positions:
-        positions = [moment.event_range[0]]
+    pointer = moment.evidence_pointers[0] if moment.evidence_pointers else {}
+    anchor = pointer.get("native_anchor_position")
+    if native_positions or anchor is not None:
+        positions = [moment.event_range[0] if anchor is None else anchor]
         if moment.kind == 'fail_to_success' and moment.event_range[1] != positions[0]:
             positions.append(moment.event_range[1])
         if not all(0 <= pos < len(valid_record_indices) for pos in positions):

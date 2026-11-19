@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from evolvmem import transcript_formats
+from evolvmem.codex_transcript import workspace_details as codex_workspace_details
+from evolvmem.conversation import clean_messages
 from evolvmem.experience_v2.pipeline.history_reader import HistorySession
 from evolvmem.lan_sharing import LanError
 
@@ -80,14 +82,39 @@ def strip_code_blocks(text: str) -> str:
     return _CODE_FENCE_RE.sub(" ", text)
 
 
+def _user_input(text: str) -> str:
+    """Keep an actual user turn, including text appended after a client wrapper."""
+    text = text.strip()
+    if (text.startswith("The following is the Codex agent history whose request action you are assessing.")
+            and ">>> RETAINED USER INSTRUCTIONS" in text):
+        return ""
+    if text.startswith("Another language model started to solve this problem and produced a summary of its thinking process."):
+        return ""
+    if text.startswith("# AGENTS.md instructions") and "<INSTRUCTIONS>" not in text:
+        return ""
+    if "<" in text or "[BEGIN EVOLVMEM" in text or text.startswith("# AGENTS.md instructions"):
+        messages = clean_messages([{"role": "user", "content": text}])
+        return messages[0]["content"] if messages else ""
+    return text
+
+
 def classify_user_intent(text: str, event_index: int = 0) -> tuple[UserIntentSignal, ...]:
     cleaned = strip_code_blocks(text).strip()
     if not cleaned:
         return ()
     found: list[UserIntentSignal] = []
     for kind, pattern in _INTENT_PATTERNS:
-        if pattern.search(cleaned):
-            found.append(UserIntentSignal(event_index=event_index, kind=kind, excerpt=cleaned[:200]))
+        match = pattern.search(cleaned)
+        if not match:
+            continue
+        if kind == "correction" and cleaned.strip(" \t\r\n,.?!，。？！").casefold() in {
+            "wrong", "that's wrong", "not that", "不对", "搞错了", "弄错了", "不是这个",
+        }:
+            continue
+        # Long user messages may contain their actual correction far beyond the
+        # first 200 characters. Preserve the matched statement in the model input.
+        start = max(0, match.start() - 60) if match.end() > 160 else 0
+        found.append(UserIntentSignal(event_index=event_index, kind=kind, excerpt=cleaned[start:start + 280]))
     return tuple(found)
 
 
@@ -143,6 +170,15 @@ def _json_arg_dict(raw_args: Any) -> dict[str, Any]:
 
 
 def _extract_from_codex(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # Only the leading session's own metadata identifies it; later records
+    # can contain lineage from a normal user fork.
+    header = next((r for r in rows if r.get("type") == "session_meta"), None)
+    worker = bool(header and codex_workspace_details([header])["subagent"])
+    if worker:
+        source = header["payload"].get("source")
+        subagent = source.get("subagent") if isinstance(source, dict) else None
+        if isinstance(subagent, dict) and subagent.get("other") == "guardian":
+            return []
     norm: list[dict[str, Any]] = []
     for idx, row in enumerate(rows):
         rtype = row.get("type")
@@ -180,6 +216,10 @@ def _extract_from_codex(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "role": "user" if kind == "user_message" else "assistant",
                 "text": str(payload.get("message") or ""),
             })
+    if worker:
+        # A delegated prompt is not first-hand human feedback. Keep the worker's
+        # tool calls/results, which independently support operational experience.
+        return [ev for ev in norm if ev.get("role") != "user"]
     return norm
 
 
@@ -189,6 +229,9 @@ def _extract_from_dsh(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         rtype = row.get("type", "")
         data = row.get("data") if isinstance(row.get("data"), dict) else {}
         if rtype in ("user/message", "assistant/message"):
+            source = data.get("source")
+            if rtype == "user/message" and isinstance(source, dict) and source.get("kind") not in (None, "user"):
+                continue
             msg = data if rtype == "user/message" else data.get("message", {})
             parts = msg.get("content", []) if isinstance(msg, dict) else []
             text = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str))
@@ -315,7 +358,14 @@ def _normalize_events(session: HistorySession) -> list[dict[str, Any]]:
 
 def parse_session_events(session: HistorySession) -> ParsedSessionEvents:
     """Deterministically parse multi-client HistorySession into typed events with 0 LLM calls."""
-    norm = _normalize_events(session)
+    norm = []
+    for ev in _normalize_events(session):
+        if ev.get("kind") == "message" and ev.get("role") == "user":
+            content = _user_input(str(ev.get("text") or ""))
+            if not content:
+                continue
+            ev = dict(ev, text=content)
+        norm.append(ev)
     calls_by_id: dict[str, dict[str, Any]] = {}
     outcomes: list[ToolOutcome] = []
     edits: list[FileEditEvent] = []
@@ -366,7 +416,7 @@ def parse_session_events(session: HistorySession) -> ParsedSessionEvents:
             )
         elif kind == "message" and ev.get("role") == "user":
             raw_u = str(ev.get("text") or "").strip()
-            if not raw_u or raw_u.startswith("<environment_context>") or raw_u.startswith("# AGENTS.md") or raw_u in seen_user_texts:
+            if raw_u in seen_user_texts:
                 continue
             seen_user_texts.add(raw_u)
             sigs = classify_user_intent(raw_u, event_index=idx)
@@ -392,6 +442,11 @@ def parse_session_events(session: HistorySession) -> ParsedSessionEvents:
             "content_hash": f"sha256:{digest}",
         },
     )
+    if session.native_records and session.records and session.summary.adapter in ("codex", "claude", "dsh", "kimi"):
+        # Keep historical adapter indices (which also key incremental cursors).
+        # A DSH session header is skipped; the other native readers count it.
+        header = session.records[0].raw_event or {}
+        pointers[0]["native_row_offset"] = int(session.summary.adapter == "dsh" and header.get("type") == "session")
     return ParsedSessionEvents(
         session_id=session.summary.session_id,
         adapter=session.summary.adapter,

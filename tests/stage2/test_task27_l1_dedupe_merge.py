@@ -63,7 +63,7 @@ def _seed_active_note(conn, *, owner_id: str, category: str, problem: str, embed
     return res['experience']['id']
 
 
-def test_l1_merges_same_category_high_cosine_and_passes_different_category(pg_exp_schema):
+def test_l1_requires_matching_rule_even_with_same_category_and_high_cosine(pg_exp_schema):
     from evolvmem.experience_v2.gate.dedupe import run_l1_dedupe
 
     conn, _schema, _dsn = pg_exp_schema
@@ -85,7 +85,7 @@ def test_l1_merges_same_category_high_cosine_and_passes_different_category(pg_ex
     issuer = TicketIssuer(SECRET, gate_id='l1-gate')
     writer = ExperienceWriter(SECRET)
 
-    # 1. Same owner + same category + cosine >= 0.88 -> MERGE + occurrence_count + 1
+    # A high cosine alone does not establish equivalence or increase occurrences.
     p_dup = svc.propose(
         conn,
         owner_id='u1',
@@ -112,26 +112,25 @@ def test_l1_merges_same_category_high_cosine_and_passes_different_category(pg_ex
         threshold=0.88,
         gate_mode='review',
     )
-    assert res_dup['verdict'] == 'merge'
-    assert res_dup['reason_code'] == 'duplicate'
-    assert res_dup['target_note_id'] == existing_id
+    assert res_dup['verdict'] == 'pass'
+    assert res_dup['target_note_id'] is None
 
     note_row = conn.execute(
         'SELECT occurrence_count, evidence FROM experience_notes WHERE id = %s',
         (existing_id,),
     ).fetchone()
-    assert note_row[0] == 2
-    assert len(note_row[1]) == 2
+    assert note_row[0] == 1
+    assert len(note_row[1]) == 1
     prop_row = conn.execute(
         'SELECT state, merged_into_uid FROM experience_proposals WHERE uid = %s',
         (p_dup['uid'],),
     ).fetchone()
-    assert prop_row == ('merged', existing_id)
+    assert prop_row == ('review', None)
     rel_row = conn.execute(
         "SELECT relation, to_uid FROM experience_relations WHERE from_uid = %s",
         (p_dup['uid'],),
     ).fetchone()
-    assert rel_row == ('duplicate', existing_id)
+    assert rel_row is None
 
     # 2. High vector similarity but DIFFERENT category -> must NOT merge -> pass into review
     p_diff_cat = svc.propose(

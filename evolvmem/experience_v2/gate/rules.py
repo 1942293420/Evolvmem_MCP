@@ -260,6 +260,9 @@ def run_l0_gate(
     evidence_verifier: EvidenceVerifier | None = None,
     require_evidence: bool = True,
 ) -> dict[str, Any]:
+    from evolvmem.experience_v2.gate import review_deduplication as groups
+    mark = conn.execute("""SELECT owner_id,rule_key,evidence_source,closed_with FROM experience_review_members
+        WHERE proposal_uid=%s""",(proposal_uid,)).fetchone()
     row = conn.execute(
         """
         SELECT category, kind, problem, solution, reusable_experience, misbelief, evidence_json
@@ -300,6 +303,10 @@ def run_l0_gate(
             """,
             (decision_id, proposal_uid, verdict, reason_code, 1.0, detail[:200], json.dumps(l0_meta, ensure_ascii=False)),
         )
+        if mark and not mark[3] and verdict=='pass' and require_evidence and evidence_verifier is not None:
+            previous = groups.reuse_decision(conn,mark[0],proposal_uid,mark[1:],ev)
+            if previous:
+                return previous
         if verdict == 'reject':
             conn.execute(
                 "UPDATE experience_proposals SET state = 'rejected', updated_at = now() WHERE uid = %s",

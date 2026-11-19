@@ -89,6 +89,7 @@ class ProposalService:
         attribution: AgentAttribution,
         body: dict[str, Any],
         source_kind: str = 'agent',
+        review_source: str | None = None,
         gate_hook: Callable[[Any, str], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         if not owner_id or not actor_id or not isinstance(body, dict):
@@ -253,6 +254,8 @@ class ProposalService:
                     actor_id, session_id, request_id, importance, pinned,
                 ),
             )
+            from evolvmem.experience_v2.gate import review_deduplication
+            review_deduplication.register(conn, uid, owner_id, canonical_payload, source_kind, session_id, review_source)
             final_state = 'pending'
             gate_result = None
             if gate_hook is not None:

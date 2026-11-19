@@ -48,18 +48,19 @@ def _build_window_snippet(
     start_idx: int,
     end_idx: int,
     max_snippet_tokens: int,
+    user_statement: str = "",
 ) -> str:
     lines: list[str] = [f"session={parsed.session_id} adapter={parsed.adapter} project={parsed.project}"]
     lo = max(0, start_idx - 2)
     hi = end_idx + 2
     for ev in parsed.events:
         idx = int(ev.get("index", 0))
-        if idx < lo or idx > hi:
+        if idx < lo or idx > hi or (user_statement and idx != end_idx):
             continue
         k = ev.get("kind")
         if k == "message":
             txt = strip_code_blocks(str(ev.get("text") or "")) if ev.get("role") == "user" else str(ev.get("text") or "")
-            lines.append(f"[{idx}] {ev.get('role')}: {_clip_line(txt, 280)}")
+            lines.append(f"[{idx}] {ev.get('role')}: {_clip_line(user_statement or txt, 280)}")
         elif k == "tool_call":
             target = ev.get("command") or ev.get("path") or ev.get("tool")
             lines.append(f"[{idx}] call {ev.get('tool')}: {_clip_line(str(target), 180)}")
@@ -88,8 +89,9 @@ def _make_moment(
     end_idx: int,
     score: float,
     max_snippet_tokens: int,
+    user_statement: str = "",
 ) -> KeyMoment:
-    snippet = _build_window_snippet(parsed, start_idx, end_idx, max_snippet_tokens)
+    snippet = _build_window_snippet(parsed, start_idx, end_idx, max_snippet_tokens, user_statement)
     toks = estimate_tokens(snippet)
     mid = hashlib.sha256(f"{parsed.session_id}:{kind}:{start_idx}:{end_idx}".encode("utf-8")).hexdigest()[:16]
     base_hash = parsed.evidence_pointers[0]["content_hash"] if parsed.evidence_pointers else "sha256:none"
@@ -101,6 +103,8 @@ def _make_moment(
             "content_hash": base_hash,
         },
     )
+    if user_statement and parsed.evidence_pointers and "native_row_offset" in parsed.evidence_pointers[0]:
+        ptrs[0]["native_anchor_position"] = end_idx + parsed.evidence_pointers[0]["native_row_offset"]
     return KeyMoment(
         moment_id=f"km_{mid}",
         session_id=parsed.session_id,
@@ -120,12 +124,12 @@ def detect_key_moments(parsed: ParsedSessionEvents, max_snippet_tokens: int = 30
     moments: list[KeyMoment] = []
     seen_ranges: set[tuple[str, int, int]] = set()
 
-    def add(kind: str, title: str, lo: int, hi: int, score: float) -> None:
+    def add(kind: str, title: str, lo: int, hi: int, score: float, user_statement: str = "") -> None:
         key = (kind, lo, hi)
         if key in seen_ranges:
             return
         seen_ranges.add(key)
-        moments.append(_make_moment(parsed, kind, title, lo, hi, score, max_snippet_tokens))
+        moments.append(_make_moment(parsed, kind, title, lo, hi, score, max_snippet_tokens, user_statement))
 
     outcomes = parsed.tool_outcomes
     has_f2s = False
@@ -158,15 +162,15 @@ def detect_key_moments(parsed: ParsedSessionEvents, max_snippet_tokens: int = 30
     if not has_abandon:
         for u in parsed.user_intents:
             if u.kind == "abandon":
-                add("abandoned_approach", f"User abandoned approach: {_clip_line(u.excerpt, 60)}", u.event_index, u.event_index, 0.85)
+                add("abandoned_approach", f"User abandoned approach: {_clip_line(u.excerpt, 60)}", u.event_index, u.event_index, 0.85, u.excerpt)
                 has_abandon = True
                 break
 
     for u in parsed.user_intents:
         if u.kind == "correction":
-            add("user_correction", f"User correction: {_clip_line(u.excerpt, 60)}", max(0, u.event_index - 2), u.event_index, 0.9)
+            add("user_correction", f"User correction: {_clip_line(u.excerpt, 60)}", u.event_index, u.event_index, 0.9, u.excerpt)
         elif u.kind == "preference":
-            add("preference_expression", f"User preference: {_clip_line(u.excerpt, 60)}", u.event_index, u.event_index, 0.85)
+            add("preference_expression", f"User preference: {_clip_line(u.excerpt, 60)}", u.event_index, u.event_index, 0.85, u.excerpt)
 
     eligible_retries = [
         r for r in parsed.retries

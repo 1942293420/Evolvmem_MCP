@@ -417,6 +417,9 @@ class PipelineScheduler:
             client=session.summary.adapter or 'codex',
             model=self.flash_model,
         )
+        from evolvmem.experience_v2.gate.review_deduplication import stable_source
+        records = {r.event_index:r for r in session.records}
+        digest = hashlib.sha256(session.raw_bytes).hexdigest() if session.native_records and session.raw_bytes else ''
         src_ref = getattr(session.summary, 'source_ref', '')
         for idx, ext in enumerate(extracted):
             mom = moments[idx] if idx < len(moments) else None
@@ -449,7 +452,7 @@ class PipelineScheduler:
                         'source_track': self.track,
                         'session_id': session.summary.session_id,
                     },
-                    source_kind='pipeline',
+                    source_kind='pipeline', review_source=stable_source(session.summary,evidence,records,digest),
                 )
             except ProposalPolicyError as exc:
                 record_pipeline_interception(conn, owner_id=self.owner_id, track=self.track, session_id=session.summary.session_id, source_ref=src_ref, segment_hash=segment_hash, moment=mom, intercept_layer='Quota', reason_code=getattr(exc, 'code', 'policy_blocked'), detail=str(exc), agent_client=attr.client, model=self.flash_model, candidate_json=p, evidence_json=p.get('evidence'))
@@ -466,7 +469,10 @@ class PipelineScheduler:
                 continue
             mode = self.gate_mode.get(p['category'], 'review') if isinstance(self.gate_mode, dict) else (self.gate_mode or 'review')
             if self.embedder is not None:
-                l1 = run_l1_dedupe(conn, uid, embedder=self.embedder, ticket_issuer=self._issuer, writer=self._writer, gate_mode=mode)
+                l1 = run_l1_dedupe(conn, uid, embedder=self.embedder, ticket_issuer=self._issuer, writer=self._writer,
+                                   gate_mode=mode, judge_model=self.judge_model, judge_transport=self.judge_transport,
+                                   budget=self.budget,defer_source_link=True)
+                tokens_total += int(l1.get('equivalence_tokens', 0))
                 if l1['verdict'] != 'pass':
                     continue
             l2 = run_l2_value_gate(
@@ -477,6 +483,10 @@ class PipelineScheduler:
             tokens_total += int(l2.get('tokens_used', 0))
             if l2['verdict'] != 'pass':
                 continue
+            if self.embedder is not None and l1.get('check_after_value_gate'):
+                from evolvmem.experience_v2.gate.review_deduplication import link_approved
+                if link_approved(conn,uid):
+                    continue
             l3 = run_l3_reconcile_gate(
                 conn, uid, judge_model=self.judge_model, judge_transport=self.judge_transport,
                 writer=self._writer, ticket_issuer=self._issuer, gate_mode=mode, budget=self.budget,

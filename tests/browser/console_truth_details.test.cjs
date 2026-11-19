@@ -214,3 +214,19 @@ test('HTTP missing judge names stay unknown and actual zero diagnostic values re
   f.E.state.interceptions=[{id:'L3',layer:'L3',problem:'问题',solution:'解法',detail:'说明',gate_chain:[],diagnostic:{trial:{success_count:0,required_successes:0,failure_count:0}},track:'live'}];
   assert.match(f.E.renderInterceptionsView(),/试用成功 0 \/ 0 次 · 失败 0 次/);
 });
+
+test('L2a and L2b interceptions remain searchable by proposal ID with their decision details', () => {
+  const f = setup();
+  for (const layer of ['L2a', 'L2b']) {
+    const uid = 'prop-unique-' + layer;
+    f.E.state.interceptions = [{id:uid, proposal_uid:uid, layer, problem:'候选问题', solution:'处理方式', detail:'拦截原因',
+      title:'候选问题', reason_code:'common_knowledge', gate_chain:[{layer,verdict:'reject',reason_code:'common_knowledge'}],
+      diagnostic:{}, track:'live', rescuable:true}];
+    f.E.state.intFilters.q = uid;
+    f.E.state.intFilters.layer = layer;
+    const html = f.E.renderInterceptionsView();
+    assert.match(html, /data-act="select-int"/);
+    assert.ok(html.includes(uid));
+    assert.match(html, /common_knowledge|模型/);
+  }
+});

@@ -19,6 +19,7 @@ from evolvmem.experience_v2.llm_meter import (
 from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings, open_experience_conn
 from evolvmem.experience_v2.pipeline.history_reader import HistoryReader, HistorySessionSummary, SqliteHistoryReader, open_history_reader
 from evolvmem.experience_v2.pipeline.scheduler import DEFAULT_PIPELINE_VERSION, PipelineScheduler, evaluate_circuit_breaker
+from evolvmem.experience_v2.pipeline.worker_transaction import DeadlockDetected, run_source_transaction
 from evolvmem.experience_v2.pipeline import live_sources
 from evolvmem.experience_v2 import personal_habits
 from evolvmem.product_policy import ProductPolicy, load_policy
@@ -201,7 +202,8 @@ def _advance_source(conn, scheduler, reader, owner, version, source, predecessor
         if not live_sources.claim(conn,owner,version,source):
             return {'status':'already_processed'}
         summ = source.summary
-        with conn.transaction():
+
+        def process():
             session = reader.get_session(summ.source_ref)
             if session is None or not session.records:
                 return {'status':'errors'}
@@ -221,6 +223,8 @@ def _advance_source(conn, scheduler, reader, owner, version, source, predecessor
                     now=now,session=session,previous_event_index=previous,progress=progress)
             live_sources.complete(conn,owner,version,source,result,session,progress)
             return result
+
+        return run_source_transaction(conn, process)
     finally:
         conn.execute('SELECT pg_advisory_unlock(hashtextextended(%s,0))',(family_lock,))
 
@@ -295,7 +299,7 @@ def run_live_pipeline_tick(
             byte_count += size
             try:
                 res = _advance_source(conn,scheduler,history_reader,owner,pipeline_version,source,predecessors,tick_now)
-            except BudgetDeferred:
+            except (BudgetDeferred, DeadlockDetected):
                 res = {'status': 'deferred'}
             except Exception as exc:
                 logging.warning('Live source processing failed (%s)', type(exc).__name__)

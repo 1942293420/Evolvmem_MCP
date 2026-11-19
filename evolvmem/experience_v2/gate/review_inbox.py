@@ -6,7 +6,8 @@ import json
 from typing import Any
 import uuid
 
-from evolvmem.experience_v2.gate import category_policy, review_guidance
+from evolvmem.experience_v2.gate import category_policy, review_guidance, review_deduplication as groups
+from evolvmem.experience_v2.gate.review_deduplication import group_rows, group_size_expr, representative_filter
 from evolvmem.experience_v2.gate.rules import REASON_CODES
 from evolvmem.experience_v2.writer import (
     CATEGORIES,
@@ -84,6 +85,51 @@ def _latest_gate_decision(conn, proposal_uid: str) -> tuple[str | None, float | 
     return row[0], (float(row[1]) if row[1] is not None else None), row[2]
 
 
+_HAS_REVIEW = """EXISTS (SELECT 1 FROM review_decisions r
+    WHERE r.proposal_uid = p.uid AND r.owner_id = p.owner_id)"""
+
+
+def _actionable_filter() -> str:
+    return f"""p.state = 'review' AND p.source_kind <> 'legacy'
+        AND NOT {_HAS_REVIEW} AND ({representative_filter('p')})"""
+
+
+def review_counts_by_track(conn, owner_id: str) -> dict[str, int]:
+    counts = {'live': 0, 'backfill': 0}
+    rows = conn.execute(
+        f"""SELECT p.source_track, COUNT(*) FROM experience_proposals p
+            WHERE p.owner_id = %s AND {_actionable_filter()}
+            GROUP BY p.source_track""",
+        (owner_id,),
+    ).fetchall()
+    counts.update({track: int(total) for track, total in rows if track in counts})
+    return counts
+
+
+def list_review_sources(conn, *, owner_id: str, uid: str, after: str = '', limit: int = 20) -> dict[str, Any]:
+    """Return evidence for every eligible member of a visible card, including the representative."""
+    page_size = max(1, min(limit, 50))
+    rows = conn.execute(
+        f"""SELECT m.uid, m.source_track, m.category, m.session_id, m.evidence_json
+            FROM experience_proposals p
+            LEFT JOIN LATERAL (
+                SELECT other.uid, other.source_track, other.category, other.session_id, other.evidence_json
+                {group_rows('p')} AND other.uid > %s ORDER BY other.uid LIMIT %s
+            ) m ON TRUE
+            WHERE p.owner_id=%s AND p.uid=%s AND {_actionable_filter()}
+            ORDER BY m.uid""",
+        (after, page_size + 1, owner_id, uid),
+    ).fetchall()
+    if not rows:
+        raise ReviewInboxError('proposal_not_found', 404)
+    items = [
+        {'uid': row[0], 'source_track': row[1], 'category': row[2], 'session_id': row[3] or '',
+         'evidence': _build_evidence_preview(row[4]), 'evidence_count': len(row[4] or [])}
+        for row in rows[:page_size] if row[0] is not None
+    ]
+    return {'ok': True, 'items': items, 'next_cursor': items[-1]['uid'] if len(rows) > page_size else None}
+
+
 class ReviewInboxService:
     """Owner-isolated review queue separated by source_track with optional shadow masking."""
 
@@ -93,27 +139,6 @@ class ReviewInboxService:
         self._writer = ExperienceWriter(ticket_secret)
         self.shadow_mode = bool(shadow_mode)
 
-    def _counts_by_track(self, conn, owner_id: str) -> dict[str, int]:
-        counts = {'live': 0, 'backfill': 0}
-        rows = conn.execute(
-            """
-            SELECT p.source_track, COUNT(*)
-            FROM experience_proposals AS p
-            WHERE p.owner_id = %s
-              AND p.state IN ('pending', 'review', 'rejected', 'quarantined')
-              AND NOT EXISTS (
-                  SELECT 1 FROM review_decisions AS r
-                  WHERE r.proposal_uid = p.uid AND r.owner_id = p.owner_id
-              )
-            GROUP BY p.source_track
-            """,
-            (owner_id,),
-        ).fetchall()
-        for track, total in rows:
-            if track in counts:
-                counts[track] = int(total)
-        return counts
-
     def list_inbox(
         self,
         conn,
@@ -121,40 +146,53 @@ class ReviewInboxService:
         owner_id: str,
         source_track: str = 'live',
         include_decided: bool = False,
+        reviewed_only: bool = False,
         limit: int = 50,
+        after: str = '',
     ) -> dict[str, Any]:
         if not owner_id:
             raise ReviewInboxError('owner_required', 400)
         if source_track not in VALID_TRACKS:
             raise ReviewInboxError('invalid_source_track', 400)
         safe_limit = max(1, min(int(limit), 200))
-        decided_clause = (
-            ''
-            if include_decided
-            else (
-                "AND p.state IN ('pending', 'review', 'rejected', 'quarantined') "
-                "AND NOT EXISTS (SELECT 1 FROM review_decisions AS r "
-                "WHERE r.proposal_uid = p.uid AND r.owner_id = p.owner_id)"
-            )
-        )
+        conditions = ['p.owner_id = %s', 'p.source_track = %s']
+        args: list[Any] = [owner_id, source_track]
+        source = 'experience_proposals p'
+        sort_time = 'p.created_at'
+        if reviewed_only:
+            source += """ JOIN LATERAL (SELECT r.created_at FROM review_decisions r
+                WHERE r.owner_id=p.owner_id AND r.proposal_uid=p.uid
+                ORDER BY r.created_at DESC LIMIT 1) latest_review ON TRUE"""
+            sort_time = 'latest_review.created_at'
+        elif not include_decided:
+            conditions.append(_actionable_filter())
+        if after:
+            boundary = conn.execute(
+                f'SELECT {sort_time} FROM {source} WHERE p.owner_id=%s AND p.source_track=%s AND p.uid=%s',
+                (owner_id, source_track, after),
+            ).fetchone()
+            if not boundary:
+                raise ReviewInboxError('invalid_inbox_cursor', 400)
+            conditions.append(f'({sort_time} < %s OR ({sort_time} = %s AND p.uid > %s))')
+            args.extend((boundary[0], boundary[0], after))
         rows = conn.execute(
             f"""
             SELECT p.uid, p.op, p.target_uid, p.category, p.kind,
                    p.problem, p.solution, p.reusable_experience, p.misbelief,
                    p.scope, p.evidence_json, p.source_kind, p.source_track,
-                   p.agent_client, p.model, p.state, p.importance, p.created_at
-            FROM experience_proposals AS p
-            WHERE p.owner_id = %s
-              AND p.source_track = %s
-              {decided_clause}
-            ORDER BY p.created_at DESC, p.uid ASC
+                   p.agent_client, p.model, p.state, p.importance, p.created_at,
+                   {group_size_expr('p') if not include_decided and not reviewed_only else "1"} AS group_size
+            FROM {source}
+            WHERE {' AND '.join(conditions)}
+            ORDER BY {sort_time} DESC, p.uid ASC
             LIMIT %s
             """,
-            (owner_id, source_track, safe_limit),
+            (*args, safe_limit + 1),
         ).fetchall()
 
+        next_cursor = rows[safe_limit - 1][0] if len(rows) > safe_limit else None
         items: list[dict[str, Any]] = []
-        for row in rows:
+        for row in rows[:safe_limit]:
             uid = row[0]
             gate_verdict, gate_conf, gate_reason = (
                 (None, None, None) if self.shadow_mode else _latest_gate_decision(conn, uid)
@@ -177,6 +215,7 @@ class ReviewInboxService:
                 'model': row[14],
                 'state': row[15],
                 'importance': int(row[16]),
+                'group_size': int(row[18]),
                 'created_at': _iso(row[17]),
                 'gate_verdict': gate_verdict,
                 'gate_confidence': gate_conf,
@@ -187,7 +226,8 @@ class ReviewInboxService:
             'ok': True,
             'source_track': source_track,
             'shadow_mode': self.shadow_mode,
-            'counts': self._counts_by_track(conn, owner_id),
+            'counts': review_counts_by_track(conn, owner_id),
+            'next_cursor': next_cursor,
             'reason_codes': [{'code': code, 'label': label} for code, label in REASON_CODES.items()],
             'items': items,
         }
@@ -223,6 +263,7 @@ class ReviewInboxService:
         edited_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._validate_decision_inputs(user_verdict, user_reason, edited_payload)
+        mark, effective_key = groups.prepare_review(conn, owner_id, proposal_uid, edited_payload)
         row = conn.execute(
             """
             SELECT uid, op, target_uid, category, kind, problem, solution, reusable_experience,
@@ -241,6 +282,15 @@ class ReviewInboxService:
             'SELECT review_id FROM review_decisions WHERE proposal_uid = %s AND owner_id = %s LIMIT 1',
             (proposal_uid, owner_id),
         ).fetchone()
+        if mark and not mark[2] and user_verdict!='rescue':
+            hidden = conn.execute(f"""SELECT 1 FROM experience_proposals p JOIN experience_review_members m
+                ON m.proposal_uid=p.uid AND m.owner_id=p.owner_id WHERE p.owner_id=%s AND p.uid=%s
+                AND m.historical_anchor IS NOT NULL AND NOT ({groups.representative_filter()})""",
+                (owner_id,proposal_uid)).fetchone()
+            if hidden:
+                raise ReviewInboxError('review_group_representative_required',409)
+        if mark and mark[2] and user_verdict != 'rescue':
+            raise ReviewInboxError('proposal_already_reviewed',409)
         if existing or row[17] not in ('pending', 'review', 'rejected', 'quarantined'):
             raise ReviewInboxError('proposal_already_reviewed', 409)
 
@@ -250,19 +300,55 @@ class ReviewInboxService:
             agent_client, model, device_id, session_id, _state, importance,
         ) = row
 
-        review_guidance.for_proposal(conn, owner_id, proposal_uid, freeze=True)
+        refs = review_guidance.for_proposal(conn, owner_id, proposal_uid, freeze=True)
+        group_ok = bool((mark and not mark[2] or not mark and effective_key) and _state in ('review','pending')
+                        and not any(r.get('needs_check') for r in refs))
+        if group_ok:
+            group_ok = conn.execute(f"SELECT {groups._eligible('p')} FROM experience_proposals p WHERE uid=%s",
+                                    (proposal_uid,)).fetchone()[0]
         gate_verdict, gate_conf, gate_reason = _latest_gate_decision(conn, proposal_uid)
         review_id = f'rev-{uuid.uuid4().hex[:16]}'
         decision_id: str | None = None
         applied_note: dict[str, Any] | None = None
 
         merge = None
-        if gate_verdict == 'merge' and user_verdict == 'accept' and not edited_payload and prop_op == 'add':
+        if not mark and gate_verdict == 'merge' and user_verdict == 'accept' and not edited_payload and prop_op == 'add':
             merge = conn.execute("""SELECT target_note_id,layer FROM proposal_decisions
                 WHERE proposal_uid=%s AND verdict='merge' AND target_note_id IS NOT NULL
                 AND meta_json->>'held_for_category_review'='true'
                 ORDER BY created_at DESC, decision_id DESC LIMIT 1""", (proposal_uid,)).fetchone()
 
+        if mark and user_verdict in ADMITTING_VERDICTS and prop_op == 'add' and not merge:
+            edits = edited_payload or {}
+            fields = tuple(str(edits.get(k,v)).strip() for k,v in (
+                ('problem',problem), ('solution',solution), ('reusable_experience',reusable_experience)))
+            if edits.get('category',category) not in CATEGORIES or not all(fields):
+                raise ReviewInboxError('invalid_edited_payload',400)
+            match = groups.matching_notes(conn, owner_id, effective_key, fields,for_write=True)
+            if not match:
+                proof = conn.execute('SELECT group_proof FROM experience_review_members WHERE owner_id=%s AND proposal_uid=%s',
+                                     (owner_id,proposal_uid)).fetchone()[0]
+                match = groups.certified_note(conn,owner_id,proof,(*fields,scope,kind,misbelief),for_write=True)
+            match_layer='L1'
+            if not match and gate_verdict=='merge' and user_verdict=='accept' and not edited_payload:
+                prior = conn.execute("""SELECT target_note_id,meta_json->>'review_target_key' FROM proposal_decisions
+                    WHERE proposal_uid=%s AND layer='L3' AND verdict='merge'
+                    AND (meta_json->>'held_for_category_review'='true' OR meta_json->>'held_for_rule_review'='true')
+                    AND meta_json ? 'review_target_key'
+                    ORDER BY created_at DESC LIMIT 1""",(proposal_uid,)).fetchone()
+                if prior:
+                    confirmed = dict(target_kind='note',representative=prior[0],key=prior[1],
+                                     challenger_key=groups.rule_key(*fields,scope,kind,misbelief),similarity=1.0)
+                    match = groups.certified_note(conn,owner_id,confirmed,(*fields,scope,kind,misbelief),for_write=True)
+                    match_layer='L3'
+            if match:
+                attributes = conn.execute('SELECT category,importance FROM experience_notes WHERE id=%s AND owner_id=%s',
+                                          (match[0],owner_id)).fetchone()
+                if (('category' in edits and edits['category']!=attributes[0])
+                        or ('importance' in edits and int(edits['importance'])!=attributes[1])):
+                    raise ReviewInboxError('equivalent_note_edit_conflict',409)
+                # The user is deciding this protected target here. Only evidence can be merged.
+                merge = (match[0], match_layer)
         if user_verdict in ADMITTING_VERDICTS:
             clean_target = str(target_uid).strip() if target_uid else ''
             if prop_op in ('update', 'retire') and not clean_target:
@@ -270,6 +356,8 @@ class ReviewInboxService:
 
             origin = _SOURCE_KIND_TO_ORIGIN.get(source_kind, 'agent')
             if merge:
+                if mark:
+                    evidence_json = groups.fresh_evidence(conn,owner_id,merge[0],evidence_json,mark[1])
                 write_op = Op(action='merge_evidence', note_id=merge[0], owner_id=owner_id, actor_id=reviewer_id,
                               request_id=f'review:{review_id}', origin=origin, evidence=evidence_json or [],
                               agent_client=agent_client or '', model=model or '')
@@ -339,8 +427,10 @@ class ReviewInboxService:
                 lane='gated',
             )
             try:
-                write_res = self._writer.apply(conn, ticket, write_op)
-                applied_note = write_res['experience']
+                if mark and merge:
+                    applied_note = groups.write_merge(conn,self._writer,ticket,write_op)
+                else:
+                    applied_note = self._writer.apply(conn, ticket, write_op)['experience']
             except ExperienceWriteError as exc:
                 raise ReviewInboxError(exc.code, exc.status) from None
             new_state = 'merged' if merge else 'accepted'
@@ -372,6 +462,17 @@ class ReviewInboxService:
             'UPDATE experience_proposals SET state = %s, updated_at = now() WHERE uid = %s',
             (new_state, proposal_uid),
         )
+        if mark:
+            note_id = applied_note['id'] if applied_note else None
+            if mark[2] and user_verdict=='rescue':
+                conn.execute("""UPDATE experience_review_members SET closed_with=%s,note_id=%s
+                    WHERE owner_id=%s AND proposal_uid=%s""",(proposal_uid,note_id,owner_id,proposal_uid))
+            else:
+                groups.finish(conn,owner_id,proposal_uid,proposal_uid,note_id)
+        if group_ok:
+            groups.close_equivalents(conn,owner_id,reviewer_id,proposal_uid,effective_key,
+                                     applied_note['id'] if applied_note else None,
+                                     review_id,self._issuer,self._writer,historical=not mark)
         if category_policy.uses_calibration(conn, owner_id):
             category_policy.evaluate_group(conn, owner_id, source_track, category)
         return {
@@ -429,6 +530,10 @@ class ReviewInboxService:
             raise ReviewInboxError('invalid_proposal_uids', 400)
         if user_verdict == 'edit_accept':
             raise ReviewInboxError('batch_edit_not_supported', 400)
+        groups.lock_keys(conn,owner_id,[r[0] for r in conn.execute(
+            '''SELECT rule_key FROM experience_review_members WHERE owner_id=%s
+               AND (proposal_uid=ANY(%s) OR historical_anchor=ANY(%s))''',
+            (owner_id, proposal_uids, proposal_uids)).fetchall()])
         if category_policy.uses_calibration(conn, owner_id):
             ordered = conn.execute("""SELECT uid FROM experience_proposals WHERE owner_id=%s AND uid=ANY(%s)
                 ORDER BY source_track, category, uid FOR UPDATE""", (owner_id, proposal_uids)).fetchall()
@@ -436,9 +541,19 @@ class ReviewInboxService:
                 raise ReviewInboxError('invalid_or_missing_proposal', 409)
             ordered_uids = [r[0] for r in ordered]
         else:
+            # Unregistered pre-cutover cards also need a consistent row-lock order.
+            conn.execute("""SELECT uid FROM experience_proposals WHERE owner_id=%s AND uid=ANY(%s)
+                ORDER BY uid FOR UPDATE""", (owner_id, proposal_uids)).fetchall()
             ordered_uids = proposal_uids
-        results = [
-            self._apply_one(
+        results = []
+        decided = set()
+        for uid in ordered_uids:
+            mark = groups.member(conn,owner_id,uid)
+            if mark and mark[2] in decided:
+                row = conn.execute('SELECT state FROM experience_proposals WHERE uid=%s',(uid,)).fetchone()
+                results.append(dict(ok=True,proposal_uid=uid,state=row[0],grouped_with=mark[2]))
+                continue
+            results.append(self._apply_one(
                 conn,
                 owner_id=owner_id,
                 reviewer_id=reviewer_id,
@@ -446,9 +561,8 @@ class ReviewInboxService:
                 user_verdict=user_verdict,
                 user_reason=user_reason,
                 note=note,
-            )
-            for uid in ordered_uids
-        ]
+            ))
+            decided.add(uid)
         by_uid = {r['proposal_uid']: r for r in results}
         results = [by_uid[uid] for uid in proposal_uids]
         conn.commit()

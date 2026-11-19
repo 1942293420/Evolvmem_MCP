@@ -8,6 +8,7 @@ from evolvmem.experience_v2.backfill.queue import BackfillQueue
 from evolvmem.experience_v2.llm_meter import BudgetConfig, BudgetDeferred
 from evolvmem.experience_v2.pipeline.history_reader import HistoryReader
 from evolvmem.experience_v2.pipeline.scheduler import PipelineScheduler
+from evolvmem.experience_v2.pipeline.worker_transaction import DeadlockDetected, run_source_transaction
 from evolvmem.product_policy import ProductPolicy
 
 DEFAULT_BACKFILL_PIPELINE_VERSION = 'stage3-v2'
@@ -120,17 +121,16 @@ class BackfillRunner:
                     self.queue.requeue_jobs(conn, job_ids=[j['job_id'] for j in jobs[idx:]])
                     gate_stop_status = str(step_gate['status'])
                     break
+            def process():
+                return self.scheduler.process_session_if_ready(
+                    conn, job['source_ref'], is_closed=True, last_message_at=live_now,
+                    now=live_now, shadow_mode=shadow_mode, shadow_run_id=shadow_run_id,
+                )
+
             try:
-                with conn.transaction():
-                    res = self.scheduler.process_session_if_ready(
-                        conn,
-                        job['source_ref'],
-                        is_closed=True,
-                        last_message_at=live_now,
-                        now=live_now,
-                        shadow_mode=shadow_mode,
-                        shadow_run_id=shadow_run_id,
-                    )
+                res = run_source_transaction(conn, process)
+            except DeadlockDetected:
+                res = {'status': 'deferred', 'reason': 'database_contention'}
             except BudgetDeferred as exc:
                 res = {'status': 'deferred', 'reason': str(exc) or 'budget_deferred'}
             except Exception as exc:

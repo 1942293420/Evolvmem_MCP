@@ -104,7 +104,7 @@ def test_review_inbox_tracks_shadow_mode_and_decisions(pg_exp_schema):
 
     p_live_1 = _seed_proposal(conn, source_track='live', state='review', gate_verdict='pass', gate_reason='weak_evidence', gate_confidence=0.61)
     p_live_2 = _seed_proposal(conn, source_track='live', state='review', gate_verdict='reject', gate_reason='wrong_scope', gate_confidence=0.88)
-    p_live_edit = _seed_proposal(conn, source_track='live', state='pending', gate_verdict='review', gate_reason='low_confidence', gate_confidence=0.52)
+    p_live_edit = _seed_proposal(conn, source_track='live', state='review', gate_verdict='review', gate_reason='low_confidence', gate_confidence=0.52)
     p_backfill_1 = _seed_proposal(conn, source_track='backfill', state='rejected', gate_verdict='reject', gate_reason='task_log', gate_confidence=0.91)
     p_backfill_2 = _seed_proposal(conn, source_track='backfill', state='quarantined', gate_verdict='reject', gate_reason='other', gate_confidence=0.95)
 
@@ -113,7 +113,7 @@ def test_review_inbox_tracks_shadow_mode_and_decisions(pg_exp_schema):
     # Track isolation + shadow masking
     live_res = svc.list_inbox(conn, owner_id='owner-alpha', source_track='live')
     assert live_res['shadow_mode'] is True
-    assert live_res['counts'] == {'live': 3, 'backfill': 2}
+    assert live_res['counts'] == {'live': 3, 'backfill': 0}
     assert {item['uid'] for item in live_res['items']} == {p_live_1, p_live_2, p_live_edit}
     assert len(live_res['reason_codes']) == len(REASON_CODES) == 8
     for item in live_res['items']:
@@ -124,7 +124,7 @@ def test_review_inbox_tracks_shadow_mode_and_decisions(pg_exp_schema):
         assert item.get('gate_reason') is None
 
     backfill_res = svc.list_inbox(conn, owner_id='owner-alpha', source_track='backfill')
-    assert {item['uid'] for item in backfill_res['items']} == {p_backfill_1, p_backfill_2}
+    assert backfill_res['items'] == []
 
     # Accept -> writes PG experience_notes through gated AdmissionTicket
     res_acc = svc.decide(conn, owner_id='owner-alpha', reviewer_id='owner-alpha', proposal_uid=p_live_1, user_verdict='accept', note='verified in review')
@@ -366,3 +366,74 @@ def test_task28_ast_and_file_line_limits():
         p = REPO_ROOT / rel
         if p.exists():
             assert len(p.read_text(encoding='utf-8').splitlines()) <= 600
+
+
+def test_actionable_pages_and_decision_history(pg_exp_schema):
+    from evolvmem.experience_v2.gate.review_inbox import ReviewInboxError, ReviewInboxService
+
+    conn, _, _ = pg_exp_schema
+    apply_experience_migrations(conn)
+    owner = 'owner-alpha'
+    svc = ReviewInboxService(ticket_secret=b'inbox-pages-test-secret')
+    wanted = [_seed_proposal(conn, state='review', problem=f'Unique scenario {i}') for i in range(4)]
+    for state in ('pending', 'rejected', 'quarantined', 'accepted', 'merged'):
+        _seed_proposal(conn, state=state)
+    legacy = _seed_proposal(conn, state='review')
+    conn.execute("UPDATE experience_proposals SET source_kind='legacy' WHERE uid=%s", (legacy,))
+    _seed_proposal(conn, owner_id='elsewhere', state='review')
+    backfill = _seed_proposal(conn, source_track='backfill', state='review')
+    conn.execute("UPDATE experience_proposals SET created_at='2026-11-05T12:00:00Z' WHERE uid=ANY(%s)", (wanted,))
+    first = svc.list_inbox(conn, owner_id=owner, limit=2)
+    assert first['counts'] == {'live': 4, 'backfill': 1}
+    assert [item['uid'] for item in first['items']] == sorted(wanted)[:2]
+    boundary = first['next_cursor']
+    # The boundary may be decided while the next page is loading.
+    svc.decide(conn, owner_id=owner, reviewer_id=owner, proposal_uid=boundary,
+               user_verdict='reject', user_reason='other')
+    rest = svc.list_inbox(conn, owner_id=owner, limit=2, after=boundary)
+    assert [item['uid'] for item in rest['items']] == sorted(wanted)[2:]
+    assert rest['next_cursor'] is None
+    assert rest['counts'] == {'live': 3, 'backfill': 1}
+    with pytest.raises(ReviewInboxError):
+        svc.list_inbox(conn, owner_id=owner, after=backfill)
+    history = svc.list_inbox(conn, owner_id=owner, reviewed_only=True)
+    assert [item['uid'] for item in history['items']] == [boundary]
+    earlier = next(uid for uid in wanted if uid != boundary)
+    svc.decide(conn, owner_id=owner, reviewer_id=owner, proposal_uid=earlier,
+               user_verdict='reject', user_reason='other')
+    conn.execute("UPDATE review_decisions SET created_at=now() - interval '2 days' WHERE proposal_uid=%s", (earlier,))
+    history = svc.list_inbox(conn, owner_id=owner, reviewed_only=True, limit=1)
+    assert [item['uid'] for item in history['items']] == [boundary]
+    history_next = svc.list_inbox(conn, owner_id=owner, reviewed_only=True, after=history['next_cursor'])
+    assert [item['uid'] for item in history_next['items']] == [earlier]
+
+
+def test_group_counts_and_cards_only_consider_reviewable_candidates(pg_exp_schema):
+    from evolvmem.experience_v2.gate.review_inbox import (
+        ReviewInboxError, ReviewInboxService, list_review_sources, review_counts_by_track,
+    )
+
+    conn, _, _ = pg_exp_schema
+    apply_experience_migrations(conn)
+    owner = 'owner-alpha'
+    inflight = _seed_proposal(conn, state='pending')
+    backfill = _seed_proposal(conn, state='review', source_track='backfill')
+    live = _seed_proposal(conn, state='review', source_track='live')
+    for uid in (inflight, backfill, live):
+        conn.execute("INSERT INTO experience_review_members (proposal_uid,owner_id,rule_key,content_key) VALUES (%s,%s,%s,%s)",
+                     (uid, owner, 'a' * 64, 'a' * 64))
+    service = ReviewInboxService(ticket_secret=b'inbox-group-accounting')
+    page = service.list_inbox(conn, owner_id=owner)
+    assert page['counts'] == review_counts_by_track(conn, owner) == {'live': 1, 'backfill': 0}
+    assert [(row['uid'], row['group_size']) for row in page['items']] == [(live, 2)]
+    assert service.list_inbox(conn, owner_id=owner, source_track='backfill')['items'] == []
+    first = list_review_sources(conn, owner_id=owner, uid=live, limit=1)
+    second = list_review_sources(conn, owner_id=owner, uid=live, after=first['next_cursor'], limit=1)
+    assert second['next_cursor'] is None
+    members = first['items'] + second['items']
+    assert {m['uid']: m['source_track'] for m in members} == {live:'live',backfill:'backfill'}
+    assert all(m['evidence'][0]['ref'].startswith('session://') for m in members)
+    for wrong_owner, hidden_uid in ((owner, backfill), ('elsewhere', live)):
+        with pytest.raises(ReviewInboxError) as denied:
+            list_review_sources(conn, owner_id=wrong_owner, uid=hidden_uid)
+        assert denied.value.status == 404

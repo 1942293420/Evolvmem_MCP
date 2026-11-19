@@ -183,6 +183,27 @@
       </div>`;
   };
 
+  function reviewSources(p) {
+    if (!(p.groupSize > 1)) return "";
+    const members = p.sources || [];
+    const sourceRows = members.map(member => {
+      const references = (member.evidence || []).map(ev => ev.ref
+        ? `<button type="button" class="btn btn-sm" data-act="open-evidence" data-ref="${esc(ev.ref)}" data-quote="${esc(ev.quote || "")}">${esc(ev.ref)}</button>`
+        : esc(ev.quote || "")).join(" ");
+      return `<li><strong>${member.source_track === "live" ? "新会话" : "旧聊天回填"}</strong> · ${esc(member.category)}
+        <div class="muted">${esc(member.uid)}${member.session_id ? " · " + esc(member.session_id) : ""}</div>
+        ${references || "暂无原文引用"} ${member.evidence_count > 8 ? `（共 ${Number(member.evidence_count)} 条引用，显示前 8 条）` : ""}</li>`;
+    }).join("");
+    const button = `<button type="button" class="btn btn-sm" data-act="review-sources-toggle" data-uid="${esc(p.uid)}" aria-expanded="${!!p.sourcesOpen}">${p.sourcesOpen ? "收起来源" : "查看同组来源"}（${p.groupSize} 条提案）</button>`;
+    if (!p.sourcesOpen) return button;
+    return `<section aria-label="同组提案来源" style="overflow-wrap:anywhere">${button}
+      ${sourceRows ? "<ul>" + sourceRows + "</ul>" : ""}
+      ${p.sourcesError ? `<p role="status">${esc(p.sourcesError)}</p>` : ""}
+      ${p.sourcesLoading ? '<span role="status">正在读取来源…</span>' : p.sourcesNext || p.sourcesError
+        ? `<button type="button" class="btn btn-sm" data-act="review-sources-more" data-uid="${esc(p.uid)}">${p.sourcesError ? "重试" : "查看更多来源"}</button>` : ""}
+    </section>`;
+  }
+
   E.views["review-inbox"] = function () {
     const s = E.state;
     const w = E.canWrite();
@@ -194,8 +215,11 @@
     const sel = list.find(function (p) { return p.uid === s.selectedProposalUid; }) || list[0] || null;
     if (sel) s.selectedProposalUid = sel.uid;
 
-    const livePending = s.proposals.filter(function (p) { return p.track === "live" && p.status === "pending"; }).length;
-    const backPending = s.proposals.filter(function (p) { return p.track === "backfill" && p.status === "pending"; }).length;
+    const production = E.isProduction();
+    const trackCount = track => production ? (s.liveMetrics?.["pending_" + track] ?? "—")
+      : s.proposals.filter(p => p.track === track && p.status === "pending").length;
+    const livePending = trackCount("live"), backPending = trackCount("backfill");
+    const history = s.inboxView === "reviewed";
     const ta = s.trackAgreement || {};
     const curStats = ta[s.inboxTrack] || s.reviewStats;
     const agreedNum = curStats.agreed_total != null ? curStats.agreed_total : curStats.agreed;
@@ -219,6 +243,8 @@
             <button type="button" class="btn btn-ok btn-sm" data-act="batch-approve" ${w ? "" : "disabled"}>批量通过 (${s.selectedProposalUids.length})</button>
             <button type="button" class="btn btn-danger btn-sm" data-act="batch-reject-open" ${w ? "" : "disabled"}>批量驳回 (${s.selectedProposalUids.length})</button>
           ` : ""}
+          ${production ? `<button type="button" class="btn btn-sm" data-act="inbox-view" data-view="${history ? "actionable" : "reviewed"}">${history ? "返回待审" : "已处理记录"}</button>
+            <button type="button" class="btn btn-sm" data-act="goto-tab" data-route="experiences" data-sub="interceptions">门控拦截</button>` : ""}
           <label class="badge" style="cursor:pointer;padding:5px 10px;font-size:12.6px">
             <input type="checkbox" id="chk-shadow-mode" ${s.shadowMode ? "checked" : ""} />
             &nbsp;影子盲审
@@ -232,13 +258,17 @@
       <div class="split-workspace">
         <div class="list-panel">
           <div class="list-head">
-            <strong>审阅队列 (${list.length})</strong>
+            <strong>${history ? "已处理记录" : "审阅队列"} (${history || !production ? list.length : trackCount(s.inboxTrack)})</strong>
+            ${production && (s.inboxNext || s.inboxCursors?.length) ? `<span>
+              <button type="button" class="btn btn-sm" data-act="inbox-prev" ${s.inboxCursors?.length ? "" : "disabled"}>上一页</button>
+              <button type="button" class="btn btn-sm" data-act="inbox-next" ${s.inboxNext ? "" : "disabled"}>下一页</button>
+            </span>` : ""}
           </div>
           <div id="split-list-scroll" class="list-scroll">
             ${list.length === 0 ? `<div style="padding:28px" class="muted">当前队列暂无条目。</div>` : list.map(function (p) {
               const checked = s.selectedProposalUids.indexOf(p.uid) >= 0;
               const isAct = sel && p.uid === sel.uid;
-              const stTag = p.status === "approved" ? '<span class="badge badge-ok">已采纳</span>'
+              const stTag = p.status === "closed" ? '<span class="badge">已处理</span>' : p.status === "approved" ? '<span class="badge badge-ok">已采纳</span>'
                 : p.status === "rejected" ? '<span class="badge badge-danger">已驳回</span>'
                 : '<span class="badge badge-warn">待审阅</span>';
               return `<div class="list-entry review-item ${isAct ? "active" : ""}">
@@ -248,6 +278,7 @@
                   <span style="display:flex;align-items:center;gap:6px">
                     ${E.catBadge(p.category)}
                     ${stTag}
+                    ${p.groupSize > 1 ? `<span class="badge">同一规则 · ${p.groupSize} 条提案</span>` : ""}
                   </span>
                   <span>${esc(E.KIND_ZH[p.kind] || p.kind)}</span>
                 </span>
@@ -269,6 +300,7 @@
               <span class="muted" style="font-size:12.6px">${sel.track === "live" ? "新会话提炼" : "旧聊天回填"}</span>
             </div>
 
+            ${reviewSources(sel)}
             ${E.reviewGates.recommendation(sel, hideGate, true)}
             ${E.isProduction() ? '<div id="review-guidance-' + esc(sel.uid) + '">' + E.reviewGates.guidance(sel) + "</div>" : ""}
             ${sel.review ? "<p><strong>你的审核理由</strong>　" + esc([sel.review.user_reason && E.reviewGates.reasonName(sel.review.user_reason), sel.review.note].filter(Boolean).join(" · ") || "当时没有填写") + "</p>" : ""}

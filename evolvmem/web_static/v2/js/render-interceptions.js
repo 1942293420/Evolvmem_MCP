@@ -200,7 +200,8 @@
       if (f.track !== "all" && it.track !== f.track) return false;
       if (f.category !== "all" && it.category !== f.category) return false;
       if (f.q) {
-        const blob = (it.title + it.reason_code + it.detail + it.problem + it.solution).toLowerCase();
+        const blob = [it.id, it.proposal_uid, it.title, it.reason_code, it.detail, it.problem,
+          it.solution, it.reusable_experience, it.model, JSON.stringify(it.scope || {})].join(" ").toLowerCase();
         if (blob.indexOf(f.q.toLowerCase()) < 0) return false;
       }
       return true;

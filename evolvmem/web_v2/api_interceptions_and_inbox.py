@@ -7,6 +7,7 @@ from typing import Any
 from evolvmem.experience_v2.gate.review_inbox import (
     ReviewInboxError,
     ReviewInboxService,
+    list_review_sources,
     VALID_TRACKS,
 )
 from evolvmem.experience_v2.gate.rules import outcomes_are_task_log, task_log_trigger
@@ -169,6 +170,19 @@ def get_review_guidance(console, session, params):
             raise V2ApiError('proposal_not_found', 404) from None
 
 
+def get_review_sources(console, session, params):
+    _actor, owner, is_owner, _lib, _me = resolve_actor_and_library(
+        console, session, params.get('owner_id'), need_experience=True,
+    )
+    _require_owner_interceptions(is_owner, 'owner_only_review_inbox')
+    with open_exp_pg(role='reader') as (_settings, conn):
+        try:
+            return list_review_sources(conn, owner_id=owner, uid=str(params.get('proposal_uid') or ''),
+                                       after=str(params.get('after') or ''))
+        except ReviewInboxError as exc:
+            raise V2ApiError(exc.code, exc.status) from None
+
+
 def get_review_inbox(console: Any, policy: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     inspect = str(params.get('inspect') or '') == '1'
     _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
@@ -191,6 +205,8 @@ def get_review_inbox(console: Any, policy: Any, session: Any, params: dict[str, 
                 owner_id=owner_id,
                 source_track=source_track,
                 include_decided=include_decided,
+                reviewed_only=params.get('view') == 'reviewed',
+                after=str(params.get('after') or ''),
                 limit=limit,
             )
         except ReviewInboxError as exc:

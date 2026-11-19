@@ -667,10 +667,34 @@
       E.toast("已触发多端增量同步推送 · cursor=#" + s.changesCursor);
       return true;
     }
-    if (act === "switch-track") {
-      s.inboxTrack = ds.track; s.selectedProposalUids = []; s.rejectBoxOpen = false;
-      if (s.apiMode === "live" && E.api) E.api.loadInbox().then(function () { E.renderAll({ keepHead: true }); });
-      pendingRenderOpts = { keepHead: true }; return true;
+    if (["switch-track", "inbox-view", "inbox-next", "inbox-prev"].includes(act)) {
+      if (act === "inbox-next" && !s.inboxNext) return false;
+      if (act === "inbox-prev" && !s.inboxCursors?.length) return false;
+      if (act === "inbox-next") s.inboxCursors = (s.inboxCursors || []).concat(s.inboxNext);
+      else if (act === "inbox-prev") s.inboxCursors.pop();
+      else s.inboxCursors = [];
+      if (act === "switch-track") s.inboxTrack = ds.track;
+      if (act === "inbox-view") s.inboxView = ds.view;
+      s.selectedProposalUid = null;
+      s.selectedProposalUids = [];
+      s.rejectBoxOpen = false;
+      s.editingUid = null;
+      s.inboxNext = null;
+      if (s.apiMode === "live" && E.api) {
+        s.proposals = [];
+        E.api.loadInbox().then(function () { if (current()) E.renderAll(); });
+      }
+      return true;
+    }
+    if (act === "review-sources-toggle" || act === "review-sources-more") {
+      const p = s.proposals.find(row => row.uid === ds.uid);
+      if (!p || !E.canWrite() || p.groupSize < 2) return false;
+      if (act === "review-sources-toggle") p.sourcesOpen = !p.sourcesOpen;
+      if (p.sourcesOpen && (!p.sources || act === "review-sources-more")) {
+        E.api.loadReviewSources(p, p.sourcesNext || "");
+      }
+      pendingRenderOpts = {onlyDetail:true};
+      return true;
     }
     if (act === "start-edit") { s.editingUid = ds.uid; s.rejectBoxOpen = false; pendingRenderOpts = { onlyDetail: true }; return true; }
     if (act === "cancel-edit") { s.editingUid = null; pendingRenderOpts = { onlyDetail: true }; return true; }

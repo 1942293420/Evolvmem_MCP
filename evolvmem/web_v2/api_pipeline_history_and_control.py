@@ -9,6 +9,7 @@ from evolvmem.experience_v2 import effect_metrics
 from evolvmem.experience_v2 import personal_habits
 from evolvmem.experience_v2 import handbook
 from evolvmem.experience_v2.gate import category_policy
+from evolvmem.experience_v2.gate.review_inbox import review_counts_by_track
 from evolvmem.experience_v2.interception_store import query_interception_funnel
 from evolvmem.history_pg.history_web_pg import dispatch_pg_history_api
 from evolvmem.history_pg.history_images import public_attachments
@@ -163,24 +164,9 @@ def get_overview(console: Any, policy: Any, session: Any, params: dict[str, Any]
         reputation: list[dict[str, Any]] = []
         funnel = None
         if is_owner:
-            for tr, cnt in conn.execute(
-                """
-                SELECT p.source_track, COUNT(*)::int
-                FROM experience_proposals p
-                WHERE p.owner_id = %s
-                  AND p.state IN ('pending', 'review', 'rejected', 'quarantined')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM review_decisions r
-                      WHERE r.proposal_uid = p.uid AND r.owner_id = p.owner_id
-                  )
-                GROUP BY p.source_track
-                """,
-                (owner_id,),
-            ).fetchall():
-                if tr == 'live':
-                    pending_live = int(cnt)
-                elif tr == 'backfill':
-                    pending_backfill = int(cnt)
+            counts = review_counts_by_track(conn, owner_id)
+            pending_live = counts['live']
+            pending_backfill = counts['backfill']
             pg_row = conn.execute(
                 """
                 SELECT COUNT(*)::int

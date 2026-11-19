@@ -6,7 +6,7 @@ import math
 from typing import Any, Sequence
 import uuid
 
-from evolvmem.experience_v2.gate import category_policy, review_guidance
+from evolvmem.experience_v2.gate import category_policy, review_guidance, review_deduplication as groups
 from evolvmem.experience_v2.writer import ExperienceWriter, Op, TicketIssuer
 
 DEFAULT_DEDUPE_THRESHOLD = 0.88
@@ -57,11 +57,15 @@ def run_l1_dedupe(
     writer: ExperienceWriter,
     threshold: float = DEFAULT_DEDUPE_THRESHOLD,
     gate_mode: str | dict[str, str] = 'review',
+    judge_model=None, judge_transport=None, budget=None, configured_judge=False, defer_source_link=False,
 ) -> dict[str, Any]:
+    mark = conn.execute("""SELECT owner_id,rule_key,evidence_source FROM experience_review_members
+        WHERE proposal_uid=%s""", (proposal_uid,)).fetchone()
     row = conn.execute(
         """
         SELECT owner_id, category, problem, solution, reusable_experience,
-               evidence_json, actor_id, agent_client, model, source_kind, source_track, op, pinned, importance, kind
+               evidence_json, actor_id, agent_client, model, source_kind, source_track, op, pinned, importance, kind,
+               scope,misbelief,state,session_id
         FROM experience_proposals
         WHERE uid = %s
         FOR UPDATE
@@ -72,31 +76,79 @@ def run_l1_dedupe(
         raise ValueError(f'proposal_not_found: {proposal_uid}')
 
     (owner_id, category, problem, solution, reusable,
-     evidence_raw, actor_id, agent_client, model, source_kind, track, op, pinned, importance, kind) = row
+     evidence_raw, actor_id, agent_client, model, source_kind, track, op, pinned, importance, kind,
+     scope, misbelief, state, session_id) = row
+    if mark and state not in ('pending','review'):
+        return dict(layer='L1',verdict='review',decision_id=None,existing_state=state)
     if kind == 'habit' and source_kind != 'user':
         return {'layer': 'L1', 'verdict': 'review', 'decision_id': None, 'merged_into_uid': None}
     evidence = evidence_raw if not isinstance(evidence_raw, str) else json.loads(evidence_raw)
     doc_text = f'{problem}\n{solution}\n{reusable}'
     vec_literal = to_unit_vec768_literal(_encode_text(embedder, doc_text))
 
-    match = conn.execute(
-        """
-        SELECT id, (1.0 - (embedding <=> %s::vector)) AS cosine_sim, pinned, importance
-        FROM experience_notes
-        WHERE owner_id = %s
-          AND category = %s
-          AND status = 'active'
-          AND deleted_at IS NULL
-          AND embedding IS NOT NULL
-        ORDER BY embedding <=> %s::vector ASC
-        LIMIT 1
-        """,
-        (vec_literal, owner_id, category, vec_literal),
-    ).fetchone()
+    match = None
+    if not mark:
+        match = conn.execute("""SELECT id,1-(embedding <=> %s::vector),pinned,importance
+            FROM experience_notes WHERE owner_id=%s AND category=%s AND status='active'
+            AND deleted_at IS NULL AND embedding IS NOT NULL
+            ORDER BY embedding <=> %s::vector LIMIT 1""",(vec_literal,owner_id,category,vec_literal)).fetchone()
 
+    related = {}
+    used = 0
+    certified_note = False
+    if mark:
+        near = conn.execute("""SELECT id,1-(embedding <=> %s::vector) AS similarity FROM experience_notes
+            WHERE owner_id=%s AND status='active' AND deleted_at IS NULL AND embedding IS NOT NULL
+            ORDER BY embedding <=> %s::vector LIMIT 5""", (vec_literal,owner_id,vec_literal)).fetchall()
+        related = {'nearby_notes': [{'uid': n, 'similarity': round(float(s),6)} for n,s in near if s >= threshold],
+                   'nearby_proposals': groups.similar(conn, owner_id, proposal_uid, vec_literal, threshold)}
+        match = groups.matching_notes(conn, owner_id, mark[1], (problem,solution,reusable), vec_literal)
+        if (not match and configured_judge and not judge_transport
+                and (related['nearby_notes'] or related['nearby_proposals'])):
+            from evolvmem.experience_v2.llm_meter import load_llm_endpoints_from_file, default_http_transport
+            try:
+                endpoint = load_llm_endpoints_from_file().get('strong')
+            except (OSError,ValueError):
+                endpoint = None
+            if endpoint is not None:
+                judge_model,judge_transport = endpoint.model,default_http_transport(endpoint)
+        if not match and judge_transport:
+            from evolvmem.experience_v2.gate.review_equivalence import certify
+            proof = certify(conn,proposal_uid,owner_id,(problem,solution,reusable,scope,kind,misbelief),
+                related['nearby_proposals'],track=track,session=session_id,proposer=model,
+                model=judge_model,transport=judge_transport,budget=budget,notes=related['nearby_notes'],
+                vector=vec_literal,threshold=threshold)
+            if proof:
+                used = proof['tokens']
+            if proof and groups.try_key(conn,owner_id,proof['key']):
+                if proof['target_kind'] == 'note':
+                    current = groups.certified_note(conn,owner_id,proof,(problem,solution,reusable,scope,kind,misbelief))
+                    if current:
+                        match = current
+                        certified_note = True
+                        conn.execute("""UPDATE experience_review_members SET group_proof=%s::jsonb
+                            WHERE proposal_uid=%s AND owner_id=%s""",(json.dumps(proof,ensure_ascii=False),proposal_uid,owner_id))
+                else:
+                    historical = proof['target_kind']=='historical'
+                    anchor = conn.execute(f"""SELECT p.problem,p.solution,p.reusable_experience,p.scope,p.kind,p.misbelief
+                        FROM experience_proposals p LEFT JOIN experience_review_members m
+                        ON m.proposal_uid=p.uid AND m.owner_id=p.owner_id WHERE p.uid=%s AND p.owner_id=%s
+                        AND ((%s AND m.proposal_uid IS NULL) OR (NOT %s AND m.rule_key=m.content_key
+                            AND m.rule_key=%s AND m.closed_with IS NULL AND m.historical_anchor IS NULL))
+                        AND {groups._eligible('p')}""",
+                        (proof['representative'],owner_id,historical,historical,proof['key'])).fetchone()
+                    if anchor and groups.rule_key(*anchor)==proof['key']:
+                        conn.execute("""UPDATE experience_review_members SET rule_key=%s,group_proof=%s::jsonb,
+                             historical_anchor=%s WHERE proposal_uid=%s AND owner_id=%s AND closed_with IS NULL""",
+                             (proof['key'],json.dumps(proof,ensure_ascii=False),
+                              proof['representative'] if historical else None,proposal_uid,owner_id))
+                        related['equivalent_proposal'] = proof['representative']
     best_id = match[0] if match else None
-    best_sim = float(match[1]) if (match and match[1] is not None) else 0.0
-    l1_meta = json.dumps({'cosine_similarity': round(best_sim, 6), 'threshold': float(threshold), 'nearest_note_id': best_id}, ensure_ascii=False)
+    best_sim = float(match[1]) if match else 0.0
+    nearest = near[0] if mark and near else (None,0.0)
+    l1_meta = json.dumps({'cosine_similarity': round(float(nearest[1]) if mark else best_sim, 6),
+                          'threshold': float(threshold),'nearest_note_id': nearest[0] if mark else best_id,
+                          'matching_rule_note_id':best_id if mark else None, **related}, ensure_ascii=False)
     decision_id = 'dec-l1-' + uuid.uuid4().hex[:20]
 
     with conn.transaction():
@@ -105,7 +157,8 @@ def run_l1_dedupe(
             (vec_literal, proposal_uid),
         )
         if best_id is not None and best_sim >= float(threshold):
-            detail = f'与同类已有经验 {best_id} 余弦相似度 {best_sim:.3f} >= {threshold:.2f}，合并证据'
+            detail = (f'与正式经验 {best_id} 的规则、范围与条件一致' if mark else
+                      f'与同类已有经验 {best_id} 余弦相似度 {best_sim:.3f} >= {threshold:.2f}，合并证据')
             conn.execute(
                 """
                 INSERT INTO proposal_decisions(
@@ -115,38 +168,47 @@ def run_l1_dedupe(
                 """,
                 (decision_id, proposal_uid, best_sim, detail[:200], best_id, l1_meta),
             )
+            target_key = (proof['key'] if certified_note else mark[1]) if mark else ''
+            endorsed = groups.approved_note(conn,owner_id,proposal_uid,best_id,target_key) if mark else None
+            if endorsed:
+                receipt = json.dumps({'reviewed_source':{'revision':endorsed[0],'review_id':endorsed[1],
+                                     'rule_key':target_key,'after_value_gate':defer_source_link}})
+                conn.execute("""UPDATE proposal_decisions SET verdict='pass',meta_json=meta_json || %s::jsonb
+                    WHERE decision_id=%s""",(receipt,decision_id))
+                if not defer_source_link and groups.link_approved(conn,proposal_uid):
+                    return dict(layer='L1',verdict='merge',decision_id=decision_id,target_note_id=best_id,
+                                source_only=True,equivalence_tokens=used)
+                if defer_source_link:
+                    return dict(layer='L1',verdict='pass',decision_id=decision_id,target_note_id=best_id,
+                                check_after_value_gate=True,equivalence_tokens=used)
+                conn.execute("UPDATE proposal_decisions SET verdict='merge' WHERE decision_id=%s",(decision_id,))
             mode = category_policy.admission_mode(conn, owner_id, track, category, proposal_uid,
                                                   fixed_allows=_resolve_gate_mode(gate_mode, category) == 'auto')
-            if mode is not None:
+            if mode is not None or mark:
                 refs = review_guidance.for_proposal(conn, owner_id, proposal_uid, freeze=True)
-                if (mode == 'review' or any(r['needs_check'] for r in refs) or (mode == 'partial' and best_sim < 0.95) or op != 'add'
+                if (mark or mode == 'review' or any(r['needs_check'] for r in refs) or (mode == 'partial' and best_sim < 0.95) or op != 'add'
                         or pinned or importance >= 8 or match[2] or match[3] >= 8):
                     conn.execute("""UPDATE proposal_decisions SET meta_json=meta_json ||
                         '{"held_for_category_review":true}'::jsonb WHERE decision_id=%s""", (decision_id,))
                     conn.execute("UPDATE experience_proposals SET state='review',updated_at=now() WHERE uid=%s",
                                  (proposal_uid,))
                     return dict(decision_id=decision_id, layer='L1', verdict='merge', reason_code='duplicate',
-                                confidence=best_sim, target_note_id=best_id, detail=detail[:200], held_for_review=True)
+                                confidence=best_sim, target_note_id=best_id, detail=detail[:200], held_for_review=True,
+                                equivalence_tokens=used)
             ticket = ticket_issuer.issue(
                 proposal_uid=proposal_uid,
                 decision_id=decision_id,
                 lane='gated',
             )
-            merged_resp = writer.apply(
-                conn,
-                ticket,
-                Op(
-                    action='merge_evidence',
-                    owner_id=owner_id,
-                    actor_id=actor_id,
-                    request_id=f'l1-merge:{proposal_uid}',
-                    note_id=best_id,
-                    evidence=evidence if isinstance(evidence, list) else [],
+            additions = groups.fresh_evidence(conn, owner_id, best_id, evidence, mark[2]) if mark else evidence
+            merge_op = Op(
+                    action='merge_evidence', owner_id=owner_id, actor_id=actor_id,
+                    request_id=f'l1-merge:{proposal_uid}', note_id=best_id, evidence=additions,
                     origin='pipeline' if source_kind == 'pipeline' else 'agent',
-                    agent_client=agent_client,
-                    model=model,
-                ),
-            )
+                    agent_client=agent_client, model=model)
+            merged_note = groups.write_merge(conn, writer, ticket, merge_op) if mark else writer.apply(conn,ticket,merge_op)['experience']
+            if mark:
+                groups.finish(conn, owner_id, proposal_uid, proposal_uid, best_id)
             conn.execute(
                 """
                 UPDATE experience_proposals
@@ -174,10 +236,11 @@ def run_l1_dedupe(
                 'confidence': best_sim,
                 'target_note_id': best_id,
                 'detail': detail[:200],
-                'occurrence_count': merged_resp['experience']['occurrence_count'],
+                'occurrence_count': merged_note['occurrence_count'],
             }
 
-        detail = f'L1 未命中同类别高相似经验 (max_sim={best_sim:.3f})'
+        detail = ('已跨分类核对正式经验和待审候选，未确认相同规则' if mark else
+                  f'L1 未命中同类别高相似经验 (max_sim={best_sim:.3f})')
         conn.execute(
             """
             INSERT INTO proposal_decisions(
@@ -199,6 +262,7 @@ def run_l1_dedupe(
             'verdict': 'pass',
             'reason_code': None,
             'confidence': 1.0 - best_sim,
+            'equivalence_tokens': used,
             'target_note_id': None,
             'detail': detail[:200],
         }

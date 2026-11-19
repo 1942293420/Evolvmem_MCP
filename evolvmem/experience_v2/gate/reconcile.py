@@ -8,7 +8,7 @@ from typing import Any, Callable, Literal
 import uuid
 
 from evolvmem.experience_v2.control.agent_identity import normalize_model_name
-from evolvmem.experience_v2.gate import category_policy, review_guidance
+from evolvmem.experience_v2.gate import category_policy, review_deduplication as groups, review_guidance
 from evolvmem.experience_v2.gate.dedupe import _resolve_gate_mode
 from evolvmem.experience_v2.gate.rules import L0_LIMITS
 from evolvmem.experience_v2.interception_store import update_decision_meta
@@ -65,7 +65,7 @@ def _fetch_candidates(conn, *, owner_id: str, category: str, embedding: Any, lim
     if embedding is not None:
         rows = conn.execute(
             """
-            SELECT id, category, problem, solution, reusable_experience, scope, importance, pinned, status
+            SELECT id, category, problem, solution, reusable_experience, scope, importance, pinned, status, kind, misbelief
             FROM experience_notes
             WHERE owner_id = %s AND status IN ('active', 'contested', 'challenger') AND deleted_at IS NULL
             ORDER BY (embedding IS NULL) ASC, embedding <=> %s::vector ASC, updated_at DESC
@@ -76,7 +76,7 @@ def _fetch_candidates(conn, *, owner_id: str, category: str, embedding: Any, lim
     else:
         rows = conn.execute(
             """
-            SELECT id, category, problem, solution, reusable_experience, scope, importance, pinned, status
+            SELECT id, category, problem, solution, reusable_experience, scope, importance, pinned, status, kind, misbelief
             FROM experience_notes
             WHERE owner_id = %s AND status IN ('active', 'contested', 'challenger') AND deleted_at IS NULL
             ORDER BY (category = %s) DESC, updated_at DESC
@@ -96,6 +96,8 @@ def _fetch_candidates(conn, *, owner_id: str, category: str, embedding: Any, lim
             'importance': int(r[6]),
             'pinned': bool(r[7]),
             'status': r[8],
+            'kind': r[9],
+            'misbelief': r[10],
         })
     return out
 
@@ -112,6 +114,8 @@ def assess_l3_shadow(
     reusable_experience: str,
     category: str,
     scope: dict[str, Any] | None = None,
+    kind: str | None = None,
+    misbelief: str | None = None,
     embedding: Any = None,
     track: Literal['live', 'backfill'] = 'live',
     session_id: str | None = None,
@@ -140,11 +144,11 @@ def assess_l3_shadow(
 
     cand_lines = [
         f"- id={c['id']} imp={c['importance']} pinned={c['pinned']} scope={json.dumps(c['scope'], ensure_ascii=False)} "
-        f"P:{c['problem']} | S:{c['solution']}"
+        f"kind={c['kind']} P:{c['problem']} | S:{c['solution']} | R:{c['reusable_experience']} | 误区:{c['misbelief'] or ''}"
         for c in candidates
     ]
     user_prompt = (
-        f"新提议({category}, scope={json.dumps(scope or {}, ensure_ascii=False)}):\n"
+        f"新提议({category}, kind={kind or ''}, scope={json.dumps(scope or {}, ensure_ascii=False)}, 误区={misbelief or ''}):\n"
         f"P: {problem}\nS: {solution}\nR: {reusable_experience}\n\n"
         "候选旧经验:\n" + '\n'.join(cand_lines)
     )
@@ -302,6 +306,43 @@ def _spawn_refuted_misbelief_proposal(
     return mis_uid
 
 
+def _judged_key(note):
+    return groups.rule_key(note['problem'], note['solution'], note['reusable_experience'],
+                           note['scope'], note['kind'], note['misbelief'])
+
+
+def _compatible_duplicate(data, judgment):
+    target = judgment.get('incumbent') or {}
+    return (judgment.get('valid_judgment', True) and judgment['relation'] == 'duplicate'
+            and all(data.get(field) == target.get(field) for field in ('kind','scope'))
+            and (data.get('misbelief') or '') == (target.get('misbelief') or ''))
+
+
+def _registered_write_ready(conn, data, mark, judgment):
+    if not judgment.get('valid_judgment', True):
+        return False
+    if judgment['relation'] == 'duplicate' and not _compatible_duplicate(data, judgment):
+        return False
+    owner, key = data['owner_id'], mark[0]
+    if not groups.try_key(conn, owner, key):
+        return False
+    # A paraphrased member points at a representative with different content.
+    # Its existing equivalence proof stays available to the human reviewer.
+    if _judged_key(data) != key:
+        return False
+    fields = (data['problem'], data['solution'], data['reusable_experience'])
+    existing = groups.matching_notes(conn, owner, key, fields, data['embedding'])
+    if existing and (judgment['relation'] != 'duplicate' or judgment['target_note_id'] != existing[0]):
+        return False
+    if judgment['relation'] == 'duplicate':
+        current = conn.execute("""SELECT problem,solution,reusable_experience,scope,kind,misbelief
+            FROM experience_notes WHERE id=%s AND owner_id=%s AND deleted_at IS NULL
+            AND status='active' AND NOT pinned AND importance<8 FOR UPDATE SKIP LOCKED""",
+            (judgment['target_note_id'],owner)).fetchone()
+        return bool(current and groups.rule_key(*current) == _judged_key(judgment['incumbent']))
+    return True
+
+
 def run_l3_reconcile_gate(
     conn,
     proposal_uid: str,
@@ -356,6 +397,8 @@ def run_l3_reconcile_gate(
         reusable_experience=row_data['reusable_experience'],
         category=row_data['category'],
         scope=row_data['scope'],
+        kind=row_data['kind'],
+        misbelief=row_data['misbelief'],
         embedding=row_data['embedding'],
         track=row_data['source_track'],
         session_id=row_data['session_id'],
@@ -391,6 +434,12 @@ def run_l3_reconcile_gate(
                 meta_l3['held_for_category_review'] = True
             if not judgment.get('valid_judgment', True):
                 verdict = 'review'
+        mark = groups.member(conn, row_data['owner_id'], proposal_uid)
+        if mark and _compatible_duplicate(row_data, judgment):
+            meta_l3['review_target_key'] = _judged_key(judgment['incumbent'])
+        if mark and gate_mode == 'auto' and not _registered_write_ready(conn, row_data, mark, judgment):
+            gate_mode = 'review'
+            meta_l3['held_for_rule_review'] = True
         conn.execute(
             """
             INSERT INTO proposal_decisions(
@@ -414,6 +463,8 @@ def run_l3_reconcile_gate(
                     conn, writer=writer, issuer=ticket_issuer, proposal_uid=proposal_uid,
                     decision_id=decision_id, row_data=row_data, req_suffix='create', valid_from=now,
                 )
+                if mark:
+                    groups.finish(conn, row_data['owner_id'], proposal_uid, proposal_uid, new_note_id)
                 conn.execute("UPDATE experience_proposals SET state = 'accepted', updated_at = now() WHERE uid = %s", (proposal_uid,))
             else:
                 conn.execute("UPDATE experience_proposals SET state = 'review', updated_at = now() WHERE uid = %s", (proposal_uid,))
@@ -426,21 +477,19 @@ def run_l3_reconcile_gate(
         if gate_mode == 'auto':
             ticket = ticket_issuer.issue(proposal_uid=proposal_uid, decision_id=decision_id, lane='gated')
             if rel == 'duplicate':
-                writer.apply(
-                    conn,
-                    ticket,
-                    Op(
-                        action='merge_evidence',
-                        owner_id=row_data['owner_id'],
-                        actor_id=row_data['actor_id'],
-                        request_id=f'l3:{proposal_uid}:dup',
-                        note_id=inc_id,
-                        evidence=row_data['evidence'],
-                        origin=origin,
-                        agent_client=row_data['agent_client'],
-                        model=row_data['model'],
-                    ),
+                evidence = row_data['evidence']
+                if mark:
+                    evidence = groups.fresh_evidence(conn, row_data['owner_id'], inc_id, evidence, mark[1])
+                op = Op(
+                    action='merge_evidence', owner_id=row_data['owner_id'], actor_id=row_data['actor_id'],
+                    request_id=f'l3:{proposal_uid}:dup', note_id=inc_id, evidence=evidence, origin=origin,
+                    agent_client=row_data['agent_client'], model=row_data['model'],
                 )
+                if mark:
+                    groups.write_merge(conn, writer, ticket, op)
+                    groups.finish(conn, row_data['owner_id'], proposal_uid, proposal_uid, inc_id)
+                else:
+                    writer.apply(conn, ticket, op)
                 conn.execute("UPDATE experience_proposals SET state = 'merged', merged_into_uid = %s, updated_at = now() WHERE uid = %s", (inc_id, proposal_uid))
             elif rel == 'refines':
                 new_note_id = _create_note_via_writer(

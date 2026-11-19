@@ -199,7 +199,7 @@ def _build_live_gate_hook(
                 embedder=_PrecomputedEmbedder(vec),
                 ticket_issuer=TicketIssuer(ticket_secret, gate_id='L1_dedupe'),
                 writer=ExperienceWriter(ticket_secret),
-                gate_mode=gate_mode,
+                gate_mode=gate_mode, configured_judge=load_policy().ai_processing_enabled,
             )
         mode = _resolve_gate_mode(gate_mode, category)
         if mode in ('review', 'partial', 'auto'):

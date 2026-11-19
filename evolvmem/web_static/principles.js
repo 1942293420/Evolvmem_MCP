@@ -75,9 +75,9 @@
       <div class="diagram-node"><strong>保存和维护</strong><small>正文和向量一同保存；失败保留输入，他人按授权只读</small></div>
     </div>
     <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="系统建议、人工决定与最终写入">
-      <div class="diagram-node"><strong>系统给建议</strong><small>提炼时保留有原文依据的具体做法。L0 分开看任务背景和结论；解法和规则都只是回执时才按任务日志拦截。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>人工作决定</strong><small>核对候选原文和依据，可采纳、修改后采纳或驳回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>执行写入</strong><small>获准后新增、更新或退役经验。审阅箱分别展示自动建议和人工处理结果。</small></div>
+      <div class="diagram-node"><strong>系统给建议</strong><small>从实际对话定位原话，跳过自动附带的规则和审批材料。检查提案和正式经验，把适用条件、动作和例外一致的新增规则归在一起。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>人工作决定</strong><small>审阅箱只列需要你判断的规则。按组查看依据，采纳、编辑采纳或驳回。系统拦截项可单独查看和救回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>执行写入</strong><small>按最终裁决处理，保留每条来源。新增副本随同一规则处理；历史积压先出明细，经确认后归并。</small></div>
     </div>
     <h3>查找经验</h3><p>搜索会在获授权的完整经验库中匹配关键词，并由常驻中文模型查找相似问题。先核对适用范围和相似程度，再合并结果；没有合适经验时可以为空。向量服务暂不可用时仍可查关键词。</p>
     <div class="diagram-flow" role="img" aria-label="选择获授权的经验库，输入关键词或问题，合并原文和语义结果，再按分类展示">
