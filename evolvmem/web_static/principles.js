@@ -30,8 +30,8 @@
     <h3>经验送出后，怎样判断有没有用</h3>
     <div class="diagram-flow" role="img" aria-label="确认经验交付、核对同次任务的测试或用户反馈、保存结果和原文依据">
       <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>核对实际使用</strong><small>核对具体测试、同一校验命令的失败与恢复，或用户明确反馈</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>保存证据</strong><small>记录采用情况、成功或失败、归档版本与行号；证据不足时保留未知</small></div></div>
+      <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 调用 experience_feedback_report 显式回报，及零 token 规则推断工具/命令签名（含测试恢复与用户纠偏）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>保存证据与次数</strong><small>记录采用情况、成功或失败、累计使用次数、最近使用时间及依据；证据不足保留未知</small></div></div>
     <h3>可信反馈怎样影响主动推荐</h3>
     <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
       <div class="diagram-node"><strong>核对结果</strong><small>有归档依据的成功或失败，同一会话最多一票</small></div><span class="diagram-arrow">→</span>
@@ -49,7 +49,7 @@
     <h3>工具报错时怎样提醒</h3>
     <div class="diagram-flow" role="img" aria-label="核对工具失败、按报错和适用条件匹配、最多发送一条">
       <div class="diagram-node"><strong>核实失败</strong><small>从一次工具调用取得失败证据，提取可识别的错误特征</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>筛选避坑经验</strong><small>核对阅读权限、项目、环境和同一错误特征</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>筛选与自动绑定</strong><small>核对阅读权限、项目、环境与报错特征，并按规则自动绑定同类报错记录</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>最多提醒一条</strong><small>匹配充分才发出，实际交付后按回执记录曝光</small></div></div>
     <h3>效果面板的数字从哪里来</h3>
     <p>进化工坊按新会话、历史回填分别统计最近 30 天的数据。展开指标可核对数据库来源、分子、分母和时间范围。展示内容包括重复纠正率、重复踩坑率、注入使用率、单条入库的 token 成本和模型通过率。</p>
@@ -79,7 +79,7 @@
       <div class="diagram-node"><strong>人工作决定</strong><small>审阅箱只列需要你判断的规则。按组查看依据，采纳、编辑采纳或驳回。编辑采纳时以最终文字核对已有经验和新候选，条件不同的规则分别保留。系统拦截项可单独查看和救回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>执行写入</strong><small>按最终裁决处理，保留每条来源。新增副本随同一规则处理；历史积压先出明细，经确认后归并。</small></div>
     </div>
-    <h3>查找经验</h3><p>搜索会在获授权的完整经验库中匹配关键词，并由常驻中文模型查找相似问题。先核对适用范围和相似程度，再合并结果；没有合适经验时可以为空。向量服务暂不可用时仍可查关键词。</p>
+    <h3>查找经验</h3><p>经验入库时会同步预生成多种口语/故障场景问法并建立双索引；检索在获授权的完整经验库中融合原文、预生成问法的关键词与 1024 维语义相似度。先核对适用范围和得分，再合并结果；向量服务暂不可用时仍可查关键词。</p>
     <div class="diagram-flow" role="img" aria-label="选择获授权的经验库，输入关键词或问题，合并原文和语义结果，再按分类展示">
       <div class="diagram-node"><strong>确定经验库</strong><small>按用户授权读取当前经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>关键词＋语义</strong><small>匹配原文并查找相似问题</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
@@ -94,7 +94,7 @@
       <div class="diagram-node"><strong>集成平台</strong><small>只接收 Windows 版本及展示说明</small></div>
     </div>
   </section>
-  <section class="panel"><h2>当前运行范围</h2><p>旧项目库与旧资料整理入口${policy.legacy_web_enabled === false ? '已关闭' : '状态以当前策略为准'}；AI 自动整理${policy.ai_processing_enabled === false ? '已暂停' : '状态以当前策略为准'}。</p><p class="muted">经验采用手动维护，自动提取保持停止。原文上传、项目归档与任务续接保留；这与经验提取是两条独立流程。原数据库和旧提取稿未删除。历史与经验页显示当前查看对象；用户管理和工作原理属于全局页面，不显示个人库归属。新建网页账号不代表已经创建 CLI 凭证或接入历史数据。</p></section>
+  <section class="panel"><h2>当前运行范围</h2><p>旧项目库与旧资料整理入口${policy.legacy_web_enabled === false ? '已关闭' : '状态以当前策略为准'}；AI 自动整理${policy.ai_processing_enabled === false ? '已暂停' : '状态以当前策略为准'}。</p><p class="muted">自动提取状态以策略为准：新会话按增量水印与限额滚动扫描并追踪未结案会话，历史回填对连续失败归档隔离死信并推进游标。并行任务续接校验工作流版本号防覆盖。原文上传、项目归档与经验提取各自独立，原数据库和历史提取稿完整保留。</p></section>
 </div>`;
     }
   };
