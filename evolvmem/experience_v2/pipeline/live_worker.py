@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import logging
@@ -146,8 +146,89 @@ def _empty_summary(status: str, since_iso: str, scanned: int, skipped_pre: int, 
     }
 
 
+_WATERMARK_OVERLAP = timedelta(minutes=15)
+
+
+def _has_watermark_table(conn) -> bool:
+    try:
+        return bool(conn.execute("SELECT to_regclass('pipeline_live_scan_watermarks') IS NOT NULL").fetchone()[0])
+    except Exception:
+        return False
+
+
+def _load_watermark(conn, owner: str) -> tuple[datetime, int] | None:
+    if not _has_watermark_table(conn):
+        return None
+    row = conn.execute(
+        'SELECT last_scanned_at, last_archive_id FROM pipeline_live_scan_watermarks WHERE owner_id = %s',
+        (owner,),
+    ).fetchone()
+    if not row or row[0] is None:
+        return None
+    dt = row[0]
+    dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return dt, int(row[1] or 0)
+
+
+def _save_watermark(conn, owner: str, scanned_at: datetime, last_archive_id: int) -> None:
+    if not _has_watermark_table(conn):
+        return
+    conn.execute(
+        """INSERT INTO pipeline_live_scan_watermarks(owner_id, last_scanned_at, last_archive_id, updated_at)
+           VALUES (%s, %s, %s, now())
+           ON CONFLICT (owner_id) DO UPDATE
+           SET last_scanned_at = GREATEST(pipeline_live_scan_watermarks.last_scanned_at, EXCLUDED.last_scanned_at),
+               last_archive_id = GREATEST(pipeline_live_scan_watermarks.last_archive_id, EXCLUDED.last_archive_id),
+               updated_at = now()""",
+        (owner, scanned_at, max(0, int(last_archive_id))),
+    )
+
+
+def _effective_scan_since(conn, owner: str, since_dt: datetime, *, full_rescan: bool = False) -> tuple[datetime, str]:
+    if full_rescan:
+        return since_dt, 'full'
+    wm = _load_watermark(conn, owner)
+    if wm is None:
+        return since_dt, 'full'
+    wm_dt, _ = wm
+    candidate = wm_dt - _WATERMARK_OVERLAP
+    if candidate > since_dt:
+        return candidate, 'incremental'
+    return since_dt, 'full'
+
+
+def _unresolved_source_refs(conn, owner: str, version: str, *, drain_deferred: bool) -> list[str]:
+    refs: list[str] = []
+    if drain_deferred:
+        for (sid,) in conn.execute(
+            """SELECT DISTINCT session_id FROM pipeline_segment_runs
+               WHERE owner_id = %s AND track = 'live' AND NOT is_shadow AND pipeline_version = %s
+                 AND status = 'deferred' LIMIT 50""",
+            (owner, version),
+        ).fetchall():
+            refs.append(str(sid))
+    for (ref,) in conn.execute(
+        """SELECT DISTINCT source_ref FROM pipeline_live_source_checkpoints
+           WHERE owner_id = %s AND pipeline_version = %s AND status IN ('attempted', 'deferred_size')
+           LIMIT 50""",
+        (owner, version),
+    ).fetchall():
+        refs.append(str(ref))
+    return list(dict.fromkeys(r for r in refs if r))
+
+
+def _archive_num(ref: str) -> int:
+    if str(ref).startswith('archive:'):
+        try:
+            return int(str(ref).split(':', 1)[1].split('#', 1)[0])
+        except ValueError:
+            return 0
+    return 0
+
+
 def _scan_since_cutover(
-    history_reader: HistoryReader, *, since_dt: datetime, page_size: int = 100,
+    history_reader: HistoryReader, *, since_dt: datetime, floor_dt: datetime | None = None,
+    extra_refs: Sequence[str] = (), page_size: int = 100,
 ) -> tuple[list[tuple[HistorySessionSummary, datetime]], int, int]:
     summaries: list[HistorySessionSummary] = []
     seen_refs: set[str] = set()
@@ -170,7 +251,22 @@ def _scan_since_cutover(
         if len(page) < step or reached_floor:
             break
         offset += len(page)
-    eligible = [(s, dt) for s in summaries if (dt := _try_parse_utc(getattr(s, 'created_at', ''))) and dt >= since_dt]
+    cutover = floor_dt if floor_dt is not None else since_dt
+    missing = [r for r in extra_refs if r not in seen_refs]
+    if missing:
+        by_refs = getattr(history_reader, 'list_sessions_by_refs', None)
+        if callable(by_refs):
+            for s in by_refs(missing):
+                if s.source_ref not in seen_refs:
+                    seen_refs.add(s.source_ref)
+                    summaries.append(s)
+        else:
+            for r in missing:
+                sess = history_reader.get_session(r)
+                if sess is not None and sess.summary.source_ref not in seen_refs:
+                    seen_refs.add(sess.summary.source_ref)
+                    summaries.append(sess.summary)
+    eligible = [(s, dt) for s in summaries if (dt := _try_parse_utc(getattr(s, 'created_at', ''))) and dt >= cutover]
     return eligible, len(summaries), len(summaries) - len(eligible)
 
 
@@ -243,6 +339,7 @@ def run_live_pipeline_tick(
     budget: BudgetConfig | None = None, pipeline_version: str = DEFAULT_PIPELINE_VERSION, drain_deferred: bool = True,
     completed_habit_scan: dict[str, int] | None = None,
     deadline: float | None = None,
+    full_rescan: bool = False,
 ) -> dict[str, Any]:
     """Run one bounded live-track extraction tick for sessions at or after cutover floor."""
     since_dt = parse_utc_timestamp(since)
@@ -252,9 +349,15 @@ def run_live_pipeline_tick(
 
     owner = resolve_owner_id(conn, owner_id)
     max_per_tick = max(1, int(limit))
-    eligible, scanned_cnt, skipped_pre = _scan_since_cutover(history_reader, since_dt=since_dt)
+    scan_since_dt, scan_mode = _effective_scan_since(conn, owner, since_dt, full_rescan=full_rescan)
+    extra_refs = _unresolved_source_refs(conn, owner, pipeline_version, drain_deferred=drain_deferred)
+    eligible, scanned_cnt, skipped_pre = _scan_since_cutover(
+        history_reader, since_dt=scan_since_dt, floor_dt=since_dt, extra_refs=extra_refs,
+    )
     if not eligible:
-        return _empty_summary('idle', since_dt.isoformat(), scanned_cnt, skipped_pre, 0)
+        out_idle = _empty_summary('idle', since_dt.isoformat(), scanned_cnt, skipped_pre, 0)
+        out_idle.update(scan_mode=scan_mode, effective_since=scan_since_dt.isoformat())
+        return out_idle
 
     habit_scan = completed_habit_scan
     if habit_scan is None:
@@ -262,8 +365,11 @@ def run_live_pipeline_tick(
     waiting, skipped, large = live_sources.worklist(conn,owner,pipeline_version,eligible,
         require_size=getattr(history_reader,'requires_known_archive_size',False),retry_deferred=drain_deferred)
     summary = _empty_summary('completed', since_dt.isoformat(), scanned_cnt, skipped_pre, 0)
-    summary.update(habit_scan=habit_scan, already_processed=skipped, deferred_size=large)
+    summary.update(habit_scan=habit_scan, already_processed=skipped, deferred_size=large,
+                   scan_mode=scan_mode, effective_since=scan_since_dt.isoformat())
     if not waiting:
+        if not large:
+            _save_watermark(conn, owner, max(dt for _, dt in eligible), max((_archive_num(s.source_ref) for s, _ in eligible), default=0))
         return summary
     f_tr, s_tr, j_tr = _resolve_transports(
         flash_model, strong_model, judge_model, flash_transport, strong_transport, judge_transport,
@@ -287,17 +393,21 @@ def run_live_pipeline_tick(
             summary[st if st in _SUMMARY_KEYS else 'errors'] += 1
         summary['proposals'] += int(res.get('proposals') or 0)
 
+    incomplete_dts: list[datetime] = []
     try:
         byte_count = 0
         expires = deadline if deadline is not None else time.monotonic()+8*60
-        for source, predecessors in waiting:
+        for idx, (source, predecessors) in enumerate(waiting):
             if summary['processed'] >= max_per_tick or time.monotonic() >= expires:
+                incomplete_dts.extend(s.created for s, _ in waiting[idx:])
                 break
             size = source.summary.source_bytes or 0
             large_source = size > live_sources.NORMAL_SOURCE_BYTES
             if large_source and (summary['processed'] or expires-time.monotonic() < live_sources.LARGE_START_SECONDS):
+                incomplete_dts.append(source.created)
                 continue
             if not large_source and byte_count + size > live_sources.MAX_TICK_BYTES:
+                incomplete_dts.extend(s.created for s, _ in waiting[idx:])
                 break
             byte_count += size
             try:
@@ -308,9 +418,12 @@ def run_live_pipeline_tick(
                 logging.warning('Live source processing failed (%s)', type(exc).__name__)
                 res = {'status': 'errors'}
             summary['processed'] += 1
+            if res['status'] in ('deferred', 'active_wait', 'errors', 'busy'):
+                incomplete_dts.append(source.created)
             if res['status']!='busy':
                 _record(res)
             if large_source:
+                incomplete_dts.extend(s.created for s, _ in waiting[idx + 1:])
                 break
         usage = conn.execute(
             "SELECT COUNT(*)::int, COALESCE(SUM(input_tokens + output_tokens), 0)::int FROM llm_calls "
@@ -320,6 +433,14 @@ def run_live_pipeline_tick(
         summary['tokens_spent'] = int(usage[1] or 0) if usage else 0
         if summary['llm_calls'] > 0 or summary['proposals'] > 0:
             evaluate_circuit_breaker(conn, owner_id=owner, track='live')
+        max_dt = max(dt for _, dt in eligible)
+        max_aid = max((_archive_num(s.source_ref) for s, _ in eligible), default=0)
+        if not incomplete_dts and not large:
+            _save_watermark(conn, owner, max_dt, max_aid)
+        else:
+            safe_dt = min(incomplete_dts) - timedelta(seconds=1)
+            if safe_dt > scan_since_dt:
+                _save_watermark(conn, owner, safe_dt, 0)
     finally:
         if owned_embedder is not None:
             owned_embedder.close()
@@ -332,6 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--since', required=True, help='UTC cutover floor timestamp (ISO-8601 or YYYY-MM-DD HH:MM:SS)')
     parser.add_argument('--limit', type=int, default=30, help='Maximum active sessions to process per tick')
     parser.add_argument('--habits-only', action='store_true', help='Check repeated user corrections without running model extraction')
+    parser.add_argument('--full-rescan', action='store_true', help='Ignore scan watermark and scan all sessions since --since')
     parser.add_argument('--data-dir', default='~/.claude/evolvmem', help='EvolvMem data directory')
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -357,7 +479,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             owner = resolve_owner_id(habit_db, os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID'))
             habit_db.commit()
             habit_db.autocommit = True
-            habit_scan = personal_habits.scan_recent(habit_db, owner, reader, since_dt.isoformat(), args.limit)
+            habit_since_dt, _ = _effective_scan_since(habit_db, owner, since_dt, full_rescan=args.full_rescan)
+            habit_scan = personal_habits.scan_recent(habit_db, owner, reader, habit_since_dt.isoformat(), args.limit)
     except Exception:
         logging.exception('Personal habit scan unavailable')
         habit_scan = {'scanned': 0, 'errors': 1}
@@ -370,7 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = run_live_pipeline_tick(
             conn, history_reader=reader, since=since_dt.isoformat(), policy=policy,
             limit=args.limit, data_dir=data_dir, ticket_secret=settings.ticket_secret, completed_habit_scan=habit_scan,
-            deadline=deadline,
+            deadline=deadline, full_rescan=args.full_rescan,
         )
     print(json.dumps(result, ensure_ascii=False))
     return 0

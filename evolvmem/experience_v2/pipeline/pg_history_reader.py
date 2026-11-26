@@ -266,6 +266,55 @@ class PgHistoryReader:
         # terminal segments can supply an independently verifiable append prefix.
         return self.list_sessions(since=since, limit=limit, offset=offset)
 
+    def list_sessions_by_refs(self, source_refs: Sequence[str]) -> list[HistorySessionSummary]:
+        """Fetch metadata summaries for explicit archive:<id> refs without full-table scans."""
+        aids: list[int] = []
+        for ref in source_refs:
+            s = str(ref or '').strip()
+            if s.startswith('archive:'):
+                try:
+                    aids.append(int(s.split(':', 1)[1].split('#', 1)[0]))
+                except ValueError:
+                    continue
+        if not aids:
+            return []
+        sql_txt = (
+            "SELECT a.id, a.project, a.adapter, a.external_session_id, a.created_at, a.payload_path, a.cas_blob_sha256, "
+            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' ELSE a.adapter || '-jsonl' END) AS src_fmt, "
+            "u.session_id AS logical_id, a.payload_sha256, COALESCE(u.total_bytes, st.logical_bytes), u.source_order "
+            "FROM em_runtime.session_archives a "
+            "LEFT JOIN em_runtime.session_archive_storage st ON st.archive_id=a.id "
+            "LEFT JOIN LATERAL ("
+            "  SELECT lu.source_format, lu.session_id, lu.total_bytes, lu.source_order FROM em_runtime.lan_session_uploads lu "
+            "  WHERE lu.archive_id = a.id ORDER BY lu.received_at DESC LIMIT 1"
+            ") u ON true "
+            "WHERE a.id = ANY(%s::bigint[]) AND a.state = 'available' "
+            "AND NOT EXISTS (SELECT 1 FROM em_runtime.archive_source_exclusions x WHERE x.archive_id=a.id) "
+            f"AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind = 'project' AND {_TRASH_PROJ_SQL} = a.project) "
+            "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tb WHERE tb.kind = 'block' AND tb.key = ('archive:' || a.id::text)) "
+            "ORDER BY a.created_at DESC, a.id DESC"
+        )
+        out: list[HistorySessionSummary] = []
+        with self._cfg.connect(self._dbname, role_kind="reader") as conn:
+            for row in conn.execute(sql_txt, (sorted(set(aids)),)).fetchall():
+                aid, proj, adp, ext_id, created_at, pay_path, cas_sha, src_fmt, logical_id, digest, size, order = row
+                has_blob = self._resolve_blob_path(str(cas_sha or ""), str(pay_path or ""), str(digest or "")) is not None
+                out.append(HistorySessionSummary(
+                    session_id=str(ext_id),
+                    adapter=str(adp),
+                    source_format=str(src_fmt or "codex-jsonl"),
+                    project=str(proj),
+                    source_ref=f"archive:{aid}",
+                    library=self._library,
+                    external_session_id=str(ext_id),
+                    created_at=str(created_at),
+                    has_raw_bytes=has_blob,
+                    logical_session_id=str(logical_id or ""),
+                    history_owner_id=self._history_owner,
+                    source_digest=str(digest or ''), source_bytes=size, source_order=order,
+                ))
+        return out
+
     def _archive_entry(self, conn, aid):
         row = conn.execute(
             "SELECT a.id, a.project, a.adapter, a.external_session_id, a.payload_path, a.cas_blob_sha256, a.created_at, "
