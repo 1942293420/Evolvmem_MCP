@@ -12,6 +12,7 @@ from evolvmem.product_policy import ProductPolicy
 NIGHT_WINDOW_START_HOUR = 1
 NIGHT_WINDOW_END_HOUR = 7
 DEFAULT_BACKFILL_TZ = 'Asia/Shanghai'
+MAX_BACKFILL_ATTEMPTS = 3
 
 
 
@@ -146,13 +147,61 @@ class BackfillQueue:
         conn,
         *,
         job_id: str,
-        status: Literal['completed', 'deferred', 'skipped_zero_moments', 'failed'],
+        status: Literal['completed', 'deferred', 'skipped_zero_moments', 'failed', 'dead_letter'],
         moments_count: int = 0,
         proposals_count: int = 0,
         tokens_spent: int = 0,
         error_code: str = '',
-    ) -> None:
+        error_detail: str = '',
+        max_attempts: int = MAX_BACKFILL_ATTEMPTS,
+    ) -> str:
+        limit = max(1, int(max_attempts))
+        err_code = str(error_code or '')[:120]
+        err_detail = str(error_detail or '')[:500]
         with conn.transaction():
+            if status == 'failed':
+                row = conn.execute(
+                    """
+                    UPDATE backfill_jobs
+                    SET status = CASE WHEN attempt_count + 1 >= %s THEN 'dead_letter' ELSE 'failed' END,
+                        attempt_count = attempt_count + 1,
+                        moments_count = %s,
+                        proposals_count = %s,
+                        tokens_spent = %s,
+                        error_code = %s,
+                        last_error_detail = CASE WHEN %s <> '' THEN %s ELSE last_error_detail END,
+                        dead_lettered_at = CASE WHEN attempt_count + 1 >= %s THEN COALESCE(dead_lettered_at, now()) ELSE dead_lettered_at END,
+                        updated_at = now()
+                    WHERE owner_id = %s AND job_id = %s
+                    RETURNING status
+                    """,
+                    (
+                        limit, int(moments_count), int(proposals_count), int(tokens_spent),
+                        err_code, err_detail, err_detail, limit, self.owner_id, job_id,
+                    ),
+                ).fetchone()
+                return str(row[0]) if row else 'failed'
+            if status == 'dead_letter':
+                conn.execute(
+                    """
+                    UPDATE backfill_jobs
+                    SET status = 'dead_letter',
+                        attempt_count = GREATEST(attempt_count + 1, %s),
+                        moments_count = %s,
+                        proposals_count = %s,
+                        tokens_spent = %s,
+                        error_code = %s,
+                        last_error_detail = CASE WHEN %s <> '' THEN %s ELSE last_error_detail END,
+                        dead_lettered_at = COALESCE(dead_lettered_at, now()),
+                        updated_at = now()
+                    WHERE owner_id = %s AND job_id = %s
+                    """,
+                    (
+                        limit, int(moments_count), int(proposals_count), int(tokens_spent),
+                        err_code, err_detail, err_detail, self.owner_id, job_id,
+                    ),
+                )
+                return 'dead_letter'
             conn.execute(
                 """
                 UPDATE backfill_jobs
@@ -164,8 +213,9 @@ class BackfillQueue:
                     updated_at = now()
                 WHERE owner_id = %s AND job_id = %s
                 """,
-                (status, int(moments_count), int(proposals_count), int(tokens_spent), error_code[:120], self.owner_id, job_id),
+                (status, int(moments_count), int(proposals_count), int(tokens_spent), err_code, self.owner_id, job_id),
             )
+            return status
 
 
 
@@ -177,11 +227,13 @@ class BackfillQueue:
         scope_value: str,
         source_refs: Sequence[str],
         is_shadow: bool = False,
+        max_attempts: int = MAX_BACKFILL_ATTEMPTS,
     ) -> int:
-        """Reset failed or deferred jobs in the given scope batch back to queued for retry."""
+        """Reset retryable failed (< max_attempts) or deferred jobs back to queued; never requeue dead_letter."""
         refs = [str(x) for x in source_refs if x]
         if not refs:
             return 0
+        limit = max(1, int(max_attempts))
         with conn.transaction():
             res = conn.execute(
                 """
@@ -192,12 +244,51 @@ class BackfillQueue:
                   AND scope_kind = %s
                   AND scope_value = %s
                   AND is_shadow = %s
-                  AND status IN ('failed', 'deferred')
+                  AND (status = 'deferred' OR (status = 'failed' AND attempt_count < %s))
                   AND source_ref = ANY(%s)
                 """,
-                (self.owner_id, scope_kind, scope_value, bool(is_shadow), refs),
+                (self.owner_id, scope_kind, scope_value, bool(is_shadow), limit, refs),
             )
             return int(res.rowcount or 0)
+
+    def list_dead_letter_jobs(
+        self,
+        conn,
+        *,
+        scope_kind: str | None = None,
+        scope_value: str | None = None,
+        is_shadow: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Return dead-lettered backfill jobs for manual inspection."""
+        clauses = ["owner_id = %s", "is_shadow = %s", "status = 'dead_letter'"]
+        params: list[Any] = [self.owner_id, bool(is_shadow)]
+        if scope_kind:
+            clauses.append("scope_kind = %s")
+            params.append(scope_kind)
+        if scope_value:
+            clauses.append("scope_value = %s")
+            params.append(scope_value)
+        params.append(max(1, min(int(limit), 500)))
+        rows = conn.execute(
+            f"""
+            SELECT job_id, scope_kind, scope_value, source_ref, session_id, session_created_at,
+                   attempt_count, error_code, last_error_detail, dead_lettered_at::text, updated_at::text
+            FROM backfill_jobs
+            WHERE {' AND '.join(clauses)}
+            ORDER BY dead_lettered_at DESC NULLS LAST, updated_at DESC
+            LIMIT %s
+            """,
+            tuple(params),
+        ).fetchall()
+        return [
+            {
+                'job_id': r[0], 'scope_kind': r[1], 'scope_value': r[2], 'source_ref': r[3],
+                'session_id': r[4], 'session_created_at': r[5], 'attempt_count': int(r[6] or 0),
+                'error_code': r[7], 'last_error_detail': r[8], 'dead_lettered_at': r[9], 'updated_at': r[10],
+            }
+            for r in rows
+        ]
 
     def requeue_jobs(self, conn, *, job_ids: Sequence[str]) -> int:
         """Return unexecuted claimed running jobs back to queued cleanly."""

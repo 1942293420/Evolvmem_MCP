@@ -250,7 +250,7 @@ def execute_scoped_backfill(
         on_job_done=on_job_done,
     )
 
-    _TERMINAL_OK = ('completed', 'skipped_zero_moments')
+    _TERMINAL_OK = ('completed', 'skipped_zero_moments', 'dead_letter')
     ordered_refs = [entry['job']['source_ref'] for entry in run_res.get('results', [])]
     status_rows = conn.execute(
         """
@@ -284,6 +284,7 @@ def execute_scoped_backfill(
             is_shadow=shadow_mode,
         )
 
+    dead_letter_refs = [s.source_ref for s in batch if job_statuses.get(s.source_ref) == 'dead_letter']
     return {
         'status': run_res['status'],
         'scope_kind': scope_kind,
@@ -291,6 +292,8 @@ def execute_scoped_backfill(
         'processed': int(run_res.get('processed') or 0),
         'proposals': int(run_res.get('proposals') or 0),
         'deferred': int(run_res.get('deferred') or 0),
+        'dead_lettered': len(dead_letter_refs),
+        'dead_letter_refs': dead_letter_refs,
         'tokens_spent': int(run_res.get('tokens_spent') or 0),
         'ordered_source_refs': ordered_refs,
         'cursor': new_cursor,

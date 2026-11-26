@@ -197,12 +197,27 @@ def run_backfill_worker_tick(
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for scheduled Stage 4 nighttime historical backfill ticks."""
     parser = argparse.ArgumentParser(description='EvolvMem nighttime historical backfill worker')
-    parser.add_argument('--before', required=True, help='UTC cutover floor timestamp; only sessions < before run here')
+    parser.add_argument('--before', required=False, default=None, help='UTC cutover floor timestamp; only sessions < before run here')
     parser.add_argument('--max-sessions', type=int, default=50, help='Maximum historical sessions per tick')
     parser.add_argument('--data-dir', default='~/.claude/evolvmem', help='EvolvMem data directory')
     parser.add_argument('--month', default=None, help='Optional fixed YYYY-MM month scope')
     parser.add_argument('--project', default=None, help='Optional fixed project scope')
+    parser.add_argument('--list-dead-letter', action='store_true', help='List dead-lettered failed sessions as JSON and exit')
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.list_dead_letter:
+        settings = load_pg_experience_settings()
+        with open_experience_conn(settings, role='reader') as conn:
+            owner = resolve_owner_id(conn, os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID'))
+            items = BackfillQueue(owner_id=owner).list_dead_letter_jobs(
+                conn,
+                scope_kind=('project' if args.project else 'month' if args.month else None),
+                scope_value=(args.project or args.month),
+            )
+        print(json.dumps({'dead_letter_count': len(items), 'items': items}, ensure_ascii=False, indent=2))
+        return 0
+    if not args.before:
+        parser.error('--before is required unless --list-dead-letter is passed')
 
     policy = load_policy()
     gate = BackfillQueue.check_run_gate(

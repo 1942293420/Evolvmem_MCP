@@ -109,6 +109,7 @@ class BackfillRunner:
         total_toks = 0
         deferred = 0
         completed_cnt = 0
+        dead_lettered = 0
         gate_stop_status = ''
 
         for idx, job in enumerate(jobs):
@@ -134,7 +135,7 @@ class BackfillRunner:
             except BudgetDeferred as exc:
                 res = {'status': 'deferred', 'reason': str(exc) or 'budget_deferred'}
             except Exception as exc:
-                res = {'status': 'failed', 'reason': type(exc).__name__}
+                res = {'status': 'failed', 'reason': type(exc).__name__, 'detail': str(exc)[:500]}
             st = str(res.get('status') or '')
             if st == 'deferred':
                 deferred += 1
@@ -163,9 +164,22 @@ class BackfillRunner:
                     moments_count=moments, proposals_count=props, tokens_spent=toks,
                 )
             elif st in ('not_found', 'disabled'):
-                self.queue.mark_job_result(conn, job_id=job['job_id'], status='failed', error_code=st)
+                final_st = self.queue.mark_job_result(
+                    conn, job_id=job['job_id'], status='failed', error_code=st,
+                    error_detail=str(res.get('detail') or st),
+                )
+                if final_st == 'dead_letter':
+                    dead_lettered += 1
+                    res['status'] = 'dead_letter'
             else:
-                self.queue.mark_job_result(conn, job_id=job['job_id'], status='failed', error_code=str(res.get('reason') or st or 'unknown'))
+                final_st = self.queue.mark_job_result(
+                    conn, job_id=job['job_id'], status='failed',
+                    error_code=str(res.get('reason') or st or 'unknown'),
+                    error_detail=str(res.get('detail') or ''),
+                )
+                if final_st == 'dead_letter':
+                    dead_lettered += 1
+                    res['status'] = 'dead_letter'
 
             row_summary = {'job': job, 'result': res}
             results.append(row_summary)
@@ -179,6 +193,7 @@ class BackfillRunner:
             'completed': completed_cnt,
             'proposals': total_props,
             'deferred': deferred,
+            'dead_lettered': dead_lettered,
             'tokens_spent': total_toks,
             'results': results,
         }
