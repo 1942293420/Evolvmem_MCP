@@ -20,22 +20,19 @@ _WS_RE = re.compile(r'\s+')
 
 EXTRACT_SYSTEM_PROMPT = (
     '你是经验提炼器。逐句阅读片段，先回答：删掉交办和完成回执，下次遇到同一场景还能从原文学到什么？\n'
-    '【值得记】有明确依据的内部口径、编码归属、分摊规则、系统状态和切换条件、精确的检索或版本核对规程、用户纠偏与偏好。'
-    '原文写明固定对应关系或约定下次沿用时，保留具体值和适用范围，skip_reason 填空字符串。\n'
+    '【值得记】内部口径、编码归属、分摊规则、系统状态与切换条件、检索或核对规程、用户纠偏与偏好。'
+    '写明固定对应或约定沿用时，保留具体值与范围，skip_reason 填空字符串。\n'
     '【不值得记】：\n'
-    '- tool_fumble：Agent调工具/写临时脚本的手滑与语法参数失误（apply_patch行不匹配或同路径Delete+Add、'
-    '内联命令超长os error 206、引号/String.raw截断SyntaxError、直接JSON.parse报错文本、'
-    '复合命令退出码与路径不一致、GUI自动化getAXState/坐标点击找开关）；\n'
-    '- task_log：只有派活、完成回执或单次统计。例如“用户要求发周报，已发”可跳过。'
-    '若同段还写“渠道P按签收日入账，以后沿用”，提炼此口径。\n'
+    '- tool_fumble：调工具/脚本手滑（apply_patch行不匹配、超长os error 206、引号SyntaxError、JSON.parse报错、路径不一致、GUI坐标点击）；\n'
+    '- task_log：仅派活/回执/单次统计可跳过（若含固定口径则提炼口径）；\n'
     '- common_knowledge：通用编程/系统常识；\n'
     '- one_off_bug：已修局部行号笔误。\n'
-    '【防剧透铁律】：problem只写「任务场景+受阻表象或待决策问题」（<=100字），勿剧透事后根因、用户纠正结论或具体解法！\n'
-    '仅输出单个JSON。保留时按下列字段完整填写；跳过时skip_reason填类型:原因，其余字段留空。\n'
+    '【防剧透铁律】：problem只写「场景+表象或待定问题」（<=100字），严禁写入“用户要求改为…”、最终结论、路由目标、表名/阈值或解法，确保勿剧透！\n'
+    '仅输出单个JSON，保留填完整，跳过填skip_reason（类型:原因）其余留空：\n'
     f'{{"skip_reason":"","category":"{"|".join(CATEGORIES)}",'
-    '"problem":"<=100字场景与表象(勿剧透根因结论解法)","solution":"<=200字真实根因与具体做法",'
+    '"problem":"<=100字场景表象(勿剧透根因结论解法)","solution":"<=200字真实根因与具体做法",'
     '"reusable_experience":"<=100字带适用前提的规则","kind":"env_fact|pitfall|procedure|preference|decision",'
-    '"misbelief":"<=140字当时误以为何，无则留空","scope":{}}。scope只写有依据的适用条件，未知留空。报错签名由程序核实。'
+    '"misbelief":"<=140字当时误以为何，无则留空","scope":{}}。scope只写有依据条件，报错签名由程序核实。'
 )
 
 

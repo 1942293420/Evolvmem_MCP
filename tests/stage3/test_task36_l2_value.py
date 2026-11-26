@@ -232,3 +232,34 @@ def test_parse_judge_json_handles_string_booleans() -> None:
         "已命中",
     )
     assert _parse_judge_json('{"consistent": false, "confidence": 0.9, "detail": "ok"}')[0] is False
+
+
+
+def test_l2_judge_receives_category_and_kind_context(pg_s3_migrated) -> None:
+    from evolvmem.experience_v2.gate.value import L2_JUDGE_SYSTEM_PROMPT, L2_PREDICT_SYSTEM_PROMPT, run_l2_value_gate
+
+    assert estimate_tokens(L2_PREDICT_SYSTEM_PROMPT) <= 600
+    assert estimate_tokens(L2_JUDGE_SYSTEM_PROMPT) <= 600
+    assert "禁按修Bug标准误判" in L2_JUDGE_SYSTEM_PROMPT
+
+    conn, *_ = pg_s3_migrated
+    uid = _insert_proposal(
+        conn,
+        "req-l2-biz-rule",
+        "统计平台当日有效回复率时如何处理已删除店铺",
+        "默认仅统计21家在用店铺并单列接口缺口，禁止计为0条",
+        "统计口径排除已删除店铺且缺口禁止计零",
+        {"system": "eva-reply-stats"},
+    )
+    judge_msgs: list[str] = []
+
+    def transport(model: str, messages: list[dict], max_output_tokens: int) -> dict:
+        if "对比参考答案" in messages[0]["content"]:
+            judge_msgs.append(messages[1]["content"])
+            return {"text": json.dumps({"consistent": False, "confidence": 0.9, "detail": "内部口径未命中"}), "input_tokens": 50, "output_tokens": 20}
+        assert "21家" not in messages[1]["content"]
+        return {"text": "建议先区分维度再清理脏数据", "input_tokens": 40, "output_tokens": 15}
+
+    out = run_l2_value_gate(conn, uid, flash_model="flash", strong_model="strong", flash_transport=transport)
+    assert out["verdict"] == "pass"
+    assert judge_msgs and "分类/类型: 系统环境经验/" in judge_msgs[0]

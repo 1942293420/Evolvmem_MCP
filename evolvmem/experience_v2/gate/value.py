@@ -19,12 +19,14 @@ L2_PREDICT_SYSTEM_PROMPT = (
 )
 
 L2_JUDGE_SYSTEM_PROMPT = (
-    '你是客观盲测评审员，执行「结果完备性审查 + 只做对比参考答案与候选答案（模型盲测答案）的一致性判定」。\n'
-    '- consistent 为 true（拦截不入库）涵盖三类情况：\n'
-    '  0) 无结论/未验证半成品（reason_code="weak_evidence"）：参考解法未给出最终定位的具体根因与已验证落地的具体修复或明确口径（例如只列“逐项分解排查范围/索引/重排开销”等空泛清单、含“推测/尚未实施/只做核查未改代码/待排查”、或仅有耗时现象与施工汇报而无复用答案），即便夹带内部模块名或耗时数字也必须判 true 且 reason_code 填 "weak_evidence"！\n'
-    '  1) 盲测已准确说出参考解法核心机制（忽略算sha256校验等顺带兜底细节，reason_code="common_knowledge"）；\n'
-    '  2) 仅属通用编程/系统常识或Agent调工具语法参数手滑（reason_code="common_knowledge"）。\n'
-    '- consistent 为 false（放行入库）：必须同时满足参考解法已给出完整具体的最终根因/解法，且包含盲测未猜出的具体事实：私有业务核算口径、内部系统真实边界、精确协议偏移或协作CLI规程。\n'
+    '你是客观盲测评审员，执行「参考解法自身完备性审查 + 对比参考答案与模型盲测答案的一致性判定」。\n'
+    '- consistent 为 true（拦截不入库）仅限三类情况：\n'
+    '  0) 参考解法自身不完备（reason_code="weak_evidence"）：仅审查参考解法，严禁把盲测答案空泛当成参考不完备！'
+    '当且仅当参考解法无具体规则/口径，只写“逐项排查/待确认/尚未实施”等空话，或仅有现象汇报时才判 true；'
+    '对业务/数据/preference/decision 类，只要参考明确给出内部口径、映射优先级、分摊/保留边界或用户固定偏好即为完备，禁按修Bug标准误判 weak_evidence；\n'
+    '  1) 盲测未依赖问题现象剧透，却独立猜中参考的核心私有机制（忽略sha256等兜底，reason_code="common_knowledge"）；\n'
+    '  2) 仅属通用编程/系统常识或Agent调工具语法手滑（reason_code="common_knowledge"）。\n'
+    '- consistent 为 false（放行入库）：盲测只给泛化建议、未猜中参考里的具体内部口径/阈值/店铺/技能边界，或仅复述问题现象剧透词，或与用户确认口径冲突。\n'
     '仅输出严格单个 JSON 对象：{"consistent": true或false, "reason_code": "common_knowledge或weak_evidence", "confidence": 0.0~1.0, "detail": "<=120字判定说明"}。'
 )
 
@@ -125,6 +127,8 @@ def _run_single_tier(
     proposal_uid: str | None,
     is_shadow: bool,
     budget: BudgetConfig | None,
+    category: str = '',
+    kind: str = '',
 ) -> tuple[str, bool, float, str, int]:
     pred_res = metered_llm(
         track=track,
@@ -143,9 +147,10 @@ def _run_single_tier(
         budget=budget,
         transport=transport,
     )
+    meta_prefix = f'分类/类型: {category or "未指定"}/{kind or "未指定"}\n' if (category or kind) else ''
     judge_user = _clip_tokens(
-        f'{blind_prompt}\n参考解法: {solution.strip()}\n模型盲测答案: {pred_res.text.strip()}',
-        750,
+        f'{meta_prefix}{blind_prompt}\n参考解法: {solution.strip()}\n模型盲测答案: {pred_res.text.strip()}',
+        780,
     )
     judge_res = metered_llm(
         track=track,
@@ -187,6 +192,8 @@ def assess_value_cascade(
     proposal_uid: str | None = None,
     is_shadow: bool = False,
     budget: BudgetConfig | None = None,
+    category: str = '',
+    kind: str = '',
 ) -> L2ValueOutcome:
     """Cascade counterfactual value test: L2a (flash) -> L2b (strong model only on L2a miss)."""
     if estimate_tokens(L2_PREDICT_SYSTEM_PROMPT) > STATIC_PROMPT_MAX_TOKENS or estimate_tokens(L2_JUDGE_SYSTEM_PROMPT) > STATIC_PROMPT_MAX_TOKENS:
@@ -206,6 +213,8 @@ def assess_value_cascade(
         proposal_uid=proposal_uid,
         is_shadow=is_shadow,
         budget=budget,
+        category=category,
+        kind=kind,
     )
     if flash_hit:
         f_reason = 'weak_evidence' if flash_detail.startswith('[incomplete]') else 'common_knowledge'
@@ -255,6 +264,8 @@ def assess_value_cascade(
         proposal_uid=proposal_uid,
         is_shadow=is_shadow,
         budget=budget,
+        category=category,
+        kind=kind,
     )
     if strong_hit:
         s_reason = 'weak_evidence' if strong_detail.startswith('[incomplete]') else 'common_knowledge'
@@ -320,7 +331,7 @@ def run_l2_value_gate(
     """Run L2a->L2b value gate on an existing proposal and record proposal_decisions."""
     row = conn.execute(
         """
-        SELECT owner_id, category, problem, solution, scope, session_id, source_track
+        SELECT owner_id, category, COALESCE(kind, ''), problem, solution, scope, session_id, source_track
         FROM experience_proposals
         WHERE uid = %s
         FOR UPDATE
@@ -330,7 +341,7 @@ def run_l2_value_gate(
     if row is None:
         raise ValueError(f'proposal_not_found: {proposal_uid}')
 
-    owner_id, _category, problem, solution, scope_raw, session_id, track = row
+    owner_id, category, kind, problem, solution, scope_raw, session_id, track = row
     scope = json.loads(scope_raw) if isinstance(scope_raw, str) else (scope_raw or {})
     outcome = assess_value_cascade(
         conn,
@@ -347,6 +358,8 @@ def run_l2_value_gate(
         proposal_uid=proposal_uid,
         is_shadow=False,
         budget=budget,
+        category=category or '',
+        kind=kind or '',
     )
 
     last_decision_id = ''
