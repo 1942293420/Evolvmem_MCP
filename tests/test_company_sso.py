@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from types import SimpleNamespace
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -202,11 +203,46 @@ class CompanySSOTests(unittest.TestCase):
         self.assertEqual(len(self.native.logins), 1)
 
     def test_anonymous_login_uses_fixed_central_return_and_callback_cannot_accept_code(self):
-        status, headers, _ = self.request('/auth/login?next=%2Fv2%2F%23history', cookie=None)
+        status, headers, _ = self.request('/auth/login?next=%2Fv2%2F%3Fx%3D1%23history', cookie=None)
         self.assertEqual(status, 302)
-        self.assertTrue(headers['Location'].startswith('http://192.168.1.135:9600/api/ops/login?next='))
+        start = urlsplit(headers['Location'])
+        self.assertEqual((start.scheme, start.netloc, start.path),
+                         ('http', '192.168.1.135:9600', '/auth/feishu/start'))
+        params = parse_qs(start.query, strict_parsing=True)
+        self.assertEqual(set(params), {'return_to'})
+        local_login, = params['return_to']
+        resume = urlsplit(local_login)
+        self.assertEqual((resume.scheme, resume.netloc, resume.path),
+                         ('http', '192.168.1.135:9377', '/auth/login'))
+        self.assertEqual(parse_qs(resume.query), {'next': ['/v2/?x=1#history']})
+        self.assertEqual(self.native.logins, [])
+        status, headers, _ = self.request(resume.path + '?' + resume.query)
+        self.assertEqual(status, 302)
+        self.assertEqual(headers['Location'], '/v2/?x=1#history')
+        self.assertEqual(len(self.native.logins), 1)
         self.assertEqual(self.request('/auth/feishu/callback?code=old&state=old', cookie=None)[1]['Location'], '/login')
         self.assertEqual(self.request('/login', cookie=None)[0], 200)
+
+    def test_login_page_explains_access_failure_and_keeps_machine_response(self):
+        self.central.state['status'] = 403
+        path = '/auth/login?next=%2Fv2%2F%23history'
+        status, headers, body = self.request(path, headers=[('Accept', 'text/html')])
+        self.assertEqual(status, 403)
+        self.assertIn('text/html', headers['Content-Type'])
+        html = body.decode()
+        self.assertIn('访问权限', html)
+        self.assertIn('返回主页', html)
+        self.assertIn('重新登录', html)
+        self.assertIn('href="http://192.168.1.135:9600/"', html)
+        self.assertIn('href="/auth/login?next=%2Fv2%2F%23history"', html)
+        for accept in ('text/html;q=0', 'application/json, text/html'):
+            status, headers, body = self.request(path, headers=[('Accept', accept)])
+            self.assertEqual(status, 403)
+            self.assertEqual(json.loads(body)['error'], 'system_access_denied')
+        for route in (path, '/auth/ops/status', '/api/auth/me'):
+            status, headers, body = self.request(route, headers=[('Accept', 'application/json')])
+            self.assertEqual(status, 403)
+            self.assertEqual(json.loads(body)['error'], 'system_access_denied')
 
     def test_duplicate_headers_host_origin_and_unsafe_methods_fail_closed(self):
         for headers in [[('Host','evil.test')],[('Origin',ORIGIN),('Origin',ORIGIN)],[('Cookie','ops_session=other')]]:

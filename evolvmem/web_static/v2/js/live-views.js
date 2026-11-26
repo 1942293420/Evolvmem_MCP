@@ -253,7 +253,7 @@
     return "cat-dot-sys";
   }
 
-  function personalHabits(data, own) {
+  function personalHabits(data, canInspect, canWrite) {
     if (!data) return '<section class="panel" role="status"><p>个人习惯数据尚未读到。</p><button class="btn" data-act="reload-habits">重新读取</button></section>';
     function evidenceList(items) {
       return (items || []).map(function (e) {
@@ -267,24 +267,25 @@
       const disabled = E.state.habitDecisionUid ? " disabled" : "";
       return '<article class="habit-item"><h3>' + esc(item.rule) + '</h3><p class="muted" style="font-size:12.6px">' + esc(item.project) +
         ' · ' + esc(item.count) + ' 个独立会话</p><details><summary>查看用户纠正的原话</summary><ol>' + examples +
-        '</ol></details>' + (pending ? '<label for="' + field + '">审核理由（选填）</label><input id="' + field + '" maxlength="1000">' +
+        '</ol></details>' + (pending && canWrite ? '<label for="' + field + '">审核理由（选填）</label><input id="' + field + '" maxlength="1000">' +
         '<div class="history-actions"><button class="btn btn-primary btn-sm" data-act="review-habit-accept" data-id="' + esc(item.uid) + '"' + disabled +
         '>确认并生效</button><button class="btn btn-sm" data-act="review-habit-reject" data-id="' + esc(item.uid) + '"' + disabled + '>驳回候选</button></div>' :
-        (item.note ? '<p class="secondary" style="font-size:13px">我的审核理由 · ' + esc(item.note) + '</p>' : "")) + '</article>';
+        (item.note ? '<p class="secondary" style="font-size:13px">审核理由 · ' + esc(item.note) + '</p>' : "")) + '</article>';
     }
     let html = "";
-    if (own) {
-      html += '<section class="panel"><div class="panel-head"><h2>待我确认 (' + esc(data.pending.length) + ')</h2><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="badge">单次纠偏观察 ' + esc(data.single_rules) + ' 条</span><button type="button" class="btn btn-primary btn-sm" data-act="create-explicit-habit">明确指定个人习惯</button></div></div>' +
-        (data.pending.length ? data.pending.map(function (h) { return candidate(h, true); }).join("") : '<p class="muted">目前没有待确认的习惯。</p>') + '</section>';
+    if (canInspect) {
+      const pendingList = Array.isArray(data.pending) ? data.pending : [];
+      html += '<section class="panel"><div class="panel-head"><h2>' + (canWrite ? '待我确认' : '待确认习惯候选') + ' (' + esc(pendingList.length) + ')</h2><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="badge">单次纠偏观察 ' + esc(data.single_rules ?? 0) + ' 条</span>' + (canWrite ? '<button type="button" class="btn btn-primary btn-sm" data-act="create-explicit-habit">明确指定个人习惯</button>' : '') + '</div></div>' +
+        (pendingList.length ? pendingList.map(function (h) { return candidate(h, true); }).join("") : '<p class="muted">目前没有待确认的习惯。</p>') + '</section>';
     }
     const origins = { explicit: "用户明确指定", confirmed_inference: "重复纠偏后由本人确认", historical: "历史习惯" };
     html += '<section class="panel"><h2>已生效的个人习惯 (' + esc(data.active.length) + ')</h2>' + (data.active.length ? data.active.map(function (h) {
       return '<article class="habit-item"><h3>' + esc(h.rule) + '</h3><p class="muted" style="font-size:12.6px">' + esc(origins[h.origin] || "历史习惯") + ' · ' +
         esc(h.project || "个人通用") + '</p><details><summary>查看经验原文</summary><p>问题 · ' + esc(h.problem) +
         '</p><p>做法 · ' + esc(h.solution) + '</p><p>可复用经验 · ' + esc(h.rule) + '</p></details>' +
-        (own && h.evidence?.length ? '<details><summary>查看形成这条习惯的原话</summary><ol>' + evidenceList(h.evidence) + '</ol></details>' : "") + '</article>';
+        (canInspect && h.evidence?.length ? '<details><summary>查看形成这条习惯的原话</summary><ol>' + evidenceList(h.evidence) + '</ol></details>' : "") + '</article>';
     }).join("") : '<p class="muted">目前没有已生效的个人习惯。</p>') + '</section>';
-    if (own && data.rejected?.length) {
+    if (canInspect && data.rejected?.length) {
       html += '<section class="panel"><details><summary>已驳回的候选（' +
         esc(data.rejected.length) + '）</summary>' + data.rejected.map(function (h) { return candidate(h, false); }).join("") + '</details></section>';
     }
@@ -312,10 +313,12 @@
       { num: "06", title: "自动进化", meta: m.promoted_groups != null ? esc(m.promoted_groups) + "/8 组" : "进化闭环", desc: "晋升校准、习惯与手册", act: 'data-act="goto-tab" data-route="evolution"' }
     ];
 
-    return '<div class="page-head"><div class="page-head-left"><h1>记忆与经验总览</h1></div>' +
+    const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+    const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
+    return '<div class="page-head"><div class="page-head-left"><h1>' + (foreign ? ('记忆与经验总览 · ' + esc(libraryName)) : '记忆与经验总览') + '</h1></div>' +
       '<div class="overview-actions" role="group" aria-label="常用入口">' +
       (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="open-new-exp">+ 新增经验</button>' : "") +
-      (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">审阅待办' + (totalPending != null ? ' (' + esc(totalPending) + ')' : '') + ' →</button>' : "") +
+      (canOps ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">审阅待办' + (totalPending != null ? ' (' + esc(totalPending) + ')' : '') + ' →</button>' : "") +
       '<button type="button" class="btn btn-primary btn-sm" data-act="goto-tab" data-route="history">浏览会话历史</button></div></div>' +
       '<div class="stage-scroll">' +
       '<div class="kpi-grid overview-kpis" aria-label="核心运行指标">' +
@@ -462,34 +465,37 @@
       }).join("") + '</ul>' : '<p class="muted" style="margin-top:8px;font-size:13px">尚无档位变更记录。</p>') + '</details></div></section>';
   }
 
-  function pitfallLog(data, own) {
-    if (!own) return '<section class="panel"><h2>报错避坑记录</h2><p>工具调用记录仅本人可见。</p></section>';
+  function pitfallLog(data, canInspect, canWrite) {
+    if (!canInspect) return '<section class="panel"><h2>报错避坑记录</h2><p>工具调用记录仅库本人或获授权管理员可见。</p></section>';
     if (!Array.isArray(data)) return '<section class="panel" role="status"><h2>报错避坑记录</h2><p>尚未读取报错记录。</p><button class="btn" data-act="evo-subtab" data-sub="errsig">重新读取</button></section>';
     const help = '<section class="panel"><div class="panel-head"><h2>报错避坑记录</h2><span class="badge">最近 ' + esc(data.length) + ' 条</span></div>';
     if (!data.length) return help + '<p role="status" class="muted">启用后还没有记录到可识别的工具失败。</p></section>';
     const kinds = { module: "缺少模块", code: "错误代码", mechanism: "错误原因", diagnostic: "诊断信息" };
     const states = { silent: "未发提醒", offered: "已匹配，等待交付回执", delivered: "已交付" };
-    return help + E.pitfallBinding.render() + '<div class="table-wrap"><table><thead><tr><th>发生时间</th><th>项目与会话</th><th>报错类型与指纹</th><th>当时的提醒情况</th><th>经验关联</th></tr></thead><tbody>' +
+    return help + (canWrite ? E.pitfallBinding.render() : '') + '<div class="table-wrap"><table><thead><tr><th>发生时间</th><th>项目与会话</th><th>报错类型与指纹</th><th>当时的提醒情况</th><th>经验关联</th></tr></thead><tbody>' +
       data.map(function (row) {
         const note = row.note_id ? '<br><button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="' +
           esc(row.note_id) + '">' + esc(row.problem || "查看经验原文") + '</button>' : "";
         return '<tr><td class="mono">' + esc(E.pitfallBinding.time(row.time)) + '</td><td>' +
           esc(row.project || "项目未绑定") + '<br><small class="muted mono">' + esc(row.session) + '</small></td><td>' +
           esc(kinds[row.kind] || "其他") + (row.fingerprint ? '<br><code>' + esc(row.fingerprint) + '</code>' : "") +
-          '</td><td>' + esc(states[row.state] || "交付待核实") + note + '</td><td>' + E.pitfallBinding.rowAction(row) + '</td></tr>';
+          '</td><td>' + esc(states[row.state] || "交付待核实") + note + '</td><td>' + (canWrite ? E.pitfallBinding.rowAction(row) : (row.note_id ? '已关联' : '—')) + '</td></tr>';
       }).join("") + '</tbody></table></div></section>';
   }
 
   E.views.evolution = function () {
     if (!E.isProduction()) return preview.evolution();
     const s = E.state, tabs = [["metrics", "进化指标与自动晋升"], ["habits", "个人习惯"], ["handbook", "常驻手册"], ["errsig", "报错避坑"]];
-    const head = '<div class="page-head"><div class="page-head-left"><h1>进化工坊</h1>' +
+    const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
+    const isOwn = E.canWrite() && s.libraryCtx === s.ownerId;
+    const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : isOwn;
+    const head = '<div class="page-head"><div class="page-head-left"><h1>' + (foreign ? ('进化工坊 · ' + esc(E.currentLibraryLabel())) : '进化工坊') + '</h1>' +
       '<div class="subtabs" role="tablist">' + tabs.map(function (t) {
         return '<button type="button" class="subtab ' + (s.evoSubtab === t[0] ? "active" : "") + '" data-act="evo-subtab" data-sub="' + t[0] + '">' + t[1] + '</button>';
       }).join("") + '</div></div></div>';
-    if (s.evoSubtab === "habits") return head + '<div class="stage-scroll">' + personalHabits(s.liveEvolution?.personal_habits, E.canWrite() && s.libraryCtx === s.ownerId) + '</div>';
+    if (s.evoSubtab === "habits") return head + '<div class="stage-scroll">' + personalHabits(s.liveEvolution?.personal_habits, canOps, isOwn) + '</div>';
     if (s.evoSubtab === "handbook") return head + '<div class="stage-scroll">' + E.handbook.render() + '</div>';
-    if (s.evoSubtab === "errsig") return head + '<div class="stage-scroll">' + pitfallLog(s.liveEvolution?.pitfall_events, E.canWrite() && s.libraryCtx === s.ownerId) + '</div>';
+    if (s.evoSubtab === "errsig") return head + '<div class="stage-scroll">' + pitfallLog(s.liveEvolution?.pitfall_events, canOps, isOwn) + '</div>';
     return head + '<div class="stage-scroll">' + categoryGates(s.liveEvolution?.category_gates) +
       E.effectMetrics.render() +
       '<div class="grid-2">' +
@@ -503,6 +509,23 @@
   E.views.skills = function () {
     if (!E.isProduction()) return preview.skills();
     const s = E.state;
+    const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
+    if (foreign || s.liveEvolution?.skills_catalog?.global_catalog_omitted === true) {
+      const cands = Array.isArray(s.liveEvolution?.habit_and_skill_candidates) ? s.liveEvolution.habit_and_skill_candidates : [];
+      const headF = '<div class="page-head"><div class="page-head-left"><h1>Skill 候选 · ' + esc(E.currentLibraryLabel()) + '</h1></div>' +
+        '<span class="badge">' + esc(cands.length) + ' 条候选</span></div>';
+      const note = '<section class="panel"><div class="panel-head"><h2>全站官方 Skill 目录属于平台共享资产</h2>' +
+        '<button type="button" class="btn btn-sm" data-act="switch-lib-self">← 返回我的主库查看全站目录</button></div>' +
+        '<p class="secondary" style="margin:0">为防止混淆成员个人库与全站配置，在查看同事库时不显示全站官方 Skill 目录；下方仅展示该成员自身的个人 Skill 候选记录。</p></section>';
+      const listHtml = cands.length
+        ? '<div class="skill-grid">' + cands.map(function (c) {
+            return '<article class="skill-card"><span class="badge" style="align-self:flex-start">' + esc(c.category || c.kind || "候选") + '</span><h3>' +
+              esc(c.problem || "") + '</h3><p>' + esc(c.reusable_experience || "") + '</p><span class="muted" style="font-size:12.4px">出现 ' +
+              esc(c.occurrence_count || 0) + ' 次 · 重要度 ' + esc(c.importance || 0) + '</span></article>';
+          }).join("") + '</div>'
+        : '<section class="panel"><p class="muted" style="margin:0">该成员当前暂无满足条件的个人 Skill 候选。</p></section>';
+      return headF + '<div class="stage-scroll">' + note + listHtml + '</div>';
+    }
     const head = '<div class="page-head"><div class="page-head-left"><h1>Skill 目录</h1></div>' +
       (s.liveEvolution?.skills_catalog && !s.liveEvolution.skills_catalog.restricted ? '<span class="badge">已同步 ' + esc(s.skills.length) + ' 条</span>' : "") + '</div>';
     if (s.liveEvolution?.skills_catalog?.restricted === true) {
@@ -530,6 +553,27 @@
 
   E.views.control = function () {
     if (!E.isProduction() || E.state.ctrlSubtab !== "infra") return preview.control();
+    const s = E.state;
+    const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
+    if (foreign) {
+      const uid = s.libraryCtx;
+      const hdbs = (s.teamAccess && s.teamAccess.history_dbs) || {};
+      const dbName = hdbs[uid] || hdbs[String(uid).toLowerCase()] || ("evolvmem_history_" + uid);
+      return '<div class="page-head"><div class="page-head-left"><h1>权限与底座 · ' + esc(E.currentLibraryLabel()) + '</h1>' +
+        '<div class="subtabs" role="tablist">' +
+        '<button type="button" class="subtab" data-act="ctrl-subtab" data-sub="users">成员档案与授权</button>' +
+        '<button type="button" class="subtab" data-act="ctrl-subtab" data-sub="reputation">Agent 信誉与配额</button>' +
+        '<button type="button" class="subtab active" data-act="ctrl-subtab" data-sub="infra">存储与隔离状态</button>' +
+        '</div></div></div><div class="stage-scroll">' +
+        '<section class="panel"><div class="panel-head"><h2>成员专属数据隔离底座</h2>' +
+        '<button type="button" class="btn btn-sm" data-act="switch-lib-self">← 返回我的主库查看全站配置</button></div>' +
+        '<div class="kv-grid">' +
+        '<div class="kv-cell"><span>成员账号 ID</span><b class="mono">' + esc(uid) + '</b></div>' +
+        '<div class="kv-cell"><span>独立历史库 (PostgreSQL)</span><b class="mono">' + esc(dbName) + '</b></div>' +
+        '<div class="kv-cell"><span>经验库隔离键</span><b class="mono">owner_id = ' + esc(uid) + ' (FORCE RLS)</b></div>' +
+        '<div class="kv-cell"><span>当前访问模式</span><b>授权只读视角</b></div>' +
+        '</div></section></div>';
+    }
     return '<div class="page-head"><div class="page-head-left"><h1>权限与底座</h1>' +
       '<div class="subtabs" role="tablist">' +
       '<button type="button" class="subtab" data-act="ctrl-subtab" data-sub="users">成员与跨库授权</button>' +

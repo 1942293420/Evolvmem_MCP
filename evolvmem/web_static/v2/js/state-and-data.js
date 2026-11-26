@@ -6,6 +6,7 @@
     { id: "overview", label: "态势总览", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="4" y="4" width="6" height="6" rx="1.2"/><rect x="14" y="4" width="6" height="6" rx="1.2"/><rect x="4" y="14" width="6" height="6" rx="1.2"/><rect x="14" y="14" width="6" height="6" rx="1.2"/></svg>' },
     { id: "review-inbox", label: "审阅箱", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>' },
     { id: "experiences", label: "经验库", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>' },
+    { id: "projects", label: "项目管理", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>' },
     { id: "history", label: "历史会话", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>' },
     { id: "evolution", label: "进化工坊", plan: true, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3v4m0 10v4M5.6 5.6l2.8 2.8m7.2 7.2l2.8 2.8M3 12h4m10 0h4M5.6 18.4l2.8-2.8m7.2-7.2l2.8-2.8"/><circle cx="12" cy="12" r="3"/></svg>' },
     { id: "skills", label: "Skill 库", plan: true, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2l8 4.5v9L12 20l-8-4.5v-9L12 2z"/><path d="M12 11l8-4.5M12 11v9M12 11L4 6.5"/></svg>' },
@@ -17,7 +18,9 @@
     { id: "review-inbox", label: "M2 L4 双轨审阅箱", tab: "review-inbox", stage: "Stage 2/3/BACK", status: "live", desc: "新会话与旧聊天独立队列、影子盲审与人工裁决" },
     { id: "experiences", label: "M3 个人经验库 v2", tab: "experiences", sub: "list", stage: "Stage 2/4", status: "live", desc: "四分类经验浏览、手工快速录入与按模型回滚" },
     { id: "pipelines", label: "M4 提取流水线与清洗", tab: "experiences", sub: "pipelines", stage: "Stage 3/4/BACK", status: "thin", desc: "双轨预算队列、五阶漏斗、LLM 计量账本与冷备档案" },
+    { id: "projects", label: "项目管理中心", tab: "projects", stage: "Stage 5", status: "live", desc: "正式项目建档、待确认历史项目整理与可撤回迁库审计" },
     { id: "history", label: "M5 PG 历史与捕获", tab: "history", stage: "Stage 5", status: "live", desc: "多端会话检索、原文对话阅读与跨端续接租约" },
+    { id: "attribution", label: "M5b 项目归属编排", tab: "history", sub: "attribution", stage: "Stage 5", status: "live", desc: "全屏拖拽工作台：将散落项目与工作目录归入统一业务项目" },
     { id: "evolution", label: "M6 进化与按类晋升", tab: "evolution", sub: "metrics", stage: "Stage 6", status: "live", desc: "双轨 5 指标对比、按类渐进自动化与休眠调优" },
     { id: "delivery", label: "M7 习惯·手册·避坑", tab: "evolution", sub: "handbook", stage: "Stage 6", status: "live", desc: "个人习惯候选、<=1.5k tok 常驻手册发布与即时报错避坑" },
     { id: "skills", label: "M8 Skill 结晶宫格", tab: "skills", stage: "Stage 2/7", status: "plan", desc: "宫格总览、独立二级详情、合规分发与反事实评测" },
@@ -72,6 +75,7 @@
       selectedTopoId: "node-review",
       inboxTrack: "live",
       shadowMode: true,
+      revealedProposal: null,
       trackAgreement: {
         live: { reviewed_total: 16, evaluable_total: 16, agreed_total: 14, agreement_rate: 0.875 },
         backfill: { reviewed_total: 10, evaluable_total: 10, agreed_total: 8, agreement_rate: 0.8 }
@@ -273,6 +277,32 @@
       r9Tripped: false,
       histDb: "evolvmem_dev_linux_task_ai_ece15068ea_6a0b050a",
       histSubtab: "browse",
+      histGrouping: (typeof localStorage !== "undefined" && localStorage.getItem("evolvmem.histGrouping") === "workspace") ? "workspace" : "project",
+      histIncludeChildren: false,
+      histAttributionRules: null,
+      histCurrentProjectMeta: null,
+      attrLeftTab: "projects",
+      attrLeftFilter: "unassigned_parent",
+      attrLeftQuery: "",
+      attrLeftSort: "blocks",
+      attrRightFilter: "focus",
+      attrRightQuery: "",
+      attrDropMode: "alias",
+      attrSelectedKeys: [],
+      attrActiveTarget: "",
+      attrPinnedTargets: [],
+      attrPendingDrop: null,
+      attrScanData: null,
+      attrScanLoading: false,
+      attrScanQuery: "",
+      attrScanFilter: "all",
+      histProjectMode: "sessions",
+      histMemoriesData: null,
+      histMemoriesLoading: false,
+      histMemIncludeHistory: false,
+      histMemType: "",
+      histMemQuery: "",
+      histMemOrder: "desc",
       histScope: "projects",
       histQuery: "",
       histDateFrom: "", histDateTo: "", histDateError: "", histDateOpen:false,
@@ -478,6 +508,7 @@
       s.libraryEpoch = 0;
       s.apiError = null;
       s.sessionRemainingSec = null;
+      s.revealedProposal = null;
       s.selectedProposalUid = s.selectedExpId = s.selectedIntId = s.selectedSkillId = s.selectedBlockId = null;
       s.trackAgreement = { live: {}, backfill: {} };
       s.reviewStats = { agreed: 0, total: 0 };
@@ -501,7 +532,22 @@
     s.reviewStats = { agreed: 0, total: 0 };
     s.changesCursor = 0;
     s.interceptionFunnel = { layers: {}, total_intercepted: 0, rescued_total: 0 };
+    s.teamAccess = null;
+    s.histAttributionRules = null;
+    s.attrSelectedKeys = [];
+    s.attrPendingDrop = null;
+    s.attrScanData = null;
+    s.histMemoriesData = null;
+    s.histCurrentProjectMeta = null;
+    s.overviewHoveredStarId = null;
+    s.revealedProposal = null;
     s.selectedExpId = s.selectedSkillId = s.selectedBlockId = s.selectedProjectKey = s.selectedProposalUid = null;
+  };
+  E.findInboxProposal = function (uid) {
+    if (!uid) return null;
+    const s = E.state;
+    return (s.proposals || []).find(function (x) { return x.uid === uid; })
+      || (s.revealedProposal && s.revealedProposal.uid === uid ? s.revealedProposal : null);
   };
   E.esc = function (s) {
     return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -522,6 +568,30 @@
   };
   E.unavailablePanel = function (title, detail) {
     return '<section class="panel"><div class="panel-head"><h2>' + E.esc(title) + '</h2><span class="badge">尚未接入</span></div><p class="secondary">' + E.esc(detail) + '</p></section>';
+  };
+  E.currentLibrary = function () {
+    const s = E.state;
+    return (s.availableLibraries || []).find(function (lib) { return lib && lib.id === s.libraryCtx; }) || null;
+  };
+  E.isForeignLibrary = function () {
+    const s = E.state;
+    return !!(E.isProduction() && s.ownerId && s.libraryCtx && s.libraryCtx !== s.ownerId && s.libraryCtx !== "shared_public");
+  };
+  E.currentLibraryLabel = function () {
+    const s = E.state;
+    const lib = E.currentLibrary();
+    return (lib && (lib.display_name || lib.id)) || s.libraryCtx || s.ownerId || "";
+  };
+  E.canInspectOwnerOps = function () {
+    if (E.canWrite()) return true;
+    const s = E.state;
+    if (!E.isProduction() || s.apiMode !== "live" || s.apiError || s.simMode === "sso_login") return false;
+    if (!(s.currentUser && s.currentUser.is_admin === true)) return false;
+    const lib = E.currentLibrary();
+    if (lib && lib.can_read_experience) return true;
+    if (s.liveMetrics && s.liveMetrics.can_inspect_owner_ops === true) return true;
+    if (s.liveEvolution && s.liveEvolution.can_inspect_owner_ops === true && s.liveEvolution.owner_id === s.libraryCtx) return true;
+    return false;
   };
   E.canWrite = function () {
     const s = E.state;

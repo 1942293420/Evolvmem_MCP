@@ -118,6 +118,19 @@ def resolve_actor_and_library(
     return actor, owner_id, is_owner, lib, me
 
 
+def can_inspect_owner_ops(
+    actor: dict[str, Any],
+    is_owner: bool,
+    lib: dict[str, Any],
+    *,
+    inspect: bool = False,
+) -> bool:
+    """Allow owner OR admin with explicit experience_read grant (not inspect=1) to read full operational views."""
+    if is_owner:
+        return True
+    return bool(actor.get('is_admin')) and (not inspect) and bool(lib.get('can_read_experience'))
+
+
 @contextmanager
 def open_exp_pg(*, role: str = 'coordinator'):
     """Load PG experience settings and yield (settings, conn) with structured 503 errors."""

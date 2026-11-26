@@ -184,10 +184,11 @@
   E.renderInterceptionsView = function () {
     const s = E.state;
     const w = E.canWrite();
-    if (!w) {
+    const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : w;
+    if (!canOps) {
       return `
         ${E.renderExpSubtabs("interceptions")}
-        <div class="banner banner-danger">仅知识库本人可查看「未写入 / 门控拦截」明细。</div>`;
+        <div class="banner banner-danger">仅知识库本人或获授权管理员可查看「未写入 / 门控拦截」明细。</div>`;
     }
 
     const f = s.intFilters;
@@ -282,7 +283,7 @@
                 ${sel.category ? catBadge(sel.category) : ""}
                 ${sel.rescued_note_id ? `<span class="badge badge-ok">已人工救回</span>` : ""}
               </div>
-              ${sel.rescuable && !sel.rescued_note_id ? `<button type="button" class="btn btn-primary btn-sm" data-act="rescue-open" data-id="${esc(sel.id)}">人工救回入库</button>` : ""}
+              ${w && sel.rescuable && !sel.rescued_note_id ? `<button type="button" class="btn btn-primary btn-sm" data-act="rescue-open" data-id="${esc(sel.id)}">人工救回入库</button>` : ""}
             </div>
 
             <div class="prose-section">

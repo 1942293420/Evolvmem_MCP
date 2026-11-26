@@ -5,6 +5,7 @@ Enabled explicitly by the Web unit; the independent MCP server never imports it.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
@@ -16,6 +17,9 @@ import secrets
 import socket
 import threading
 import time
+from functools import lru_cache
+from pathlib import Path
+from string import Template
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from evolvmem.web_auth import WebAuth
@@ -25,6 +29,14 @@ _APP_ID = 'cli_aaa39bd67b7c9ceb'
 _LIMIT = 16384
 _DEADLINE = 2.0
 _COOKIE_TOKEN = re.compile(r'^[A-Za-z0-9_.~\-]{1,512}$')
+
+
+@lru_cache(maxsize=1)
+def _login_template():
+    assets = Path(__file__).with_name('web_static')
+    template = (assets / 'company-login.html').read_text(encoding='utf-8')
+    cover = base64.b64encode((assets / 'company-login-cover.webp').read_bytes()).decode('ascii')
+    return Template(template.replace('$cover', cover))
 
 
 class AdmissionError(Exception):
@@ -224,6 +236,33 @@ class CompanyAuth(WebAuth):
         handler._send_json({'ok': True, 'authenticated': False}, headers=[
             self._cookie(name, '', 0) for name in ('ops_session', 'evolvmem_session', 'evolvmem_oauth_state')])
 
+    def _login_error_page(self, handler, parsed, exc):
+        try:
+            target = _safe_next(parsed.query)
+        except AdmissionError:
+            target = '/'
+        retry = '/auth/login?' + urlencode({'next': target})
+        messages = {
+            'system_access_denied': '当前账号没有 EvolvMem 的访问权限，请联系总控台管理员。',
+            'account_disabled': '当前 EvolvMem 账号已停用，请联系系统管理员。',
+            'account_pending': '你的 EvolvMem 账号正在等待开通，请联系系统管理员。',
+            'sso_unavailable': '暂时无法连接总控台，请稍后重新登录。',
+            'pg_control_unavailable': '暂时无法读取 EvolvMem 账号状态，请稍后重新登录。',
+            'invalid_next': '登录返回地址无效，请重新选择入口。',
+        }
+        message = messages.get(exc.code, '登录请求未能完成，请返回主页或重新登录。')
+        home = html.escape(self.central_browser_origin + '/', quote=True)
+        retry = html.escape(retry, quote=True)
+        nonce = secrets.token_urlsafe(18)
+        template = Path(__file__).with_name('web_static') / 'company-login-error.html'
+        page = Template(template.read_text(encoding='utf-8')).substitute(
+            nonce=nonce, message=html.escape(message), home=home, retry=retry,
+        )
+        handler._send_html(page, exc.status, headers=[
+            ('Content-Security-Policy', f"default-src 'none'; style-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors 'none'"),
+            ('Referrer-Policy', 'no-referrer'),
+        ])
+
     def admit(self, handler, parsed):
         """Return True after an auth response/denial, before data router access."""
         handler._company_identity = None
@@ -246,7 +285,10 @@ class CompanyAuth(WebAuth):
                           'const next=target.includes("#")?target:target+location.hash;'
                           'document.getElementById("company-login").href="/auth/login?"+'
                           'new URLSearchParams({next}).toString();')
-                handler._send_html('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>EvolvMem 登录</title><main><h1>EvolvMem</h1><p>使用公司飞书账号登录</p><a id="company-login" href="' + html.escape(href, quote=True) + '">飞书登录</a></main><script nonce="' + nonce + '">' + script + '</script></html>', headers=[('Content-Security-Policy', "default-src 'none'; script-src 'nonce-" + nonce + "'; base-uri 'none'; frame-ancestors 'none'")])
+                page = _login_template().substitute(nonce=nonce, href=html.escape(href, quote=True), script=script)
+                policy = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+                          "img-src data:; base-uri 'none'; frame-ancestors 'none'")
+                handler._send_html(page, headers=[('Content-Security-Policy', policy)])
                 return True
             if path == '/auth/feishu/callback':
                 self._redirect(handler, '/login', [self._cookie('evolvmem_oauth_state', '', 0)])
@@ -257,7 +299,11 @@ class CompanyAuth(WebAuth):
                 identity = self._identity(token, deadline)
             except AdmissionError as exc:
                 if exc.status == 401 and path == '/auth/login':
-                    self._redirect(handler, self.central_browser_origin + '/api/ops/login?' + urlencode({'next': self.system_origin + target}))
+                    # Finish at the local explicit-login handler, which registers
+                    # pending employees and checks local access before opening the page.
+                    resume = self.system_origin + '/auth/login?' + urlencode({'next': target})
+                    start = self.central_browser_origin + '/auth/feishu/start?'
+                    self._redirect(handler, start + urlencode({'return_to': resume}))
                     return True
                 raise
             handler._company_identity = identity
@@ -295,6 +341,11 @@ class CompanyAuth(WebAuth):
             # public local login page only when the parent session is absent.
             if exc.status == 401 and handler.command == 'GET' and not parsed.path.startswith(('/api/', '/auth/')):
                 self._redirect(handler, '/login?' + urlencode({'next': handler.path}))
+            elif (handler.command == 'GET' and parsed.path in ('/login', '/auth/login')
+                  and 'text/html' in [part.strip().lower() for part in handler.headers.get('Accept', '').split(',')]
+                  and 'application/json' not in handler.headers.get('Accept', '').lower()
+                  and handler.headers.get('Sec-Fetch-Mode', 'navigate') == 'navigate'):
+                self._login_error_page(handler, parsed, exc)
             else:
                 handler._send_json({'ok': False, 'central_sso': True, 'authenticated': False, 'error': exc.code}, exc.status)
             return True

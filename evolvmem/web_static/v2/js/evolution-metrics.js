@@ -36,10 +36,13 @@
 
   function render() {
     const s = E.state;
-    if (!s.ownerId || s.libraryCtx !== s.ownerId || s.liveEvolution?.is_owner === false) {
-      return '<section class="panel"><h2>真实效果面板</h2><p>仅库本人可以查看个人效果与自动入库设置。</p></section>';
+    const le = s.liveEvolution;
+    const isOwn = !!s.ownerId && s.libraryCtx === s.ownerId && le?.is_owner !== false;
+    const canInspect = isOwn || (!!le && le.owner_id === s.libraryCtx && le.can_inspect_owner_ops === true);
+    if (!canInspect) {
+      return '<section class="panel"><h2>真实效果面板</h2><p>仅库本人或获授权管理员可以查看效果与自动入库状态。</p></section>';
     }
-    const data = s.liveEvolution?.effects;
+    const data = le?.effects;
     if (!data) return '<section class="panel" role="status"><h2>真实效果面板</h2><p>尚未取得 PostgreSQL 指标。</p>' +
       '<button type="button" class="btn btn-sm" data-act="reload-habits">重新读取</button></section>';
     const rows = data.metrics.map(m => '<tr><th scope="row">' + esc(m.label) + '</th>' + cell(m.live,m) + cell(m.backfill,m) + '</tr>').join('');
@@ -59,7 +62,10 @@
       '<p class="muted">已有交付回执、经验来源未归轨的注入共 ' + esc(count(data.untracked_injections)) + ' 次。' +
       (data.meter_start ? '成本统计起于 ' + time(data.meter_start) + '（北京时间）。' : '成本归属计量起点未记录。') +
       '货币费用未记录。</p>' + history + '<details><summary>查看各指标的分子、分母与来源</summary><ul>' +
-      definitions + '</ul></details><details><summary>按客户端与模型查看通过率</summary>' + models + '</details></section>' + control(data.gate_control);
+      definitions + '</ul></details><details><summary>按客户端与模型查看通过率</summary>' + models + '</details></section>' +
+      (isOwn && E.canWrite()
+        ? control(data.gate_control)
+        : (data.gate_control ? '<section class="panel"><div class="panel-head"><h2>自动入库总开关</h2><span class="badge">' + (data.gate_control.force_review ? '已强制人工审核（只读）' : '按门禁规则处理（只读）') + '</span></div><p class="muted" style="margin:0">仅库本人可切换自动入库总开关。</p></section>' : ''));
   }
 
   E.effectMetrics = {render};

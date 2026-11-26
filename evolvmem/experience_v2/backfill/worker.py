@@ -51,7 +51,7 @@ def _scan_pre_cutover_inventory(
     post_cutover: set[str] = set()
     months: set[str] = set()
     while True:
-        page = history_reader.list_sessions(limit=step, offset=offset, dedupe_logical_sessions=True)
+        page = history_reader.list_sessions(limit=step, offset=offset, dedupe_logical_sessions=True, dedupe_upload_versions=True)
         if not page:
             break
         for summ in page:

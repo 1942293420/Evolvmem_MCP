@@ -12,13 +12,11 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
-import tempfile
 import time
 from typing import Any
 
-from evolvmem.archive_storage import ArchiveStorage, MAGIC
-from evolvmem.config import Config
+from evolvmem.history_pg.archive_native import ArchiveReadError, ArchiveSource, archive_path, open_native_archive
+from evolvmem.history_pg.native_projection import METADATA, iter_records
 from evolvmem.history_pg.codex_history import CodexThreadHistory
 from evolvmem.history_pg.config import load_pg_history_config
 from evolvmem.history_pg.workspace_paths import normalize_workspace_path, workspace_key
@@ -26,8 +24,14 @@ from evolvmem.history_pg.workspace_paths import normalize_workspace_path, worksp
 BLOCK_PREFIX = 'workspace_projection:v1:block:'
 FOLDER_PREFIX = 'workspace_projection:v1:folder:'
 AGENT_PREFIX = 'workspace_projection:v1:agent:'
+SOURCE_PREFIX = 'workspace_projection:v1:archive:'
 MAX_METADATA_BYTES = 256 * 1024 * 1024
-INDEXER_VERSION = 3
+INDEXER_VERSION = 4
+PASS_SOURCE_LIMIT = 8
+PASS_BYTES = 256 * 1024 * 1024
+PASS_SECONDS = 30
+STABLE_REASONS = {'verified', 'workspace_unknown', 'mixed_workspace', 'subagent_session',
+                  'session_mismatch', 'conflicting_thread_metadata', 'unsupported_adapter'}
 
 
 def _envelope_ids(envelope):
@@ -91,28 +95,57 @@ def _load_inputs(conn, block_ids=None):
     return blocks, archives
 
 
-def _path_for(archive, data_dir):
-    p = Path(archive['path'])
-    if not p.is_absolute():
-        p = (data_dir / p).resolve()
-        if not p.is_relative_to(data_dir):
-            raise ValueError('invalid_archive_path')
-    return p
+def _source(a):
+    return ArchiveSource(a['id'], a['path'], a['sha256'], a.get('manifest_sha256') or '',
+                         a.get('content_sha256') or '', a.get('logical_bytes'))
 
 
-def _fingerprint(block, archives, data_dir):
-    evidence = []
+def _evidence(block, archives, data_dir, cas_root, namespace):
+    evidence = {}
     for aid in block['archive_ids']:
         a = archives.get(aid)
         stat = None
         if a:
             try:
-                st = _path_for(a, data_dir).stat()
+                st = archive_path(_source(a), data_dir=data_dir, cas_root=cas_root, namespace=namespace).stat()
                 stat = [st.st_size, st.st_mtime_ns]
             except (OSError, ValueError):
                 pass
-        evidence.append([a, stat])
-    return hashlib.sha256(json.dumps([INDEXER_VERSION, block, evidence], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        evidence[aid] = [a, stat]
+    return evidence
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _fingerprint(block, evidence, version=INDEXER_VERSION):
+    return _digest([version, block, list(evidence.values())])
+
+
+def _previous_fingerprint_matches(previous, block, evidence, data_dir):
+    # v3 computed the same reviewed workspace relationships. Accept an existing
+    # completed result only while all receipts, disk stamps and scoped paths match.
+    if previous.get('version') != 1 or previous.get('reason') not in STABLE_REASONS:
+        return False
+    observed = {row.get('archive_id'): row.get('reason') for row in previous.get('source_evidence', [])
+                if isinstance(row, dict)}
+    for aid, (archive, stamp) in evidence.items():
+        if not stamp or not archive or archive['state'] != 'available':
+            return False
+        if archive['adapter'] != 'codex':
+            continue
+        path = Path(archive['path'])
+        if path.suffix in ('.gz', '.evm3'):
+            return False
+        if path.suffix == '.bin':
+            if path.parent not in (Path('session_archives'), data_dir / 'session_archives'):
+                return False
+        elif observed.get(aid) in (None, 'workspace_unknown'):
+            # The old plaintext parser could report unknown for a gzip source
+            # without a .gz suffix. Reopen ambiguous rows with the current reader.
+            return False
+    return previous.get('fingerprint') == _fingerprint(block, evidence, 3)
 
 
 def _same_verified_sources(previous, block, archives):
@@ -130,142 +163,90 @@ def _same_verified_sources(previous, block, archives):
                                                  if adapter == block['adapter'] and normalize_workspace_path(cwd)}
 
 
-def _stream_native_metadata(stream, max_string, envelope_ids=()):
-    from evolvmem.stream_json import JsonReader
-    history = CodexThreadHistory(envelope_ids=envelope_ids)
-    selector = {'type': True, 'payload': {k: True for k in (
-        'type', 'id', 'cwd', 'parent_thread_id', 'source', 'forked_from_id',
-        'forked_from_ordinal_exclusive', 'history_base', 'thread_id')}}
-    reader = JsonReader(stream, max_string=max_string)
-    while True:
-        reader.white()
-        if not reader.peek():
-            break
-        reader.retained = 0
-        history.observe(reader.value(selector))
-    return history.metadata()
-
-
-class _DigestStream(io.RawIOBase):
-    def __init__(self, source):
-        super().__init__()
-        self.source = source
-        self.digest = hashlib.sha256()
-
-    def readable(self):
-        return True
-
-    def readinto(self, buffer):
-        count = self.source.readinto(buffer)
-        self.digest.update(memoryview(buffer)[:count])
-        return count
-
-
-def _plain_metadata(path, size, digest):
-    """Hash the exact bytes passed to the selective reader, on the same pass."""
-    from evolvmem.archive_streaming_clean import MAX_LOGICAL_BYTES
-    if size > MAX_LOGICAL_BYTES:
-        return {'workspace_path': '', 'reason': 'metadata_byte_budget'}
-    with path.open('rb') as source:
-        hashed = _DigestStream(source)
-        with io.TextIOWrapper(io.BufferedReader(hashed), encoding='utf-8', newline='') as stream:
-            metadata = _stream_native_metadata(stream, size)
-    if hashed.digest.hexdigest() != digest:
-        return {'workspace_path': '', 'reason': 'archive_hash_mismatch'}
-    return metadata
-
-
-def _stream_archive_metadata(a, p, key_dir):
-    """Authenticate large manifests to private disk; retain only metadata rows."""
-    from evolvmem.archive_streaming_clean import authenticated_spool, MAX_LOGICAL_BYTES
-    from evolvmem.stream_json import JsonReader, StringSink
-    size = a.get('logical_bytes')
-    if not isinstance(size, int) or not 0 <= size <= MAX_LOGICAL_BYTES:
-        return {'workspace_path': '', 'reason': 'metadata_byte_budget'}
-    # mkdtemp creates an owner-only directory on the configured temporary
-    # filesystem; large authenticated spools need not consume the system disk.
-    with tempfile.TemporaryDirectory(prefix='evolvmem-workspace-') as temporary:
-        if shutil.disk_usage(temporary).free < 2 * size + 64 * 1024**2:
-            return {'workspace_path': '', 'reason': 'workspace_temp_space_low'}
-        payload, transcript = Path(temporary) / 'payload.json', Path(temporary) / 'native.jsonl'
-        payload.touch(mode=0o600); transcript.touch(mode=0o600)
-        authenticated_spool(Config(data_dir=key_dir, apply_environment=False),
-            {'payload_path': str(p.relative_to(key_dir))}, a, payload)
-        with payload.open('r', encoding='utf-8', newline='') as source, transcript.open('w', encoding='utf-8', newline='') as destination:
-            reader = JsonReader(source, max_string=size)
-            outer = reader.value({'session_id': True, 'source': {'session_id': True}, 'transcript': StringSink(destination)})
-            if isinstance(outer, dict) and isinstance(outer.get('transcript'), StringSink):
-                reader.finish()
-                native = transcript
-            else:
-                native = payload
-        with native.open('r', encoding='utf-8', newline='') as source:
-            return _stream_native_metadata(source, size, _envelope_ids(outer) if native == transcript else ())
-
-
-def _archive_metadata(a, data_dir):
+def _archive_metadata(a, data_dir, cas_root, namespace, session_id):
     if a['adapter'] != 'codex':
         return {'workspace_path': '', 'reason': 'unsupported_adapter'}
     if a['state'] != 'available':
         return {'workspace_path': '', 'reason': 'archive_unavailable'}
     try:
-        p = _path_for(a, data_dir)
-        if (a.get('logical_bytes') or 0) > MAX_METADATA_BYTES and a.get('manifest_sha256'):
-            key_dir = data_dir if (data_dir / 'archive.key').is_file() else next((d for d in p.parents if (d / 'archive.key').is_file()), None)
-            if key_dir is None:
-                return {'workspace_path': '', 'reason': 'missing_archive_key'}
-            return _stream_archive_metadata(a, p, key_dir)
-        size = p.stat().st_size
-        if size > MAX_METADATA_BYTES:
-            if not a.get('manifest_sha256') and p.suffix != '.bin':
-                with p.open('rb') as source:
-                    if source.read(len(MAGIC)) != MAGIC:
-                        return _plain_metadata(p, size, a['sha256'])
-            return {'workspace_path': '', 'reason': 'metadata_byte_budget'}
-        disk = p.read_bytes()
-        physical_ok = hashlib.sha256(disk).hexdigest() == a['sha256']
-        storage_verified = False
-        if a.get('manifest_sha256'):
-            if hashlib.sha256(disk).hexdigest() != a['manifest_sha256']:
-                return {'workspace_path': '', 'reason': 'archive_manifest_mismatch'}
-        if disk.startswith(MAGIC) or p.suffix == '.bin':
-            key_dir = data_dir if (data_dir / 'archive.key').is_file() else next((d for d in p.parents if (d / 'archive.key').is_file()), None)
-            if key_dir is None:
-                return {'workspace_path': '', 'reason': 'missing_archive_key'}
-            key = (key_dir / 'archive.key').read_bytes()
-            storage = ArchiveStorage(Config(data_dir=key_dir, apply_environment=False), key)
-            manifest = storage.manifest(disk)
-            if manifest and manifest.get('size', MAX_METADATA_BYTES + 1) > MAX_METADATA_BYTES:
-                return {'workspace_path': '', 'reason': 'metadata_byte_budget'}
-            if a.get('manifest_sha256'):
-                if not manifest or manifest.get('sha256') != a['content_sha256'] or manifest.get('size') != a['logical_bytes']:
-                    return {'workspace_path': '', 'reason': 'archive_storage_mismatch'}
-                storage_verified = True
-            raw = storage.unpack(disk).encode('utf-8')
-        else:
-            raw = disk
-        if not storage_verified and not physical_ok and hashlib.sha256(raw).hexdigest() != a['sha256']:
-            return {'workspace_path': '', 'reason': 'archive_hash_mismatch'}
-        # Native ID is checked against each block later, since legacy archive
-        # external_session_id is often a composite hash, not the native ID.
-        return extract_workspace_metadata(raw, a['adapter'])
-    except OSError:
-        return {'workspace_path': '', 'reason': 'archive_unreadable'}
-    except Exception:
-        # Cryptographic failures reveal no key material or archive contents.
+        with open_native_archive(_source(a), data_dir=data_dir, cas_root=cas_root,
+                                 namespace=namespace, session_id=session_id) as native:
+            history = CodexThreadHistory(session_id)
+            for _, _, _, row in iter_records(native, METADATA):
+                history.observe(row)
+            return history.metadata()
+    except ArchiveReadError as exc:
+        reason = 'archive_unreadable' if exc.reason == 'missing_cas_payload' else exc.reason
+        return {'workspace_path': '', 'reason': reason}
+    except (OSError, ValueError, TypeError):
         return {'workspace_path': '', 'reason': 'archive_verification_failed'}
 
 
-def index_history_workspaces(cfg, dbname, *, apply=False, data_dir=None, block_ids=None, force=False):
+class _SourceMetadata:
+    """Checkpoint each verified input independently of the block's current head."""
+
+    def __init__(self, cfg, dbname, data_dir, apply, force, limit):
+        self.cfg, self.dbname, self.data_dir = cfg, dbname, data_dir
+        self.apply, self.force, self.limit = apply, force, limit
+        self.cache = {}
+        self.reads = self.bytes = 0
+        self.deadline = time.monotonic() + PASS_SECONDS
+
+    def keys(self, block):
+        session = hashlib.sha256(block['session_id'].encode()).hexdigest()
+        keys = {aid: SOURCE_PREFIX + str(aid) + ':' + session for aid in block['archive_ids']}
+        missing = [key for key in keys.values() if key not in self.cache]
+        if missing and not self.force:
+            with self.cfg.connect(self.dbname, role_kind='reader') as conn:
+                rows = conn.execute('SELECT key,value FROM em_history.candidate_meta WHERE key = ANY(%s)',
+                                    (missing,)).fetchall()
+            for key, value in rows:
+                self.cache[key] = json.loads(value)
+        return keys
+
+    def get(self, key, archive, stamp, sid):
+        fingerprint = _digest([INDEXER_VERSION, archive, stamp, sid])
+        receipt = self.cache.get(key) or {}
+        meta = receipt.get('metadata') or {}
+        if (receipt.get('fingerprint') == fingerprint and
+                (meta.get('reason') in STABLE_REASONS or time.time() - receipt.get('checked_at', 0) < 300)):
+            return meta
+        expensive = bool(stamp and archive['adapter'] == 'codex' and archive['state'] == 'available')
+        if expensive:
+            size = archive.get('logical_bytes') or stamp[0]
+            if self.limit is not None and self.reads and (
+                    self.reads >= self.limit or self.bytes + size > PASS_BYTES or time.monotonic() >= self.deadline):
+                return None
+            # Always permit one complete source, even if it exceeds the pass byte target.
+            self.reads += 1
+            self.bytes += size
+        meta = _archive_metadata(archive, self.data_dir, self.cfg.cas_root, self.dbname, sid)
+        value = {'fingerprint': fingerprint, 'metadata': meta, 'checked_at': time.time()}
+        self.cache[key] = value
+        if self.apply and expensive:
+            with self.cfg.connect(self.dbname, role_kind='writer') as conn:
+                conn.execute('INSERT INTO em_history.candidate_meta(key,value) VALUES (%s,%s) '
+                             'ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',
+                             (key, json.dumps(value, ensure_ascii=False)))
+                conn.commit()
+        return meta
+
+
+def index_history_workspaces(cfg, dbname, *, apply=False, data_dir=None, block_ids=None, force=False,
+                             max_source_reads=None):
     data_dir = Path(data_dir or os.environ.get('EVOLVMEM_DATA_DIR') or '~/.claude/evolvmem').expanduser().resolve()
     with cfg.connect(dbname, role_kind='reader') as conn:
         blocks, archives = _load_inputs(conn, block_ids)
         old = dict(conn.execute("SELECT key,value FROM em_history.candidate_meta WHERE key LIKE 'workspace_projection:v1:block:%%'").fetchall())
-    stats = Counter(total=len(blocks), written=0, unchanged=0, verified=0, unknown=0, raced=0, retained_verified=0)
+    stats = Counter(total=len(blocks), written=0, unchanged=0, verified=0, unknown=0, raced=0,
+                    retained_verified=0, deferred=0)
     reasons = Counter()
-    cache = {}
+    if max_source_reads is None and apply and block_ids is None and not force:
+        max_source_reads = PASS_SOURCE_LIMIT
+    sources = _SourceMetadata(cfg, dbname, data_dir, apply, force, max_source_reads)
     for bid, b in blocks.items():
-        fp = _fingerprint(b, archives, data_dir)
+        receipt = _evidence(b, archives, data_dir, cfg.cas_root, dbname)
+        fp = _fingerprint(b, receipt)
         try:
             previous = json.loads(old.get(BLOCK_PREFIX + bid, '{}'))
         except ValueError:
@@ -279,7 +260,8 @@ def index_history_workspaces(cfg, dbname, *, apply=False, data_dir=None, block_i
         if not isinstance(indexed_at, (int, float)):
             indexed_at = 0
         retry_due = previous.get('reason') in transient and time.time() - indexed_at >= 300
-        if not force and not retry_due and previous.get('fingerprint') == fp:
+        if not force and not retry_due and (previous.get('fingerprint') == fp
+                                          or _previous_fingerprint_matches(previous, b, receipt, data_dir)):
             stats['unchanged'] += 1
             stats['verified' if previous.get('reason') == 'verified' else 'unknown'] += 1
             reasons[previous.get('reason') or 'workspace_unknown'] += 1
@@ -288,6 +270,8 @@ def index_history_workspaces(cfg, dbname, *, apply=False, data_dir=None, block_i
         errors = []
         evidence = []
         threads = set()
+        deferred = False
+        keys = sources.keys(b)
         devices = {b['device_id']} if b['device_id'] else set()
         for adapter, cwd, sha, source_path in b['recovery']:
             p = normalize_workspace_path(cwd)
@@ -302,9 +286,10 @@ def index_history_workspaces(cfg, dbname, *, apply=False, data_dir=None, block_i
             if a['adapter'] != b['adapter']:
                 errors.append('adapter_mismatch')
                 continue
-            if aid not in cache:
-                cache[aid] = _archive_metadata(a, data_dir)
-            meta = cache[aid]
+            meta = sources.get(keys[aid], a, receipt[aid][1], b['session_id'])
+            if meta is None:
+                deferred = True
+                break
             nids = meta.get('native_ids') or []
             if b['session_id'] and nids and nids != [b['session_id']]:
                 errors.append('session_mismatch')
@@ -322,6 +307,9 @@ def index_history_workspaces(cfg, dbname, *, apply=False, data_dir=None, block_i
             if p:
                 paths[workspace_key(p)] = p
             evidence.append({'kind': 'native_metadata', 'archive_id': aid, 'payload_sha256': a['sha256'], 'reason': meta['reason']})
+        if deferred:
+            stats['deferred'] += 1
+            continue
         if len(threads) > 1 or len(devices) > 1:
             errors.insert(0, 'conflicting_thread_metadata')
         reason = errors[0] if errors else 'mixed_workspace' if len(paths) > 1 else 'verified' if paths else 'workspace_unknown'
@@ -342,7 +330,8 @@ def index_history_workspaces(cfg, dbname, *, apply=False, data_dir=None, block_i
         if apply:
             with cfg.connect(dbname, role_kind='writer') as conn:
                 latest, latest_archives = _load_inputs(conn, [bid])
-                if bid not in latest or _fingerprint(latest[bid], latest_archives, data_dir) != fp:
+                if bid not in latest or _fingerprint(
+                        latest[bid], _evidence(latest[bid], latest_archives, data_dir, cfg.cas_root, dbname)) != fp:
                     stats['raced'] += 1
                     continue
                 with conn.cursor() as cur:
@@ -356,7 +345,7 @@ def index_history_workspaces(cfg, dbname, *, apply=False, data_dir=None, block_i
                                     projection)
                 conn.commit()
             stats['written'] += 1
-    return {**stats, 'reasons': dict(reasons)}
+    return {**stats, 'source_reads': sources.reads, 'source_input_bytes': sources.bytes, 'reasons': dict(reasons)}
 
 
 def main():

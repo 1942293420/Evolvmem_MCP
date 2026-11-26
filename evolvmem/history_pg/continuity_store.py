@@ -40,6 +40,65 @@ class PgContinuityStore:
         self.pool = pool or PgHistoryPool(config)
 
     @staticmethod
+    def _resolve_canonical_project(
+        conn: psycopg.Connection,
+        *,
+        project: str = "",
+        workspace_path: str = "",
+        repo_root_commit: str = "",
+        default_if_empty: str = "",
+    ) -> tuple[str, list[str]]:
+        from evolvmem.history_pg.project_attribution import (
+            is_generic_workspace,
+            load_attribution_state,
+            resolve_alias,
+        )
+        from evolvmem.history_pg.workspace_paths import normalize_workspace_path, workspace_key
+
+        state = load_attribution_state(conn)
+        raw_proj = str(project or "").strip()
+        is_placeholder = raw_proj.lower() in ("", "general", "codex")
+        canonical = ""
+
+        # 1. Explicit non-placeholder project -> resolve alias chain
+        if raw_proj and not is_placeholder:
+            canonical = resolve_alias(raw_proj, state)
+
+        # 2. Git root commit binding (survives clones, renames, cross-machine paths)
+        rc = str(repo_root_commit or "").strip().lower()
+        if not canonical and rc:
+            rb = (state.get("repo_bindings") or {}).get(rc)
+            if rb and str(rb.get("project") or "").strip():
+                canonical = resolve_alias(str(rb["project"]).strip(), state)
+
+        # 3. Bound dedicated workspace folder (skipping generic directories)
+        if not canonical and str(workspace_path or "").strip():
+            norm_ws = normalize_workspace_path(workspace_path)
+            if norm_ws and not is_generic_workspace(norm_ws, state):
+                wb = (state.get("workspace_bindings") or {}).get(workspace_key(norm_ws))
+                if wb and str(wb.get("project") or "").strip():
+                    canonical = resolve_alias(str(wb["project"]).strip(), state)
+
+        if not canonical:
+            canonical = resolve_alias(raw_proj, state) if raw_proj else default_if_empty
+
+        if not canonical:
+            return "", []
+
+        # Collect canonical + all aliases pointing to canonical for recall queries
+        surfaces: set[str] = {canonical.lower()}
+        for src_low, m in (state.get("merges") or {}).items():
+            if m.get("relation", "alias") != "alias":
+                continue
+            src = str(m.get("source_project") or src_low).strip()
+            if resolve_alias(src, state) == canonical:
+                surfaces.add(src.lower())
+        for a_low, tgt in (state.get("aliases") or {}).items():
+            if resolve_alias(tgt, state) == canonical:
+                surfaces.add(a_low.lower())
+        return canonical, sorted(surfaces)
+
+    @staticmethod
     def _memory_revision(conn: psycopg.Connection) -> int:
         row = conn.execute("SELECT revision FROM em_runtime.lan_memory_revision WHERE id = 1").fetchone()
         return int(row["revision"]) if row else 0
@@ -148,25 +207,30 @@ class PgContinuityStore:
         fp = _ws_fp(ws_path, dev_id) if ws_path and dev_id else ""
 
         dbname = self.config.resolve_user_history_db(user_id)
+        raw_repo = args.get("repo_snapshot") if isinstance(args.get("repo_snapshot"), dict) else {}
+        repo_rc = str(raw_repo.get("root_commit") or "").strip()
         with self.pool.connection(dbname, role_kind="reader", statement_timeout_ms=statement_timeout_ms) as conn:
             conn.row_factory = dict_row
+            project, project_surfaces = self._resolve_canonical_project(
+                conn, project=project, workspace_path=ws_path, repo_root_commit=repo_rc,
+            )
             rev = self._memory_revision(conn)
             ws_row = None
-            if fp and project:
+            if fp and project_surfaces:
                 ws_row = conn.execute(
                     "SELECT w.* FROM em_runtime.continuity_focus f "
                     "JOIN em_runtime.continuity_workstreams w ON w.id = f.workstream_id "
-                    "WHERE f.project=%s AND f.workspace_fingerprint=%s "
+                    "WHERE lower(f.project)=ANY(%s) AND f.workspace_fingerprint=%s "
                     "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind='project' AND COALESCE(NULLIF(tp.project,''),tp.key)=w.project) "
                     "LIMIT 1",
-                    (project, fp),
+                    (project_surfaces, fp),
                 ).fetchone()
-            if ws_row is None and project:
+            if ws_row is None and project_surfaces:
                 ws_row = conn.execute(
-                    "SELECT * FROM em_runtime.continuity_workstreams w WHERE w.project=%s AND w.status='open' "
+                    "SELECT * FROM em_runtime.continuity_workstreams w WHERE lower(w.project)=ANY(%s) AND w.status='open' "
                     "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind='project' AND COALESCE(NULLIF(tp.project,''),tp.key)=w.project) "
                     "ORDER BY w.updated_at DESC LIMIT 1",
-                    (project,),
+                    (project_surfaces,),
                 ).fetchone()
 
             lines: list[str] = []
@@ -187,10 +251,10 @@ class PgContinuityStore:
                 "SELECT ci.id, ci.project, COALESCE(cl.content, '') AS body "
                 "FROM em_runtime.context_items ci "
                 "LEFT JOIN em_runtime.context_layers cl ON cl.item_id = ci.id AND cl.layer = 'l1' "
-                "WHERE ci.status='active' AND (%s = '' OR ci.project = %s) "
+                "WHERE ci.status='active' AND ci.content_type <> 'session_backfill' AND (%s = '' OR lower(ci.project) = ANY(%s)) "
                 "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind='project' AND COALESCE(NULLIF(tp.project,''),tp.key)=ci.project) "
                 "ORDER BY ci.updated_at DESC LIMIT 8",
-                (project, project),
+                (project, project_surfaces or [""]),
             ).fetchall()
             for r in ctx_rows:
                 cid = int(r["id"])
@@ -276,12 +340,13 @@ class PgContinuityStore:
         dbname = self.config.resolve_user_history_db(user_id)
         with self.pool.connection(dbname, role_kind="reader", statement_timeout_ms=statement_timeout_ms) as conn:
             conn.row_factory = dict_row
+            project, project_surfaces = self._resolve_canonical_project(conn, project=project)
             rows = conn.execute(
                 "SELECT ci.id, ci.project, ci.content_type, LEFT(cl.content, 300) AS snippet "
                 "FROM em_runtime.context_items ci JOIN em_runtime.context_layers cl ON cl.item_id = ci.id "
-                "WHERE ci.status='active' AND cl.layer='l1' AND (%s='' OR ci.project=%s) AND (%s='' OR cl.content ILIKE %s ESCAPE '\\') "
+                "WHERE ci.status='active' AND cl.layer='l1' AND (%s='' OR lower(ci.project)=ANY(%s)) AND (%s='' OR cl.content ILIKE %s ESCAPE '\\') "
                 "ORDER BY ci.updated_at DESC LIMIT %s",
-                (project, project, query, pat, top_k),
+                (project, project_surfaces or [""], query, pat, top_k),
             ).fetchall()
             results = [{"id": int(r["id"]), "project": r["project"], "content_type": r["content_type"], "snippet": r["snippet"], "score": 1.0} for r in rows]
             return {"results": results, "count": len(results)}
@@ -330,6 +395,15 @@ class PgContinuityStore:
         dbname = self.config.resolve_user_history_db(user_id)
         with self.pool.connection(dbname, role_kind="writer", statement_timeout_ms=statement_timeout_ms) as conn:
             conn.row_factory = dict_row
+            project, _ = self._resolve_canonical_project(
+                conn,
+                project=project,
+                workspace_path=ws_path,
+                repo_root_commit=str(repo.get("root_commit") or ""),
+                default_if_empty="general",
+            )
+            if not ws_path:
+                fp = _ws_fp(project, dev_id)
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", (project, fp))
             prev = conn.execute(
                 "SELECT payload_hash, result FROM em_runtime.lan_write_requests WHERE user_id=%s AND tool=%s AND request_id=%s",
@@ -402,19 +476,23 @@ class PgContinuityStore:
         dev_id = str(args.get("device_id") or "").strip()
         fp = _ws_fp(ws_path, dev_id) if ws_path and dev_id else ""
         dbname = self.config.resolve_user_history_db(user_id)
+        raw_repo = args.get("repo_snapshot") if isinstance(args.get("repo_snapshot"), dict) else {}
         with self.pool.connection(dbname, role_kind="reader", statement_timeout_ms=statement_timeout_ms) as conn:
             conn.row_factory = dict_row
+            project, project_surfaces = self._resolve_canonical_project(
+                conn, project=project, workspace_path=ws_path, repo_root_commit=str(raw_repo.get("root_commit") or ""),
+            )
             ws = None
             staleness = "fresh"
-            if fp and project:
+            if fp and project_surfaces:
                 ws = conn.execute(
-                    "SELECT * FROM em_runtime.continuity_workstreams WHERE project=%s AND workspace_fingerprint=%s ORDER BY updated_at DESC LIMIT 1",
-                    (project, fp),
+                    "SELECT * FROM em_runtime.continuity_workstreams WHERE lower(project)=ANY(%s) AND workspace_fingerprint=%s ORDER BY updated_at DESC LIMIT 1",
+                    (project_surfaces, fp),
                 ).fetchone()
-            if ws is None and project:
+            if ws is None and project_surfaces:
                 ws = conn.execute(
-                    "SELECT * FROM em_runtime.continuity_workstreams WHERE project=%s ORDER BY updated_at DESC LIMIT 1",
-                    (project,),
+                    "SELECT * FROM em_runtime.continuity_workstreams WHERE lower(project)=ANY(%s) ORDER BY updated_at DESC LIMIT 1",
+                    (project_surfaces,),
                 ).fetchone()
                 if ws is not None and fp:
                     staleness = "workspace_mismatch"
@@ -436,10 +514,11 @@ class PgContinuityStore:
         dbname = self.config.resolve_user_history_db(user_id)
         with self.pool.connection(dbname, role_kind="reader", statement_timeout_ms=statement_timeout_ms) as conn:
             conn.row_factory = dict_row
+            project, project_surfaces = self._resolve_canonical_project(conn, project=project)
             rows = conn.execute(
                 "SELECT id, project, checkpoint_revision, status, updated_at FROM em_runtime.continuity_workstreams "
-                "WHERE (%s='' OR project=%s) ORDER BY updated_at DESC LIMIT 20",
-                (project, project),
+                "WHERE (%s='' OR lower(project)=ANY(%s)) ORDER BY updated_at DESC LIMIT 20",
+                (project, project_surfaces or [""]),
             ).fetchall()
             return {"workstreams": [dict(r) for r in rows]}
 

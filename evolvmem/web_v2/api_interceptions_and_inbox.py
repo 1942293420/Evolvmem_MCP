@@ -1,6 +1,7 @@
 """Web Console v2 Interception Trace, Rescue, Review Inbox (L4), and Evidence Context endpoints."""
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -8,6 +9,7 @@ from evolvmem.experience_v2.gate.review_inbox import (
     ReviewInboxError,
     ReviewInboxService,
     list_review_sources,
+    review_counts_by_track,
     VALID_TRACKS,
 )
 from evolvmem.experience_v2.gate.rules import outcomes_are_task_log, task_log_trigger
@@ -25,10 +27,12 @@ from evolvmem.web_v2.common import (
     jval,
     open_exp_pg,
     parse_bool_flag,
+    can_inspect_owner_ops,
     resolve_actor_and_library,
     resolve_shadow_mode,
 )
 
+_LOG = logging.getLogger(__name__)
 _BLOCK_REF_RE = re.compile(r'(?:archive|block|blk)[:/#]?([A-Za-z0-9._-]+)')
 
 
@@ -100,10 +104,11 @@ def _review_map(conn, owner_id: str, uids: list[str]) -> dict[str, dict[str, Any
 
 def list_interceptions(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     inspect = str(params.get('inspect') or '') == '1'
-    _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
+    actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
         console, session, params.get('owner_id'), need_experience=True, inspect=inspect,
     )
-    _require_owner_interceptions(is_owner, 'owner_only_interceptions')
+    can_ops = can_inspect_owner_ops(actor, is_owner, _lib, inspect=inspect)
+    _require_owner_interceptions(can_ops, 'owner_only_interceptions')
 
     layer = str(params.get('layer') or 'all').strip() or 'all'
     track = str(params.get('track') or 'all').strip() or 'all'
@@ -116,21 +121,22 @@ def list_interceptions(console: Any, session: Any, params: dict[str, Any]) -> di
             conn, owner_id=owner_id, layer=layer, track=track,
             category=category, q=query, limit=limit,
         )
-    return {**res, 'owner_id': owner_id}
+    return {**res, 'owner_id': owner_id, 'is_owner': is_owner, 'can_inspect_owner_ops': can_ops}
 
 
 def trace_interception(console: Any, session: Any, item_id: str, params: dict[str, Any]) -> dict[str, Any]:
     inspect = str(params.get('inspect') or '') == '1'
-    _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
+    actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
         console, session, params.get('owner_id'), need_experience=True, inspect=inspect,
     )
-    _require_owner_interceptions(is_owner, 'owner_only_interceptions')
+    can_ops = can_inspect_owner_ops(actor, is_owner, _lib, inspect=inspect)
+    _require_owner_interceptions(can_ops, 'owner_only_interceptions')
 
     with open_exp_pg(role='coordinator') as (_settings, conn):
         item = get_interception_trace(conn, owner_id=owner_id, item_id=item_id)
     if item is None:
         raise V2ApiError('interception_not_found', 404)
-    return {'ok': True, 'owner_id': owner_id, 'item': item}
+    return {'ok': True, 'owner_id': owner_id, 'is_owner': is_owner, 'can_inspect_owner_ops': can_ops, 'item': item}
 
 
 def rescue_interception(console: Any, session: Any, body: dict[str, Any]) -> dict[str, Any]:
@@ -161,9 +167,13 @@ def rescue_interception(console: Any, session: Any, body: dict[str, Any]) -> dic
 
 def get_review_guidance(console, session, params):
     from evolvmem.experience_v2.gate.review_guidance import for_proposal
-    _actor, owner, is_owner, _lib, _me = resolve_actor_and_library(console, session, params.get('owner_id'), need_experience=True)
-    _require_owner_interceptions(is_owner, 'owner_only_review_inbox')
-    with open_exp_pg(role='reader') as (_settings, conn):
+    inspect = str(params.get('inspect') or '') == '1'
+    actor, owner, is_owner, _lib, _me = resolve_actor_and_library(
+        console, session, params.get('owner_id'), need_experience=True, inspect=inspect,
+    )
+    can_ops = can_inspect_owner_ops(actor, is_owner, _lib, inspect=inspect)
+    _require_owner_interceptions(can_ops, 'owner_only_review_inbox')
+    with open_exp_pg(role='coordinator') as (_settings, conn):
         try:
             return {'ok': True, 'items': for_proposal(conn, owner, str(params.get('proposal_uid') or ''))}
         except KeyError:
@@ -171,11 +181,13 @@ def get_review_guidance(console, session, params):
 
 
 def get_review_sources(console, session, params):
-    _actor, owner, is_owner, _lib, _me = resolve_actor_and_library(
-        console, session, params.get('owner_id'), need_experience=True,
+    inspect = str(params.get('inspect') or '') == '1'
+    actor, owner, is_owner, _lib, _me = resolve_actor_and_library(
+        console, session, params.get('owner_id'), need_experience=True, inspect=inspect,
     )
-    _require_owner_interceptions(is_owner, 'owner_only_review_inbox')
-    with open_exp_pg(role='reader') as (_settings, conn):
+    can_ops = can_inspect_owner_ops(actor, is_owner, _lib, inspect=inspect)
+    _require_owner_interceptions(can_ops, 'owner_only_review_inbox')
+    with open_exp_pg(role='coordinator') as (_settings, conn):
         try:
             return list_review_sources(conn, owner_id=owner, uid=str(params.get('proposal_uid') or ''),
                                        after=str(params.get('after') or ''))
@@ -183,12 +195,45 @@ def get_review_sources(console, session, params):
             raise V2ApiError(exc.code, exc.status) from None
 
 
+def _populate_gate_chain(conn: Any, item: dict[str, Any], rev: dict[str, Any] | None) -> None:
+    """Populate full gate_chain, historical L0 explanation metadata, and gate verdict for display."""
+    chain = fetch_proposal_gate_chain(
+        conn,
+        item['uid'],
+        problem=str(item.get('problem') or ''),
+        scope=(item.get('scope') if isinstance(item.get('scope'), dict) else {}),
+    )
+    item['gate_chain'] = chain['decisions']
+    # Older decisions only stored the reason. Recheck the original
+    # proposal for display, without changing the recorded decision.
+    for step in item['gate_chain']:
+        if (step['layer'] == 'L0' and step.get('judge_model') == 'rule-l0'
+                and step.get('reason_code') == 'task_log' and step['verdict'] == 'reject'):
+            meta = step.get('meta') or {}
+            if meta.get('task_log_basis') == 'outcomes':
+                continue
+            meta = dict(meta)
+            if not meta.get('task_log_trigger'):
+                trigger = task_log_trigger(item)
+                if trigger:
+                    meta['task_log_trigger'] = {**trigger, 'basis': 'original_text'}
+            if item.get('solution') and item.get('reusable_experience'):
+                meta['current_task_log_check'] = 'task_log' if outcomes_are_task_log(item) else 'continue'
+            step['meta'] = meta
+    item['llm_calls'] = chain['llm_calls']
+    if rev is not None:
+        item['gate_verdict'] = rev['gate_verdict']
+        item['gate_confidence'] = rev['gate_confidence']
+        item['gate_reason'] = rev['gate_reason']
+
+
 def get_review_inbox(console: Any, policy: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     inspect = str(params.get('inspect') or '') == '1'
-    _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
+    actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
         console, session, params.get('owner_id'), need_experience=True, inspect=inspect,
     )
-    _require_owner_interceptions(is_owner, 'owner_only_review_inbox')
+    can_ops = can_inspect_owner_ops(actor, is_owner, _lib, inspect=inspect)
+    _require_owner_interceptions(can_ops, 'owner_only_review_inbox')
 
     source_track = str(params.get('source_track') or 'live').strip() or 'live'
     if source_track not in VALID_TRACKS:
@@ -223,36 +268,11 @@ def get_review_inbox(console: Any, policy: Any, session: Any, params: dict[str, 
                 item['gate_reason'] = None
                 item['gate_chain'] = None
             else:
-                chain = fetch_proposal_gate_chain(
-                    conn,
-                    item['uid'],
-                    problem=str(item.get('problem') or ''),
-                    scope=(item.get('scope') if isinstance(item.get('scope'), dict) else {}),
-                )
-                item['gate_chain'] = chain['decisions']
-                # Older decisions only stored the reason. Recheck the original
-                # proposal for display, without changing the recorded decision.
-                for step in item['gate_chain']:
-                    if (step['layer'] == 'L0' and step.get('judge_model') == 'rule-l0'
-                            and step.get('reason_code') == 'task_log' and step['verdict'] == 'reject'):
-                        meta = step.get('meta') or {}
-                        if meta.get('task_log_basis') == 'outcomes':
-                            continue
-                        meta = dict(meta)
-                        if not meta.get('task_log_trigger'):
-                            trigger = task_log_trigger(item)
-                            if trigger:
-                                meta['task_log_trigger'] = {**trigger, 'basis': 'original_text'}
-                        if item.get('solution') and item.get('reusable_experience'):
-                            meta['current_task_log_check'] = 'task_log' if outcomes_are_task_log(item) else 'continue'
-                        step['meta'] = meta
-                item['llm_calls'] = chain['llm_calls']
-                if rev is not None:
-                    item['gate_verdict'] = rev['gate_verdict']
-                    item['gate_confidence'] = rev['gate_confidence']
-                    item['gate_reason'] = rev['gate_reason']
+                _populate_gate_chain(conn, item, rev)
         res['track_agreement'] = _track_agreement_stats(conn, owner_id)
         res['owner_id'] = owner_id
+        res['is_owner'] = is_owner
+        res['can_inspect_owner_ops'] = can_ops
     return res
 
 
@@ -274,16 +294,47 @@ def post_review_decide(console: Any, policy: Any, session: Any, body: dict[str, 
                     user_reason=(str(body['user_reason']) if body.get('user_reason') else None),
                     note=str(body.get('note') or ''),
                 )
-            return svc.decide(
+            proposal_uid = str(body.get('proposal_uid') or '')
+            result = svc.decide(
                 conn,
                 owner_id=owner_id,
                 reviewer_id=str(actor['id']),
-                proposal_uid=str(body.get('proposal_uid') or ''),
+                proposal_uid=proposal_uid,
                 user_verdict=str(body.get('user_verdict') or ''),
                 user_reason=(str(body['user_reason']) if body.get('user_reason') else None),
                 note=str(body.get('note') or ''),
                 edited_payload=body.get('edited_payload'),
             )
+            if isinstance(result, dict) and result.get('ok'):
+                try:
+                    prop_row = conn.execute(
+                        """
+                        SELECT uid, problem, solution, reusable_experience, scope
+                        FROM experience_proposals
+                        WHERE uid = %s AND owner_id = %s
+                        """,
+                        (proposal_uid, owner_id),
+                    ).fetchone()
+                    rev = _review_map(conn, owner_id, [proposal_uid]).get(proposal_uid)
+                    reveal_ctx: dict[str, Any] = {
+                        'uid': proposal_uid,
+                        'problem': str(prop_row[1] or '') if prop_row else '',
+                        'solution': str(prop_row[2] or '') if prop_row else '',
+                        'reusable_experience': str(prop_row[3] or '') if prop_row else '',
+                        'scope': (prop_row[4] if prop_row and isinstance(prop_row[4], dict) else {}),
+                    }
+                    _populate_gate_chain(conn, reveal_ctx, rev)
+                    result['review'] = rev
+                    result['gate_verdict'] = reveal_ctx.get('gate_verdict')
+                    result['gate_confidence'] = reveal_ctx.get('gate_confidence')
+                    result['gate_reason'] = reveal_ctx.get('gate_reason')
+                    result['gate_chain'] = reveal_ctx.get('gate_chain', [])
+                    result['llm_calls'] = reveal_ctx.get('llm_calls', [])
+                    result['counts'] = review_counts_by_track(conn, owner_id)
+                    result['track_agreement'] = _track_agreement_stats(conn, owner_id)
+                except Exception as exc:
+                    _LOG.warning('post_review_decide reveal enrichment failed for %s: %s', proposal_uid, exc)
+            return result
         except ReviewInboxError as exc:
             raise V2ApiError(exc.code, exc.status) from None
 

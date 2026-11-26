@@ -12,6 +12,8 @@ from evolvmem.history_pg.candidate_reader import PgHistoryCandidateReader
 from evolvmem.history_pg.config import PgHistoryConfig, load_pg_history_config
 
 _PROJ_RE = re.compile(r"^/api/history-candidate/project/([^/]+)/?$")
+_PROJ_MEM_RE = re.compile(r"^/api/history-candidate/project/([^/]+)/memories/?$")
+_PROJ_SCAT_RE = re.compile(r"^/api/history-candidate/project/([^/]+)/scattered/?$")
 _BLK_RE = re.compile(r"^/api/history-candidate/block/([^/]+)/?$")
 _BLK_TURNS_RE = re.compile(r"^/api/history-candidate/block/([^/]+)/turns/?$")
 _BLK_CTX_RE = re.compile(r"^/api/history-candidate/block/([^/]+)/context/?$")
@@ -46,7 +48,7 @@ def _authorize_personal_get(hdr_lc: dict[str, Any], environ: dict[str, Any] | No
     return None
 
 
-def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig | None, *, grouping: str = '', date_from: str = '', date_to: str = '') -> PgHistoryCandidateReader:
+def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig | None, *, grouping: str = '', date_from: str = '', date_to: str = '', include_children: bool = False) -> PgHistoryCandidateReader:
     env = os.environ if environ is None else environ
     cfg = pg_config if pg_config is not None else load_pg_history_config()
     dbname = str(env.get("EVOLVMEM_HISTORY_PG_DB") or "").strip() or None
@@ -64,10 +66,15 @@ def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig 
         raise ValueError("missing_history_pg_target")
     att_dir = str(env.get("EVOLVMEM_HISTORY_ATTACHMENTS_DIR") or os.environ.get("EVOLVMEM_HISTORY_ATTACHMENTS_DIR") or "").strip() or None
     reader_class = PgHistoryCandidateReader
+    extra: dict[str, Any] = {}
     if grouping == 'workspace':
         from evolvmem.history_pg.workspace_views import WorkspaceHistoryReader
         reader_class = WorkspaceHistoryReader
-    extra = {'date_from': date_from, 'date_to': date_to} if grouping == 'workspace' else {}
+        extra = {'date_from': date_from, 'date_to': date_to}
+    elif grouping == 'project':
+        from evolvmem.history_pg.project_views import UnifiedProjectHistoryReader
+        reader_class = UnifiedProjectHistoryReader
+        extra = {'date_from': date_from, 'date_to': date_to, 'include_children': bool(include_children)}
     return reader_class(cfg, dbname=dbname, user_id=user_id, attachments_dir=att_dir, **extra)
 
 
@@ -83,7 +90,11 @@ def dispatch_pg_history_api(
     clean = path.rstrip("/") or "/"
     upper = str(method).upper()
     hdr_lc = {str(k).lower(): v for k, v in (headers or {}).items()}
-    manage_paths = ("/api/history-candidate/management/delete", "/api/history-candidate/management/restore")
+    manage_paths = (
+        "/api/history-candidate/management/delete",
+        "/api/history-candidate/management/restore",
+        "/api/history-candidate/management/attribution",
+    )
 
     if upper == "POST":
         if clean not in manage_paths:
@@ -100,15 +111,20 @@ def dispatch_pg_history_api(
 
     try:
         grouping = str(params.get('grouping') or '')
-        if (upper == 'POST' and params.get('kind') == 'workspace') or clean == '/api/history-candidate/management/trash' or _BLK_TURNS_RE.match(clean):
+        if clean in ("/api/history-candidate/management/attribution", "/api/history-candidate/attribution/rules") or _PROJ_MEM_RE.match(clean) or _PROJ_SCAT_RE.match(clean):
+            grouping = 'project'
+        elif (upper == 'POST' and params.get('kind') == 'workspace') or clean == '/api/history-candidate/management/trash' or _BLK_TURNS_RE.match(clean):
             grouping = 'workspace'
-        if grouping not in ('', 'workspace'):
+        if grouping not in ('', 'workspace', 'project'):
             return 400, {'ok': False, 'error': 'invalid_history_grouping'}
         dates = {key: params.get(key) or '' for key in ('date_from', 'date_to')} if upper == 'GET' else {}
-        if any(dates.values()) and grouping != 'workspace':
+        if any(dates.values()) and grouping not in ('workspace', 'project'):
             return 400, {'ok': False, 'error': 'invalid_history_date_grouping'}
-        with _reader_from_env(environ, pg_config, grouping=grouping, **dates) as reader:
+        include_children = str(params.get('include_children') or '').strip().lower() in ('1', 'true')
+        with _reader_from_env(environ, pg_config, grouping=grouping, include_children=include_children, **dates) as reader:
             if upper == "POST":
+                if clean == "/api/history-candidate/management/attribution":
+                    return 200, reader.mutate_attribution(str(params.get("action") or ""), params)
                 act = "delete" if clean.endswith("/delete") else "restore"
                 res = reader.manage(
                     act,
@@ -120,6 +136,8 @@ def dispatch_pg_history_api(
                 )
                 return 200, res
 
+            if clean == "/api/history-candidate/attribution/rules":
+                return 200, reader.attribution_rules()
             if clean == "/api/history-candidate/projects":
                 return 200, reader.projects()
             if clean == "/api/history-candidate/unassigned":
@@ -130,16 +148,42 @@ def dispatch_pg_history_api(
                 q = str(params.get("q") or params.get("query") or "")
                 proj = str(params.get("project") or "") or None
                 limit = int(params.get("limit") or 20)
-                extra = {'scope': str(params.get('scope') or '')} if grouping == 'workspace' else {}
+                extra = {'scope': str(params.get('scope') or '')} if grouping in ('workspace', 'project') else {}
                 items = reader.hybrid_search(q, project=proj, limit=limit, **extra)
                 return 200, {"ok": True, "items": items, "total": len(items), "query": q}
+            if m := _PROJ_MEM_RE.match(clean):
+                from urllib.parse import unquote
+                res = reader.project_memories(
+                    unquote(m.group(1)),
+                    include_history=str(params.get("include_history") or "").strip().lower() in ("1", "true"),
+                    content_type=str(params.get("content_type") or ""),
+                    q=str(params.get("q") or ""),
+                    order=str(params.get("order") or "desc"),
+                    offset=int(params.get("offset") or 0),
+                    limit=int(params.get("limit") or 80),
+                )
+                return (200 if res.get("ok") else 404), res
+            if m := _PROJ_SCAT_RE.match(clean):
+                from urllib.parse import unquote
+                res = reader.scan_scattered_suggestions(
+                    unquote(m.group(1)),
+                    q=str(params.get("q") or ""),
+                    scope=str(params.get("scope") or "all"),
+                    limit=int(params.get("limit") or 60),
+                )
+                return (200 if res.get("ok") else 404), res
             if m := _PROJ_RE.match(clean):
-                res = reader.project_overview(m.group(1))
+                from urllib.parse import unquote
+                res = reader.project_overview(unquote(m.group(1)))
                 return (200 if res.get("ok") else 404), res
             if m := _BLK_TURNS_RE.match(clean):
-                off = int(params.get("offset") or 0)
+                off = int(params.get("offset") or params.get("cursor") or 0)
                 lim = int(params.get("limit") or 50)
-                res = reader.block_turn_page(m.group(1), offset=off, limit=lim)
+                tail = str(params.get("tail") or "").lower() in ("true", "1")
+                res = reader.block_turn_page(m.group(1), offset=off, limit=lim, tail=tail,
+                                             expected_revision=params.get("expected_revision"))
+                if res.get("error") == "history_revision_changed":
+                    return 409, res
                 return (200 if res.get("ok") else 404), res
             if m := _BLK_CTX_RE.match(clean):
                 res = reader.block_page(m.group(1))
@@ -148,7 +192,9 @@ def dispatch_pg_history_api(
                 res = reader.block_page(m.group(1))
                 return (200 if res.get("ok") else 404), res
             if m := _COV_RE.match(clean):
-                key = "gap_audit" if m.group(1) == "summary" else m.group(1)
+                from urllib.parse import unquote
+                raw_cov = unquote(m.group(1))
+                key = "gap_audit" if raw_cov == "summary" else raw_cov
                 res = reader.coverage_report(key)
                 return (200 if res.get("ok") else 404), res
     except ValueError as exc:

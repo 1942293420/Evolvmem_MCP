@@ -31,7 +31,7 @@ from evolvmem.library_foundation.parallel_read import ParallelReadBudget, Parall
 TOOLS = frozenset(('memory_add', 'memory_replace', 'memory_remove', 'context_read'))
 RECALL_TOOLS = frozenset(('memory_search','context_search','experience_recall'))
 ADMIN_TOOLS = frozenset(('library_acl_update','library_project_acl_update'))
-PROTOCOLS = ('2025-11-25', '2025-03-26')
+PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 _FIELDS = {
     'memory_add': frozenset(('key', 'value', 'attribute', 'tags', 'importance', 'tier', 'expires_at')),
     'memory_replace': frozenset(('key', 'value')),

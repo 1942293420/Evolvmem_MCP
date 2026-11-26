@@ -149,6 +149,9 @@
 
   E.views.history = function () {
     const s = E.state, w = E.canWrite(), prod = E.isProduction(), q = s.histQuery.trim();
+    const grp = (s.histGrouping || "project") === "workspace" ? "workspace" : "project";
+    const isProjGrp = grp === "project";
+    const unit = isProjGrp ? "业务项目" : "文件夹";
     const projects = s.historyProjects || [];
     const activeProjs = projects.filter(function (p) { return !p.deleted; });
     const selected = activeProjs.find(function (p) { return p.key === s.selectedProjectKey; });
@@ -162,8 +165,17 @@
     const title = function (entry) { return esc(E.historyBlockTitle(entry)); };
     const unassigned = Number.isInteger(s.liveHistory?.unassigned_count) ? s.liveHistory.unassigned_count : null;
 
-    const help = `<details class="history-help"><summary>阅读说明</summary><div class="history-help-body"><p>文件夹按 Codex 实际工作文件夹和其他客户端已核实目录分组；无可靠工作文件夹的记录进入未归属；括号为会话片段数。搜索可选当前文件夹或所有文件夹。</p><p>有明确时区的时间统一显示北京时间（UTC+8）；来源时区未注明时保留原值。入库时间不代表原对话发生时间。</p>${prod ? "<p>当前读取所选用户历史库；设备库切换未接入。完整归档覆盖和检索分项评分需另行核验。</p>" : ""}</div></details>`;
-    const header = `<div class="history-heading"><h1>历史会话${prod ? "" : " · 离线演示"}</h1><div class="subtabs" role="group" aria-label="历史页面"><button type="button" class="subtab ${s.histSubtab === "browse" ? "active" : ""}" aria-pressed="${s.histSubtab === "browse"}" data-act="hist-subtab" data-sub="browse">文件夹与会话检索</button><button type="button" class="subtab ${s.histSubtab === "capture" ? "active" : ""}" aria-pressed="${s.histSubtab === "capture"}" data-act="hist-subtab" data-sub="capture">跨端续接与捕获状态</button></div>${help}</div>${!w ? '<div class="history-readonly">当前为授权只读视角，可检索与阅读原文。</div>' : ""}`;
+    const help = `<details class="history-help"><summary>阅读说明</summary><div class="history-help-body"><p>支持在「按业务项目」与「按工作区文件夹」两种视角间切换：业务项目视图将同一平台分散在不同目录、别名和早期快照的会话聚合呈现，且不修改底层原始物理目录记录。</p><p>有明确时区的时间统一显示北京时间（UTC+8）；来源时区未注明时保留原值。入库时间不代表原对话发生时间。</p>${prod ? "<p>当前读取所选用户历史库；设备库切换未接入。完整归档覆盖和检索分项评分需另行核验。</p>" : ""}</div></details>`;
+    const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
+    const histTitle = prod ? (foreign ? ("历史会话 · " + esc(E.currentLibraryLabel())) : "历史会话") : "历史会话 · 离线演示";
+    const readonlyNote = foreign
+      ? `<div class="history-readonly">当前正在只读查看 ${esc(E.currentLibraryLabel())} (${esc(s.libraryCtx)}) 的独立历史库，下方全部项目与会话均来自该成员设备上传。</div>`
+      : (!w ? '<div class="history-readonly">当前为授权只读视角，可检索与阅读原文。</div>' : "");
+    const header = `<div class="history-heading"><h1>${histTitle}</h1><div class="subtabs" role="group" aria-label="历史页面"><button type="button" class="subtab ${s.histSubtab === "browse" ? "active" : ""}" aria-pressed="${s.histSubtab === "browse"}" data-act="hist-subtab" data-sub="browse">项目与会话检索</button><button type="button" class="subtab ${s.histSubtab === "attribution" ? "active" : ""}" aria-pressed="${s.histSubtab === "attribution"}" data-act="hist-subtab" data-sub="attribution">项目归属编排</button><button type="button" class="subtab ${s.histSubtab === "capture" ? "active" : ""}" aria-pressed="${s.histSubtab === "capture"}" data-act="hist-subtab" data-sub="capture">跨端续接与捕获状态</button></div>${help}</div>${readonlyNote}`;
+
+    if (s.histSubtab === "attribution") {
+      return header + (typeof E.renderAttributionWorkbench === "function" ? E.renderAttributionWorkbench() : '<div class="panel">正在初始化项目归属编排工作台…</div>');
+    }
 
     if (s.histSubtab === "capture") {
       return header + `<div class="stage-scroll">` +
@@ -171,12 +183,20 @@
         `<section class="panel"><div class="history-actions"><button type="button" class="btn btn-sm" data-act="open-capture-l3">查看捕获状态说明</button>${E.plannedButton("启动同步或回填")}</div></section></div>`;
     }
 
+    const grpSwitch = `<div class="hist-group-switch" role="group" aria-label="历史分组视角">
+      <button type="button" class="hist-group-btn ${isProjGrp ? "active" : ""}" aria-pressed="${isProjGrp}" data-act="hist-grouping" data-val="project">按业务项目</button>
+      <button type="button" class="hist-group-btn ${!isProjGrp ? "active" : ""}" aria-pressed="${!isProjGrp}" data-act="hist-grouping" data-val="workspace">按工作区文件夹</button>
+    </div>`;
+
     const filters = `<div class="history-filters"><div class="filter-bar">
+      ${grpSwitch}
       ${s.histScope === "projects" && E.renderHistoryProjectPicker ? E.renderHistoryProjectPicker() : `<span class="history-scope-label">${s.histScope === "trash" ? "回收站" : "未归属片段"}</span>`}
       <input type="search" id="hist-q" value="${esc(s.histQuery)}" aria-label="搜索历史会话" placeholder="搜索标题或对话正文…" ${s.histScope === "trash" ? "disabled" : ""}/>
-      ${s.histScope === "projects" ? `<select id="hist-search-range" aria-label="搜索范围"><option value="folder" ${s.histSearchRange !== "all" ? "selected" : ""}>当前文件夹</option><option value="all" ${s.histSearchRange === "all" ? "selected" : ""}>所有文件夹</option></select>` : ""}
+      ${s.histScope === "projects" ? `<select id="hist-search-range" aria-label="搜索范围"><option value="folder" ${s.histSearchRange !== "all" ? "selected" : ""}>当前${unit}</option><option value="all" ${s.histSearchRange === "all" ? "selected" : ""}>所有${unit}</option></select>` : ""}
       ${E.renderHistoryDateFilter ? E.renderHistoryDateFilter() : ""}
-      <div class="cat-pills"><button type="button" class="cat-pill ${s.histScope === "projects" ? "active" : ""}" data-act="hist-scope" data-val="projects"><span>文件夹</span><strong>${activeProjs.length}</strong></button><button type="button" class="cat-pill ${s.histScope === "unassigned" ? "active" : ""}" data-act="hist-scope" data-val="unassigned"><span>未归属片段</span><strong>${unassigned === null ? "—" : unassigned}</strong></button>${w ? `<button type="button" class="cat-pill ${s.histScope === "trash" ? "active" : ""}" data-act="hist-scope" data-val="trash"><span>回收站</span><strong>${projects.filter(function (p) { return p.deleted; }).length}</strong></button>` : ""}</div>
+      ${isProjGrp ? `<button type="button" class="cat-pill ${s.histIncludeChildren ? "active" : ""}" aria-pressed="${!!s.histIncludeChildren}" data-act="hist-toggle-children" title="展开并合并下属子业务任务包的会话"><span>含子项目</span></button>` : ""}
+      ${w ? `<button type="button" class="btn btn-sm" data-act="open-attribution-workbench">项目归属编排</button>` : ""}
+      <div class="cat-pills"><button type="button" class="cat-pill ${s.histScope === "projects" ? "active" : ""}" data-act="hist-scope" data-val="projects"><span>${unit}</span><strong>${activeProjs.length}</strong></button><button type="button" class="cat-pill ${s.histScope === "unassigned" ? "active" : ""}" data-act="hist-scope" data-val="unassigned"><span>未归属片段</span><strong>${unassigned === null ? "—" : unassigned}</strong></button>${w ? `<button type="button" class="cat-pill ${s.histScope === "trash" ? "active" : ""}" data-act="hist-scope" data-val="trash"><span>回收站</span><strong>${projects.filter(function (p) { return p.deleted; }).length}</strong></button>` : ""}</div>
     </div></div>`;
 
     if (s.histScope === "trash") {
@@ -193,21 +213,26 @@
         if (!sideQ.trim()) return true;
         return (String(p.title || "") + " " + String(p.workspacePath || "")).toLowerCase().indexOf(sideQ.trim().toLowerCase()) >= 0;
       });
-    const projCol = `<aside class="history-proj-panel" aria-label="文件夹切换栏">
+    const projCol = `<aside class="history-proj-panel" aria-label="${unit}切换栏">
       <div class="history-proj-head">
-        <input type="search" id="hist-side-proj-q" value="${esc(sideQ)}" placeholder="筛文件夹 (${activeProjs.length})…" aria-label="筛选文件夹列表" />
+        <input type="search" id="hist-side-proj-q" value="${esc(sideQ)}" placeholder="筛${unit} (${activeProjs.length})…" aria-label="筛选${unit}列表" />
       </div>
       <div id="history-proj-scroll" class="history-proj-scroll">
         ${sideProjs.map(function (p) {
           const isAct = s.histScope === "projects" && s.selectedProjectKey === p.key;
           const cntTxt = s.histDateFrom || s.histDateTo
             ? "匹配 " + esc(p.matchedBlocks ?? 0) + " / " + esc(p.blocks ?? "未知")
-            : esc(p.blocks ?? "未知") + " 个会话";
-          return `<button type="button" class="hist-proj-card ${isAct ? "active" : ""}" data-act="hist-pick-proj" data-key="${esc(p.key)}" title="${esc(p.workspacePath || p.title)}">
+            : esc(p.blocks ?? "未知") + " 会话";
+          const memTxt = isProjGrp && p.memoryCount > 0 ? " · " + esc(p.memoryCount) + " 记忆" : "";
+          const originBadge = isProjGrp && (p.originFolders || []).length > 1
+            ? `<div class="hist-proj-origin">聚合自 ${p.originFolders.length} 处来源${p.parentProject ? " · 子项目" : ""}</div>`
+            : (isProjGrp && p.parentProject ? `<div class="hist-proj-origin">子项目 · ${esc(p.parentProject)}</div>` : "");
+          return `<button type="button" class="hist-proj-card ${isAct ? "active" : ""}" data-act="hist-pick-proj" data-key="${esc(p.key)}" title="${esc(p.workspacePath || (p.originFolders || []).join(" · ") || p.title)}">
             <div class="hist-proj-title">${esc(p.title)}</div>
-            <div class="hist-proj-meta"><span class="mono">${cntTxt}</span>${p.lastAt ? `<span>·</span><span class="mono">${esc(p.lastAt.slice(5, 16))}</span>` : ""}</div>
+            <div class="hist-proj-meta"><span class="mono">${cntTxt}${memTxt}</span>${p.lastAt ? `<span>·</span><span class="mono">${esc(p.lastAt.slice(5, 16))}</span>` : ""}</div>
+            ${originBadge}
           </button>`;
-        }).join("") || `<div class="muted" style="padding:14px 8px;font-size:12.4px;text-align:center">没有匹配的文件夹</div>`}
+        }).join("") || `<div class="muted" style="padding:14px 8px;font-size:12.4px;text-align:center">没有匹配的${unit}</div>`}
         ${!sideQ.trim() ? `<button type="button" class="hist-proj-card ${s.histScope === "unassigned" ? "active" : ""}" data-act="hist-pick-unassigned">
           <div class="hist-proj-title">未归属片段</div>
           <div class="hist-proj-meta"><span class="mono">${unassigned === null ? "—" : unassigned + " 个会话"}</span></div>
@@ -215,11 +240,30 @@
       </div>
     </aside>`;
 
+    let provStrip = "";
+    if (isProjGrp && selected && s.histScope === "projects" && (!q || s.histSearchRange !== "all")) {
+      const chips = [];
+      if ((selected.boundWorkspaces || []).length) chips.push("绑定目录：" + selected.boundWorkspaces.map(function (bw) { return bw.name; }).join("、"));
+      if ((selected.aliases || []).length) chips.push("合并别名：" + selected.aliases.join("、"));
+      if ((selected.childProjects || []).length) chips.push("子项目：" + selected.childProjects.join("、") + (s.histIncludeChildren ? "（已展开）" : "（未展开）"));
+      if ((selected.originFolders || []).length > 1) chips.push("来源：" + selected.originFolders.join(" · "));
+      if (selected.memoryCount > 0) chips.push("演进记忆：" + selected.memoryCount + " 条");
+      if (chips.length) provStrip = `<div class="hist-provenance-bar">${chips.map(function (c) { return `<span class="hist-prov-chip">${esc(c)}</span>`; }).join("")}</div>`;
+    }
+
+    const headActions = (selected && w && s.histScope === "projects" && (!q || s.histSearchRange !== "all"))
+      ? `<div class="hist-list-actions">${!isProjGrp ? `<button type="button" class="btn btn-ghost btn-sm" data-act="open-bind-workspace" data-key="${esc(selected.key)}">归属到项目</button>` : ""}<button type="button" class="btn btn-ghost btn-sm" data-act="toggle-proj-del" data-key="${esc(selected.key)}" aria-label="管理${unit} ${esc(selected.title)}">管理${unit}</button></div>`
+      : "";
+
     // Column 2: Sessions List (.list-panel & #history-list-scroll.list-scroll preserved for all tests)
-    const list = `<div class="list-panel"><div class="list-head"><strong>会话 (${blocks.length})</strong>${selected && w && s.histScope === "projects" && (!q || s.histSearchRange !== "all") ? `<button type="button" class="btn btn-ghost btn-sm" data-act="toggle-proj-del" data-key="${esc(selected.key)}" aria-label="管理文件夹 ${esc(selected.title)}">管理文件夹</button>` : ""}</div><div id="history-list-scroll" class="list-scroll">
+    const list = `<div class="list-panel"><div class="list-head"><strong>会话 (${blocks.length})</strong>${headActions}</div>${provStrip}<div id="history-list-scroll" class="list-scroll">
       ${blocks.map(function (b) {
-        return `<button type="button" class="list-entry ${block?.id === b.id ? "active" : ""}" data-act="select-block" data-id="${esc(b.id)}"><div class="list-entry-title">${title(b)}</div><div class="list-entry-meta">${b.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${b.turns == null ? "轮次未记录" : esc(b.turns) + " 轮对话"}</span><span>${b.timeBasis === "archive_fallback" ? "入库：" : ""}${esc(E.formatHistoryTime(b.lastAt))}</span></div>${q && s.histSearchRange === "all" ? `<span class="muted">${esc(projects.find(function (p) { return p.key === b.project; })?.title || "未归属")}</span>` : ""}</button>`;
-      }).join("") || '<p class="history-empty">' + (s.histDateLoading ? "正在按日期读取会话…" : "没有找到匹配的会话，可调整日期、搜索词或文件夹。") + "</p>"}
+        const originTag = isProjGrp && b.originWorkspaceName
+          ? `<span class="hist-origin-pill" title="${esc(b.originWorkspacePath || b.originWorkspaceName)}">来自: ${esc(b.originWorkspaceName)}</span>` : "";
+        const childTag = isProjGrp && b.viaChildProject
+          ? `<span class="hist-child-pill">子项目: ${esc(b.viaChildDisplayName || b.viaChildProject)}</span>` : "";
+        return `<button type="button" class="list-entry ${block?.id === b.id ? "active" : ""}" data-act="select-block" data-id="${esc(b.id)}"><div class="list-entry-title">${title(b)}</div><div class="list-entry-meta">${b.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${b.turns == null ? "轮次未记录" : esc(b.turns) + " 轮对话"}</span><span>${b.timeBasis === "archive_fallback" ? "入库：" : ""}${esc(E.formatHistoryTime(b.lastAt))}</span></div>${originTag || childTag ? `<div class="hist-entry-tags">${originTag}${childTag}</div>` : ""}${q && s.histSearchRange === "all" ? `<span class="muted">${esc(projects.find(function (p) { return p.key === b.project; })?.title || "未归属")}</span>` : ""}</button>`;
+      }).join("") || '<p class="history-empty">' + (s.histDateLoading ? "正在按日期读取会话…" : `没有找到匹配的会话，可调整日期、搜索词或${unit}。`) + "</p>"}
     </div></div>`;
 
     // Column 3: Conversational Transcript Reader (100% preserving commit 5298599 images, titles & fork lineage)
@@ -227,8 +271,10 @@
     if (block) {
       const messages = E.historyMessages(block), count = messages.length;
       const heading = title(block);
+      const rawVersions = prod && w && s.ownerId === s.libraryCtx
+        ? '<details class="history-branches" data-raw-block="'+esc(block.id)+'" data-raw-owner="'+esc(s.ownerId)+'"><summary>导出原始记录</summary><div aria-live="polite"></div></details>' : '';
       reader = `<div class="history-reader-head"><h2 class="prose-lead" title="${heading}">${heading}</h2><div class="history-reader-meta">${block.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${block.messageCount == null ? "消息数未记录" : esc(block.messageCount) + " 条消息"}</span><span>${block.timeBasis === "archive_fallback" ? "入库时间：" : "最近记录："}${esc(E.formatHistoryTime(block.lastAt))}</span>${E.renderHistoryRelations(block)}<button type="button" class="btn btn-ghost btn-sm" data-act="history-source-info" data-id="${esc(block.id)}">来源与记录信息</button></div></div>
-      <div id="history-reader-scroll" class="history-reader-scroll" data-block-id="${esc(block.id)}"><div class="chat-feed">
+      ${rawVersions}<div id="history-reader-scroll" class="history-reader-scroll" data-block-id="${esc(block.id)}"><div class="chat-feed">
       ${messages.map(function (m, i) {
         const role = m.role === "assistant" ? "助手" : m.role === "user" ? "用户" : m.role || "消息";
         const roleCls = m.role === "assistant" ? "assistant" : m.role === "user" ? "user" : "";
@@ -237,6 +283,77 @@
       }).join("") || (block.threadKind === "fork" && block._turnsLoaded && !block._turnsError ? '<p class="history-empty">此分支还没有独立消息。</p>' : "")}
       </div><div class="history-pagination" role="status"><span>已显示 ${count}${block.messageCount == null ? "" : " / " + esc(block.messageCount)} 条消息${block._hasMore === false ? " · 已到末尾" : ""}</span>${block._turnsError ? `<span class="history-load-error">${esc(block._turnsError)}</span>` : ""}${block._hasMore || !block._turnsLoaded ? `<button type="button" class="btn btn-sm" data-act="history-load-more" data-id="${esc(block.id)}" ${block._turnsLoading ? "disabled" : ""}>${block._turnsLoading ? "正在加载…" : block._turnsError ? "重试加载" : count ? "加载更多消息" : "加载消息"}</button>` : ""}</div></div>`;
     }
-    return header + filters + `<div class="split-workspace history-split history-3col">${projCol}${list}<section id="history-reader-panel" class="detail-panel history-reader" aria-label="历史会话原文阅读器">${reader}</section></div>`;
+    const showProjModeBar = isProjGrp && selected && s.histScope === "projects";
+    const memMode = showProjModeBar && s.histProjectMode === "memories";
+    const projModeBar = showProjModeBar
+      ? `<div class="hist-proj-mode-bar">
+          <div class="hist-proj-mode-left">
+            <div class="attr-seg" role="group" aria-label="项目内容视角">
+              <button type="button" class="attr-seg-btn ${!memMode ? "active" : ""}" data-act="hist-proj-mode" data-val="sessions">💬 会话原文 <span class="attr-seg-num">${blocks.length}</span></button>
+              <button type="button" class="attr-seg-btn ${memMode ? "active" : ""}" data-act="hist-proj-mode" data-val="memories">🧭 演进记忆时间线 <span class="attr-seg-num">${esc(selected.memoryCount || 0)}</span></button>
+            </div>
+            <span class="muted" style="font-size:12px">${esc(selected.title)}</span>
+          </div>
+          <div class="hist-proj-mode-right">
+            ${w ? `<button type="button" class="btn btn-ghost btn-sm" data-act="open-scattered-scan" data-key="${esc(selected.key)}">🔍 扫描散落会话</button>` : ""}
+          </div>
+        </div>`
+      : "";
+    if (memMode && typeof E.renderProjectMemoryTimeline === "function") {
+      return header + filters + projModeBar + `<div class="split-workspace history-split history-3col">${projCol}${E.renderProjectMemoryTimeline(selected)}</div>`;
+    }
+    return header + filters + projModeBar + `<div class="split-workspace history-split history-3col">${projCol}${list}<section id="history-reader-panel" class="detail-panel history-reader" aria-label="历史会话原文阅读器">${reader}</section></div>`;
   };
+  async function loadVersions(panel, before) {
+    if (panel.dataset.loading === '1') return;
+    const content = panel.querySelector('div');
+    panel.dataset.loading = '1';
+    const page = new URLSearchParams({block_id:panel.dataset.rawBlock, owner_id:panel.dataset.rawOwner, versions:'1'});
+    if (before) page.set('before', before);
+    const status = root.document.createElement('p');
+    status.textContent = '正在读取版本…';
+    content.append(status);
+    try {
+      const response = await root.fetch('/api/console-v2/history/raw?' + page, {credentials:'same-origin',cache:'no-store'});
+      if (!response.ok) throw new Error('version request failed');
+      const data = await response.json();
+      if (!data.ok || !Array.isArray(data.versions)) throw new Error('invalid version list');
+      if (!panel.isConnected) return;
+      status.remove();
+      content.querySelector('button')?.remove();
+      for (const version of data.versions) {
+        const link = root.document.createElement('a');
+        const params = new URLSearchParams({block_id:panel.dataset.rawBlock,owner_id:panel.dataset.rawOwner,archive_id:String(version.archive_id)});
+        link.href = '/api/console-v2/history/raw?' + params;
+        link.download = 'archive-' + version.archive_id + '.jsonl';
+        const time = E.formatHistoryTime(version.created_at);
+        link.textContent = (version.source_order ? '版本 ' + version.source_order : '归档 ' + version.archive_id) + ' · ' + time;
+        const row = root.document.createElement('p');
+        row.append(link);
+        content.append(row);
+      }
+      if (!data.versions.length && !before) content.textContent = '没有可导出的归档版本。';
+      if (data.before) {
+        const more = root.document.createElement('button');
+        more.type = 'button';
+        more.className = 'btn btn-sm';
+        more.textContent = '较早版本';
+        more.addEventListener('click', () => loadVersions(panel, String(data.before)));
+        content.append(more);
+      }
+      panel.dataset.loaded = '1';
+    } catch (_) {
+      status.textContent = '读取失败。收起并重新打开可重试。';
+      if (!before) panel.dataset.loaded = '';
+    } finally {
+      panel.dataset.loading = '';
+    }
+  }
+  root.document?.addEventListener('toggle', event => {
+    const panel = event.target;
+    if (panel.matches?.('details[data-raw-block]') && panel.open && !panel.dataset.loaded) {
+      panel.querySelector('div').replaceChildren();
+      loadVersions(panel);
+    }
+  }, true);
 })(typeof window !== "undefined" ? window : globalThis);

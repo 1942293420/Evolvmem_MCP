@@ -51,6 +51,7 @@ evolvmem = [
     "pg_business_core/sql/*.sql",
     "pg_vector_port/sql/*.sql",
     "web_static/*.html",
+    "web_static/company-login-cover.webp",
     "web_static/*.css",
     "web_static/*.js",
     "web_static/redesign/*.html",

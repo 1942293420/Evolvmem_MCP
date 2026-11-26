@@ -23,7 +23,7 @@ from evolvmem.product_policy import load_policy
 from evolvmem.request_health import request_health_scope, background_read_scope, BackgroundReadDenied
 from evolvmem.request_trace import traced_tool, traced_rpc, timed_lock, stage, failure
 
-PROTOCOLS = ('2025-11-25', '2025-03-26')
+PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 SEARCH = frozenset({'memory_search', 'context_search', 'experience_recall'})
 PUBLIC_TOOLS = frozenset({'memory_publish', 'memory_update_public', 'memory_unpublish'})
 CONTINUITY_TOOLS = frozenset({'continuity_begin', 'continuity_find', 'continuity_resume',
@@ -515,7 +515,8 @@ class LanTools:
                 from evolvmem.task_history_processing import process_history
                 return process_history(capture, args, request_id, authenticated_user=user, owner=owner)
             action = {'session_archive_upload': capture.upload, 'session_archive_status': capture.status,
-                      'session_archive_retry': capture.retry, 'session_archive_assign': capture.assign}[name]
+                      'session_archive_retry': capture.retry, 'session_archive_assign': capture.assign,
+                      'session_archive_title_sync': capture.sync_titles}[name]
             if name in ('session_archive_retry', 'session_archive_assign'):
                 return self.sharing.execute_once(user, name, request_id, args, lambda: action(args))
             return action(args)

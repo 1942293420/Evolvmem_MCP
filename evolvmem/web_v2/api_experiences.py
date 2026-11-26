@@ -28,6 +28,7 @@ from evolvmem.web_v2.common import (
     jval,
     open_exp_pg,
     parse_iso_dt,
+    can_inspect_owner_ops,
     resolve_actor_and_library,
 )
 
@@ -114,11 +115,12 @@ def _note_counts(conn, owner_id: str, *, is_owner: bool) -> tuple[dict[str, int]
 def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     target = params.get('owner_id')
     inspect = str(params.get('inspect') or '') == '1'
-    _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
+    actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
         console, session, target, need_experience=True, inspect=inspect,
     )
+    can_ops = can_inspect_owner_ops(actor, is_owner, _lib, inspect=inspect)
     raw_status = str(params.get('status') or 'active').strip().lower()
-    if not is_owner:
+    if not can_ops:
         if raw_status not in ('active', ''):
             raise V2ApiError('peer_status_forbidden', 403)
         raw_status = 'active'
@@ -134,7 +136,7 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
 
     clauses = ['owner_id = %s']
     args: list[Any] = [owner_id]
-    if not is_owner:
+    if not can_ops:
         clauses.append("deleted_at IS NULL AND status = 'active'")
     elif raw_status == 'retired':
         clauses.append("status = 'retired'")
@@ -154,7 +156,7 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
         args.append(origin)
 
     where_sql = ' AND '.join(clauses)
-    role = 'coordinator' if is_owner else 'reader'
+    role = 'coordinator' if can_ops else 'reader'
     with open_exp_pg(role=role) as (_settings, conn):
         searched = None
         if query:
@@ -189,13 +191,14 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
             ).fetchall()
             total = int(total_row[0]) if total_row else 0
             items = [_format_note_row(r) for r in rows]
-        status_counts, cat_counts = _note_counts(conn, owner_id, is_owner=is_owner)
-        funnel = query_interception_funnel(conn, owner_id=owner_id) if is_owner else None
+        status_counts, cat_counts = _note_counts(conn, owner_id, is_owner=can_ops)
+        funnel = query_interception_funnel(conn, owner_id=owner_id) if can_ops else None
 
     return {
         'ok': True,
         'owner_id': owner_id,
         'is_owner': is_owner,
+        'can_inspect_owner_ops': can_ops,
         'total': total,
         'status_counts': status_counts,
         'category_counts': cat_counts,
@@ -249,11 +252,12 @@ def list_delivery_records(console: Any, session: Any, params: dict[str, Any]) ->
 def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[str, Any]) -> dict[str, Any]:
     target = params.get('owner_id')
     inspect = str(params.get('inspect') or '') == '1'
-    _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
+    actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
         console, session, target, need_experience=True, inspect=inspect,
     )
-    role = 'coordinator' if is_owner else 'reader'
-    extra_filter = " AND status = 'active' AND deleted_at IS NULL" if not is_owner else ''
+    can_ops = can_inspect_owner_ops(actor, is_owner, _lib, inspect=inspect)
+    role = 'coordinator' if can_ops else 'reader'
+    extra_filter = " AND status = 'active' AND deleted_at IS NULL" if not can_ops else ''
     with open_exp_pg(role=role) as (_settings, conn):
         row = conn.execute(
             f"""
@@ -288,9 +292,10 @@ def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[
             }
             for r in rel_rows
         ]
-        if not is_owner:
+        if not can_ops:
             return {
-                'ok': True, 'owner_id': owner_id, 'is_owner': False,
+                'ok': True, 'owner_id': owner_id, 'is_owner': is_owner,
+                'can_inspect_owner_ops': False,
                 'note': note, 'relations': relations,
                 'events': [], 'trials': [], 'gate_chain': None,
             }
@@ -342,7 +347,8 @@ def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[
         )
 
     return {
-        'ok': True, 'owner_id': owner_id, 'is_owner': True,
+        'ok': True, 'owner_id': owner_id, 'is_owner': is_owner,
+        'can_inspect_owner_ops': can_ops,
         'note': note, 'relations': relations,
         'events': events, 'trials': trials, 'gate_chain': gate_chain,
     }

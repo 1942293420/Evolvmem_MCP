@@ -69,6 +69,13 @@
     if(!state.me)return;
     state.routedURL=location.href;
     let parts=location.hash.replace(/^#\/?/,'').split('/'),tab=parts[0]||'libraries';
+    if(location.hash==='#review-inbox'){
+      ++state.ticket;
+      state.expView=null;
+      window.EvolvMemNebula?.unmount();
+      $('library-context').hidden=true;
+      return;
+    }
     if(!['history','experiences','libraries','sync','evolution','skills','users','principles'].includes(tab)){history.replaceState(null,'',`${location.pathname}${location.search}#libraries`);tab='libraries';}
     const ticket=++state.ticket;
     if(tab!=='libraries')window.EvolvMemNebula?.unmount();
@@ -764,8 +771,11 @@
     event.preventDefault();
     $('workspace').focus();
   };
-  function onLocationChange(){
-    if(location.href!==state.routedURL)route();
+  function onLocationChange(event){
+    if(location.href!==state.routedURL){route();return;}
+    // A same-document navigation can emit both popstate and hashchange.
+    // The review inbox has already handled the first event for this URL.
+    if(location.hash==='#review-inbox')event.stopImmediatePropagation();
   }
   window.addEventListener('hashchange',onLocationChange);
   window.addEventListener('popstate',onLocationChange);

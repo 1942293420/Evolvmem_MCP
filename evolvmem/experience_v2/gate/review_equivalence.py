@@ -62,23 +62,13 @@ def certify(conn, uid, owner, fields, nearby, *, track, session, proposer, model
     for peer,key,*other in sorted(peers,key=lambda row:(-candidates[row[0]],row[0] not in historical,row[0])):
         if key == current_key:
             return None
-        if fields[4]!=other[4] or fields[5]!=other[5]:
+        if fields[4] != other[4]:
             continue
-        a,b=fields[3] or {},other[3] or {}
-        if any(a[k]!=b[k] for k in a.keys() & b.keys()):
+        a = fields[3] if isinstance(fields[3], dict) else {}
+        b = other[3] if isinstance(other[3], dict) else {}
+        if any(str(a[k]).strip() != str(b[k]).strip() for k in (a.keys() & b.keys()) - {'scope', 'applies', 'trigger'}):
             continue
-        if (a.keys() ^ b.keys()) - {'scope','applies','trigger'}:
-            continue
-        texts = [' '.join(row[:3]) for row in (fields,other)]
-        def scope_repeated(key, value):
-            if key in ('scope','applies'):
-                return value in ('global','全局','全局要求')
-            if not isinstance(value,str):
-                return False
-            parts = [s for s in re.split(r'[/、,，或和]',value.replace('任务','')) if s]
-            return bool(parts) and all(s in t for s in parts for t in texts)
-        if any(not scope_repeated(k,(a if k in a else b)[k]) for k in a.keys() ^ b.keys()):
-            continue
+        texts = [' '.join(row[:3]) for row in (fields, other)]
         guards = (r'禁止|不得|不应|不可|不能|不允许|切勿|严禁|不要|不关闭|不关',
                   r'除非|例外|除外|except|unless')
         if any(bool(re.search(pattern,texts[0],re.I)) != bool(re.search(pattern,texts[1],re.I)) for pattern in guards):

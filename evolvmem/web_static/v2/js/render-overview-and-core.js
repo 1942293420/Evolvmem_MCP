@@ -19,25 +19,28 @@
 
   E.renderExpSubtabs = function (activeSub) {
     const w = E.canWrite();
+    const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : w;
+    const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
+    const title = foreign ? (esc(E.currentLibraryLabel()) + " · 经验库") : "个人经验库";
     const fTotal = E.state.interceptionFunnel && E.state.interceptionFunnel.total_intercepted != null
       ? E.state.interceptionFunnel.total_intercepted
       : E.state.interceptions.length;
     return `
       <div class="page-head">
         <div class="page-head-left">
-          <h1>个人经验库</h1>
+          <h1>${title}</h1>
           <div class="subtabs" role="tablist">
             <button type="button" class="subtab ${activeSub === "list" ? "active" : ""}" data-act="exp-subtab" data-sub="list">正式经验</button>
-            ${w ? `<button type="button" class="subtab ${activeSub === "interceptions" ? "active" : ""}" data-act="exp-subtab" data-sub="interceptions">未写入拦截 (${fTotal})</button>` : ""}
-            <button type="button" class="subtab ${activeSub === "pipelines" ? "active" : ""}" data-act="exp-subtab" data-sub="pipelines">提取流水线</button>
-            <button type="button" class="subtab ${activeSub === "rollback" ? "active" : ""}" data-act="exp-subtab" data-sub="rollback">按模型回滚</button>
+            ${canOps ? `<button type="button" class="subtab ${activeSub === "interceptions" ? "active" : ""}" data-act="exp-subtab" data-sub="interceptions">未写入拦截 (${fTotal})</button>` : ""}
+            ${canOps ? `<button type="button" class="subtab ${activeSub === "pipelines" ? "active" : ""}" data-act="exp-subtab" data-sub="pipelines">提取流水线</button>` : ""}
+            ${w ? `<button type="button" class="subtab ${activeSub === "rollback" ? "active" : ""}" data-act="exp-subtab" data-sub="rollback">按模型回滚</button>` : ""}
           </div>
         </div>
         <div class="topbar-actions">
           <button type="button" class="btn btn-primary" data-act="open-new-exp" ${w ? "" : "disabled"}>+ 手工新增经验</button>
         </div>
       </div>
-      ${!w ? `<div class="banner banner-warn">当前为他人授权只读视角，仅展示生效中（Active）经验。</div>` : ""}`;
+      ${!w ? `<div class="banner banner-warn">${canOps ? `当前正在只读查看 ${esc(E.currentLibraryLabel())} 的经验库（可筛选全部状态、拦截与提取记录，不可写入）。` : "当前为他人授权只读视角，仅展示生效中（Active）经验。"}</div>` : ""}`;
   };
 
   E.views.overview = function () {
@@ -204,22 +207,73 @@
     </section>`;
   }
 
+  function reviewRevealBanner(p, listLen, trackPendingCount) {
+    const toneClass = p.gateAgreement === true ? " agreed" : p.gateAgreement === false ? " diverged" : "";
+    const agreementBadge = p.gateAgreement === true
+      ? '<span class="badge badge-ok">与 AI 判断一致</span>'
+      : p.gateAgreement === false
+        ? '<span class="badge badge-warn">与 AI 判断分歧</span>'
+        : '<span class="badge">暂无可比 AI 结论</span>';
+    const rawOutcome = E.reviewGates.outcome(p);
+    const humanOutcome = p.decisionState === "merged" && p.op === "add"
+      ? rawOutcome.replace(/ · 已入库$/, " · 已合并到已有经验")
+      : rawOutcome;
+    const aiVerdictText = ({ pass: "建议采纳", reject: "建议不入库", merge: "建议合并到已有经验" })[p.gateVerdict] || "尚无系统建议";
+    const scoreText = p.confidence != null && Number.isFinite(Number(p.confidence))
+      ? "（" + Math.round(Number(p.confidence) * 100) + "%）"
+      : "";
+    const nextLabel = listLen > 0
+      ? "继续审下一条 →" + (typeof trackPendingCount === "number" ? "（剩余 " + trackPendingCount + " 条）" : "")
+      : "完成复盘，返回队列";
+    return `<section class="review-reveal-banner${toneClass}" aria-label="盲审结果已揭晓">
+      <div class="review-reveal-banner-meta">
+        <div class="tag-row">
+          <strong>盲审已揭晓 · 人工与 AI 对照</strong>
+          ${agreementBadge}
+        </div>
+        <p>你的决定：${esc(humanOutcome)}　｜　AI 原先建议：${esc(aiVerdictText + scoreText)}</p>
+      </div>
+      <button type="button" class="btn btn-primary" data-act="next-pending-proposal">${esc(nextLabel)}</button>
+    </section>`;
+  }
+
+  function renderL3Summary(l3Step) {
+    if (!l3Step || !l3Step.detail) return "";
+    const l3Tag = ({
+      pass: ["badge-ok", "通过"],
+      merge: ["badge-warn", "建议合并已有经验"],
+      reject: ["badge-danger", "建议不入库"]
+    })[l3Step.verdict] || ["", l3Step.verdict || "已记录"];
+    return `<div class="callout-box" style="border-left-color:var(--ink-secondary);background:var(--bg-subtle)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
+        <strong style="font-size:12.6px">L3 · 核对与已有经验的关系${l3Step.judge_model ? "（" + esc(l3Step.judge_model) + "）" : ""}</strong>
+        <span class="badge ${l3Tag[0]}">${esc(l3Tag[1])}</span>
+      </div>
+      <div>${esc(l3Step.detail)}</div>
+    </div>`;
+  }
+
   E.views["review-inbox"] = function () {
     const s = E.state;
     const w = E.canWrite();
-    if (E.isProduction() && !w) return `
-      <div class="page-head"><div class="page-head-left"><h1>双轨经验审阅箱</h1></div></div>
+    const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : w;
+    const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
+    const title = foreign ? (esc(E.currentLibraryLabel()) + " · 双轨经验审阅箱") : "双轨经验审阅箱";
+    if (E.isProduction() && !canOps) return `
+      <div class="page-head"><div class="page-head-left"><h1>${title}</h1></div></div>
       <section class="panel"><h2>当前为授权只读视角</h2>
-        <p>审阅队列只在本人库开放。请使用顶栏知识库选择器切回本人库查看审阅队列。</p></section>`;
+        <p>审阅队列仅对库本人或获授权管理员开放。请使用顶栏知识库选择器切回本人库。</p></section>`;
     const list = s.proposals.filter(function (p) { return p.track === s.inboxTrack; });
-    const sel = list.find(function (p) { return p.uid === s.selectedProposalUid; }) || list[0] || null;
-    if (sel) s.selectedProposalUid = sel.uid;
+    const history = s.inboxView === "reviewed";
+    const activeReveal = !history && s.revealedProposal && s.revealedProposal.track === s.inboxTrack ? s.revealedProposal : null;
+    const sel = activeReveal || list.find(function (p) { return p.uid === s.selectedProposalUid; }) || list[0] || null;
+    if (sel && !activeReveal) s.selectedProposalUid = sel.uid;
+    const isRevealed = !!(sel && activeReveal && sel.uid === activeReveal.uid);
 
     const production = E.isProduction();
     const trackCount = track => production ? (s.liveMetrics?.["pending_" + track] ?? "—")
       : s.proposals.filter(p => p.track === track && p.status === "pending").length;
     const livePending = trackCount("live"), backPending = trackCount("backfill");
-    const history = s.inboxView === "reviewed";
     const ta = s.trackAgreement || {};
     const curStats = ta[s.inboxTrack] || s.reviewStats;
     const agreedNum = curStats.agreed_total != null ? curStats.agreed_total : curStats.agreed;
@@ -227,13 +281,27 @@
     const rate = evalNum ? ((agreedNum / evalNum) * 100).toFixed(1) + "%" : "暂无可比样本";
     const hideGate = sel && s.shadowMode && sel.status === "pending";
     const blindTest = sel && !hideGate && E.reviewGates.lastStep(sel.gateChain, function (d) { return d.layer === "L2a" || d.layer === "L2b"; });
+    const l3Step = sel && !hideGate && E.reviewGates.lastStep(sel.gateChain, function (d) { return d.layer === "L3"; });
+    const l2ComparisonHtml = blindTest && E.renderL2BlindComparison ? E.renderL2BlindComparison({
+      chain: sel.gateChain,
+      finalLayer: blindTest.layer,
+      isRejected: blindTest.verdict === "reject",
+      reasonCode: blindTest.reason_code,
+      problem: sel.problem,
+      solution: sel.solution,
+      reusable: sel.reusable,
+      misbelief: sel.misbelief,
+      scope: sel.scope,
+      proposerModel: sel.model,
+      fallbackDetail: ""
+    }) : "";
     const isEdit = sel && s.editingUid === sel.uid;
     const submitting = sel && E.api?.reviewSubmitting?.(sel.uid);
 
     return `
       <div class="page-head">
         <div class="page-head-left">
-          <h1>双轨经验审阅箱</h1>
+          <h1>${title}</h1>
           <div class="subtabs" role="group" aria-label="审阅队列筛选">
             <button type="button" id="review-live" class="subtab ${s.inboxTrack === "live" ? "active" : ""}" aria-pressed="${s.inboxTrack === "live"}" data-act="switch-track" data-track="live">新会话队列 (${livePending})</button>
             <button type="button" id="review-backfill" class="subtab ${s.inboxTrack === "backfill" ? "active" : ""}" aria-pressed="${s.inboxTrack === "backfill"}" data-act="switch-track" data-track="backfill">旧聊天回填 (${backPending})</button>
@@ -247,14 +315,14 @@
           ${production ? `<button type="button" class="btn btn-sm" data-act="inbox-view" data-view="${history ? "actionable" : "reviewed"}">${history ? "返回待审" : "已处理记录"}</button>
             <button type="button" class="btn btn-sm" data-act="goto-tab" data-route="experiences" data-sub="interceptions">门控拦截</button>` : ""}
           <label class="badge" style="cursor:pointer;padding:5px 10px;font-size:12.6px">
-            <input type="checkbox" id="chk-shadow-mode" ${s.shadowMode ? "checked" : ""} />
+            <input type="checkbox" id="chk-shadow-mode" ${s.shadowMode ? "checked" : ""} ${w ? "" : "disabled"} />
             &nbsp;影子盲审
           </label>
           <span class="badge badge-brand">${s.inboxTrack === "live" ? "新会话" : "旧聊天"}一致率 ${rate}</span>
         </div>
       </div>
 
-      ${!w ? `<div class="banner banner-warn">当前为他人授权只读视角，不可执行通过、修改或驳回操作。</div>` : ""}
+      ${!w ? `<div class="banner banner-warn">当前正在只读查看 ${esc(E.currentLibraryLabel())} 的审阅队列，不可替对方提交通过、修改或驳回操作。</div>` : ""}
 
       <div class="split-workspace">
         <div class="list-panel">
@@ -266,9 +334,21 @@
             </span>` : ""}
           </div>
           <div id="split-list-scroll" class="list-scroll">
-            ${list.length === 0 ? `<div style="padding:28px" class="muted">当前队列暂无条目。</div>` : list.map(function (p) {
+            ${activeReveal ? `<div class="list-entry review-item active review-item-revealed">
+              <div class="review-item-open" aria-current="true">
+                <span class="list-entry-meta">
+                  <span style="display:flex;align-items:center;gap:6px">
+                    ${E.catBadge(activeReveal.category)}
+                    <span class="badge ${activeReveal.status === "rejected" ? "badge-danger" : "badge-ok"}">${activeReveal.status === "rejected" ? "刚提交 · 已驳回" : "刚提交 · 已采纳"}</span>
+                  </span>
+                  <span>${esc(E.KIND_ZH[activeReveal.kind] || activeReveal.kind)}</span>
+                </span>
+                <span class="list-entry-title">${esc(activeReveal.problem)}</span>
+              </div>
+            </div>` : ""}
+            ${list.length === 0 ? `<div style="padding:${activeReveal ? "18px 14px" : "28px"}" class="muted">${activeReveal ? "本队列其余待审已清空。" : "当前队列暂无条目。"}</div>` : list.map(function (p) {
               const checked = s.selectedProposalUids.indexOf(p.uid) >= 0;
-              const isAct = sel && p.uid === sel.uid;
+              const isAct = !isRevealed && sel && p.uid === sel.uid;
               const stTag = p.status === "closed" ? '<span class="badge">已处理</span>' : p.status === "approved" ? '<span class="badge badge-ok">已采纳</span>'
                 : p.status === "rejected" ? '<span class="badge badge-danger">已驳回</span>'
                 : '<span class="badge badge-warn">待审阅</span>';
@@ -291,7 +371,8 @@
         </div>
 
         <section id="split-detail-panel" class="detail-panel" aria-label="审阅详情阅读区">
-          ${!sel ? `<p class="muted">请从左侧队列选择一条提议查看详情。</p>` : `
+          ${!sel ? `<p class="muted">${list.length === 0 && foreign ? "当前成员（" + esc(E.currentLibraryLabel()) + "）在该轨道下暂无待审经验提议。" : "请从左侧队列选择一条提议查看详情。"}</p>` : `
+            ${isRevealed ? reviewRevealBanner(sel, list.length, trackCount(s.inboxTrack)) : ""}
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
               <div class="tag-row">
                 ${E.catBadge(sel.category)}
@@ -303,6 +384,8 @@
 
             ${reviewSources(sel)}
             ${E.reviewGates.recommendation(sel, hideGate, true)}
+            ${isRevealed ? l2ComparisonHtml : ""}
+            ${isRevealed ? renderL3Summary(l3Step) : ""}
             ${E.isProduction() ? '<div id="review-guidance-' + esc(sel.uid) + '">' + E.reviewGates.guidance(sel) + "</div>" : ""}
             ${sel.review ? "<p><strong>你的审核理由</strong>　" + esc([sel.review.user_reason && E.reviewGates.reasonName(sel.review.user_reason), sel.review.note].filter(Boolean).join(" · ") || "当时没有填写") + "</p>" : ""}
 
@@ -331,19 +414,7 @@
               </div>
               ${sel.misbelief ? `<div class="prose-section"><h3>常见认知误区</h3><p class="prose-body secondary">${esc(sel.misbelief)}</p></div>` : ""}
               <div class="tag-row"><span class="muted" style="font-size:12.6px">适用范围：</span>${E.scopeTags(sel.scope)}</div>
-              ${blindTest && E.renderL2BlindComparison ? E.renderL2BlindComparison({
-                chain: sel.gateChain,
-                finalLayer: blindTest.layer,
-                isRejected: blindTest.verdict === "reject",
-                reasonCode: blindTest.reason_code,
-                problem: sel.problem,
-                solution: sel.solution,
-                reusable: sel.reusable,
-                misbelief: sel.misbelief,
-                scope: sel.scope,
-                proposerModel: sel.model,
-                fallbackDetail: ""
-              }) : ""}
+              ${!isRevealed ? l2ComparisonHtml : ""}
             `}
 
             ${sel.status === "pending" && !isEdit ? `
@@ -371,6 +442,7 @@
 
             <div class="l3-bar">
               <button type="button" class="btn btn-sm" data-act="open-evidence" data-uid="${esc(sel.uid)}">查看原始对话证据</button>
+              ${isRevealed ? `<button type="button" class="btn btn-primary" data-act="next-pending-proposal">${list.length > 0 ? "继续审下一条 →" : "完成复盘，返回队列"}</button>` : ""}
             </div>
           `}
         </section>
@@ -421,14 +493,15 @@
         </div>`;
     }
 
+    const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : w;
     const f = s.expFilters;
-    const basePool = (s.expLoading ? [] : s.experiences).filter(function (x) { return w || x.status === "active"; });
+    const basePool = (s.expLoading ? [] : s.experiences).filter(function (x) { return canOps || x.status === "active"; });
     const categories = ["前端经验", "业务经验", "系统环境经验", "数据经验"];
     const counts = s.apiMode === "live" && s.expCategoryCounts
       ? s.expCategoryCounts
       : Object.fromEntries(categories.map(function (category) { return [category, basePool.filter(function (x) { return x.category === category; }).length]; }));
     const catCounts = Object.assign({}, counts, { all: Object.values(counts).reduce(function (sum, n) { return sum + n; }, 0) });
-    const effectiveStatus = w ? f.status : "active";
+    const effectiveStatus = canOps ? f.status : "active";
     const visible = basePool.filter(function (x) {
       if (f.category !== "all" && x.category !== f.category) return false;
       if (f.origin !== "all" && x.origin !== f.origin) return false;
@@ -466,9 +539,9 @@
             <option value="backfill" ${f.origin === "backfill" ? "selected" : ""}>旧聊天回填</option>
             <option value="agent" ${f.origin === "agent" ? "selected" : ""}>Agent 提议</option>
           </select>
-          <select id="exp-f-status" aria-label="状态筛选" ${w ? "" : "disabled"}>
+          <select id="exp-f-status" aria-label="状态筛选" ${canOps ? "" : "disabled"}>
             <option value="active" ${effectiveStatus === "active" ? "selected" : ""}>生效中</option>
-            ${w ? `<option value="probation" ${effectiveStatus === "probation" ? "selected" : ""}>试用观察</option>
+            ${canOps ? `<option value="probation" ${effectiveStatus === "probation" ? "selected" : ""}>试用观察</option>
             <option value="dormant" ${effectiveStatus === "dormant" ? "selected" : ""}>已休眠</option>
             <option value="retired" ${effectiveStatus === "retired" ? "selected" : ""}>已退役</option>
             <option value="all" ${effectiveStatus === "all" ? "selected" : ""}>全部状态</option>` : ""}

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import logging
 import sys
@@ -13,6 +12,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from evolvmem.history_pg.config import HistoryPgBusyError
+from evolvmem.history_pg.archive_native import ArchiveSource as StoredArchive, open_native_archive
+from evolvmem.history_pg.native_projection import OUTCOME, iter_records
 
 from evolvmem.lan_sharing import LanError
 from evolvmem.transcript_formats import CODEX_FORMAT, DSH_FORMAT
@@ -31,34 +32,39 @@ class ArchiveSource:
         dbname = self.capture.config.resolve_user_history_db(recipient)
         with self.capture.pool.connection(dbname, role_kind='reader') as db:
             heads = db.execute("""
-                SELECT a.id,h.device_id,u.source_format,h.sha256,a.payload_path
+                SELECT a.id,h.device_id,u.source_format,h.sha256,a.payload_path,a.payload_sha256,
+                       s.manifest_sha256,s.content_sha256,s.logical_bytes
                 FROM em_runtime.lan_session_heads h
                 JOIN em_runtime.lan_session_uploads u USING (device_id,session_id,sha256)
                 JOIN em_runtime.session_archives a ON a.id=u.archive_id
+                LEFT JOIN em_runtime.session_archive_storage s ON s.archive_id=a.id
                 WHERE h.session_id=%s AND a.state='available'
+                AND NOT EXISTS (SELECT 1 FROM em_runtime.archive_source_exclusions x WHERE x.archive_id=a.id)
                 AND u.received_bytes=u.total_bytes AND COALESCE(u.attribution_reason,'')!='subagent_session'
                 LIMIT 2
                 """, (session,)).fetchall()
         if len(heads) > 1:
             raise ArchiveIssue('ambiguous_archive_device')
-        return heads[0] if heads else None
+        if not heads:
+            return None
+        aid, device, fmt, digest, path, payload_sha, manifest, content, size = heads[0]
+        return aid, device, fmt, digest, (dbname, session, StoredArchive(aid, path, payload_sha, manifest or '', content or '', size))
 
-    def read(self, path):
-        return self.capture._read_existing_archive(path)
+    def open(self, locator, digest):
+        dbname, session, source = locator
+        return open_native_archive(source, namespace=dbname, cas_root=self.capture.config.cas_root,
+                                   session_id=session, expected_native_sha=digest)
 
 
 class ArchiveIssue(ValueError):
     pass
 
 
-def _rows(raw, fmt, session):
-    if fmt not in (CODEX_FORMAT, DSH_FORMAT) or not raw.endswith(b'\n'):
+def _rows(stream, fmt, session):
+    if fmt not in (CODEX_FORMAT, DSH_FORMAT):
         raise ArchiveIssue('unsupported_or_incomplete_archive')
     identified = False
-    for line in io.BytesIO(raw):
-        row = json.loads(line) if line.strip() else None
-        if row is not None and not isinstance(row,dict):
-            raise ArchiveIssue('invalid_archive_record')
+    for _, _, _, row in iter_records(stream, OUTCOME, require_complete=True, keep_blank=True):
         if row is not None and not identified:
             if fmt == CODEX_FORMAT and row.get('type') == 'session_meta':
                 identified = (row.get('payload') or {}).get('id') == session
@@ -107,10 +113,15 @@ def process_one(db, source):
         ref = dict(archive_id=archive, device_id=device, sha256=digest, format=fmt)
         if any(not prior or prior.get('source') != ref or prior.get('rules_version') != RULES_VERSION
                for *_, prior in records):
-            raw = source.read(path)
-            if hashlib.sha256(raw).hexdigest() != digest:
-                raise ArchiveIssue('archive_hash_mismatch')
-            outcomes = attribute(_rows(raw,fmt,session),fmt,exposures)
+            if hasattr(source, 'open'):
+                with source.open(path, digest) as stream:
+                    outcomes = attribute(_rows(stream,fmt,session),fmt,exposures)
+            else:
+                import io
+                raw = source.read(path)
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    raise ArchiveIssue('archive_hash_mismatch')
+                outcomes = attribute(_rows(io.BytesIO(raw),fmt,session),fmt,exposures)
             with db.cursor() as cursor:
                 cursor.executemany("""UPDATE retrieval_impressions SET usage_result=%s
                               WHERE delivery_id=%s AND delivery_state='delivered'""",

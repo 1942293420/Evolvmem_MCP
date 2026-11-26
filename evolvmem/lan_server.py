@@ -83,6 +83,18 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             # Request paths, tokens, bodies and exceptions are never logged.
             pass
 
+        def _record_library_activity(self, identity, *, event, tool='', client_name=''):
+            if not self._library_request or library_host is None:
+                return
+            fn = getattr(library_host, 'record_activity', None)
+            if not callable(fn):
+                return
+            try:
+                peer_ip = self.client_address[0] if self.client_address else ''
+                fn(identity, event=event, tool=tool, client_name=client_name, client_ip=peer_ip)
+            except Exception:
+                pass
+
         def _reply(self, status, payload=None, headers=None):
             guard = getattr(self, '_deadline_guard', None)
             if guard is None:
@@ -120,6 +132,33 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             except (BrokenPipeError, ConnectionResetError):
                 if guard is not None or library_host is not None:
                     raise  # Never acknowledge a broken MCP response as delivered.
+                pass
+
+        def _write_bytes(self, status, content_type, body, headers=None):
+            if getattr(self, '_response_started', False):
+                raise RuntimeError('response_already_started')
+            guard = getattr(self, '_deadline_guard', None)
+            if guard is not None:
+                guard.check()
+            self._response_started = True
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Connection', 'close')
+            self.send_header('Content-Type', content_type)
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.close_connection = True
+            try:
+                if guard is not None:
+                    self.connection.settimeout(guard.remaining_seconds())
+                self.wfile.write(body)
+                if guard is not None:
+                    self.wfile.flush()
+                    guard.check()
+            except (BrokenPipeError, ConnectionResetError):
+                if guard is not None or library_host is not None:
+                    raise
                 pass
 
         def _authenticate(self):
@@ -194,17 +233,17 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             if 'Origin' in self.headers:
                 self._reply(403, {'error': 'origin_forbidden'})
                 return None
-            if self._library_request and self.path not in ('/mcp','/library/mcp'):
+            if self._library_request and self.path not in ('/mcp', '/library/mcp', '/client/windows.zip', '/client/windows/manifest.json'):
                 self._reply(403, {'error': 'library_endpoint_forbidden'})
                 return None
             expected_owner = getattr(runtime, 'owner_user', None) if runtime is not None else None
             if self.path == '/owner/mcp' and not owner_peer_allowed(self.client_address[0], user, owner_user=expected_owner):
                 self._reply(403, {'error': 'owner_forbidden'})
                 return None
-            if self.path not in ('/mcp', '/library/mcp', '/owner/mcp', '/embedding', '/embedding/status', '/rerank'):
+            if self.path not in ('/mcp', '/library/mcp', '/owner/mcp', '/embedding', '/embedding/status', '/rerank', '/client/windows.zip', '/client/windows/manifest.json'):
                 self._reply(404, {'error': 'not_found'})
                 return None
-            version = self.headers.get('MCP-Protocol-Version')
+            version = (self.headers.get('MCP-Protocol-Version') or '').strip() or None
             if version is not None and version not in PROTOCOLS:
                 self._reply(400, {'error': 'unsupported_protocol_version'})
                 return None
@@ -231,6 +270,9 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
         def _post(self):
             user = self._authenticate()
             if user is None:
+                return
+            if self.path in ('/client/windows.zip', '/client/windows/manifest.json'):
+                self._reply(405, {'error': 'method_not_allowed'}, {'Allow': 'GET'})
                 return
             if self.headers.get_content_type() != 'application/json':
                 self._reply(415, {'error': 'unsupported_media_type'})
@@ -315,6 +357,18 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
                         )
                     if not getattr(self, '_response_started', False):
                         raise RuntimeError('library_response_not_published')
+                    req_method = str(request.get('method') or '') if isinstance(request, dict) else ''
+                    req_params = (
+                        request.get('params')
+                        if isinstance(request, dict) and isinstance(request.get('params'), dict)
+                        else {}
+                    )
+                    req_tool = str(req_params.get('name') or '') if req_method == 'tools/call' else ''
+                    init_ci = req_params.get('clientInfo')
+                    init_client = str(init_ci.get('name') or '') if isinstance(init_ci, dict) else ''
+                    c_name = client_hint.get('name') or init_client
+                    ev = f"tools/call:{req_tool}" if req_tool else (req_method or "mcp")
+                    self._record_library_activity(user, event=ev, tool=req_tool, client_name=c_name)
                     return
                 if self.path == '/rerank':
                     from evolvmem.reranking import valid_scores
@@ -380,8 +434,39 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             self._run_request(self._get)
 
         def _get(self):
-            if self._authenticate() is not None:
-                self._reply(405, {'error': 'method_not_allowed'}, {'Allow': 'POST'})
+            user = self._authenticate()
+            if user is None:
+                return
+            if self.command == 'GET' and self.path == '/client/windows/manifest.json':
+                try:
+                    from evolvmem.windows_client_bundle import build_windows_client_manifest
+                    manifest = build_windows_client_manifest()
+                except Exception:
+                    self._reply(503, {'error': 'windows_client_bundle_unavailable'})
+                    return
+                self._reply(200, manifest, {'Cache-Control': 'no-store'})
+                return
+            if self.command == 'GET' and self.path == '/client/windows.zip':
+                try:
+                    from evolvmem.windows_client_bundle import build_windows_client_zip
+                    blob = build_windows_client_zip()
+                except Exception:
+                    self._reply(503, {'error': 'windows_client_bundle_unavailable'})
+                    return
+                self._record_library_activity(user, event='zip_download')
+                self._write_bytes(
+                    200,
+                    'application/zip',
+                    blob,
+                    {
+                        'Cache-Control': 'no-store',
+                        'X-Content-Type-Options': 'nosniff',
+                        'Content-Disposition': 'attachment; filename="evolvmem-windows-client.zip"',
+                    },
+                )
+                return
+            allow = 'GET' if self.path in ('/client/windows.zip', '/client/windows/manifest.json') else 'POST'
+            self._reply(405, {'error': 'method_not_allowed'}, {'Allow': allow})
 
         do_DELETE = do_GET
         do_PUT = do_GET

@@ -8,7 +8,9 @@ from urllib.parse import parse_qs, unquote
 
 from evolvmem.web_v2.api_handbook import handbook_request
 from evolvmem.web_v2.api_history_images import handle_history_image
+from evolvmem.web_v2.api_history_raw import serve_history_raw
 from evolvmem.web_v2.api_pitfall_events import binding_request
+from evolvmem.web_v2.api_team_access import build_windows_client_zip
 
 from evolvmem.web_v2.api_effects import get_effects, post_gate_control
 from evolvmem.web_v2.api_experiences import (
@@ -36,7 +38,7 @@ from evolvmem.web_v2.api_pipeline_history_and_control import (
     handle_history,
     post_control_action,
 )
-from evolvmem.web_v2.common import V2ApiError, parse_bool_flag
+from evolvmem.web_v2.common import V2ApiError, parse_bool_flag, resolve_actor_and_library
 
 _V2_ROOT = (Path(__file__).resolve().parent.parent / 'web_static' / 'v2').resolve()
 _EXP_TRACE_RE = re.compile(r'^/experiences/([^/]+)/trace$')
@@ -49,12 +51,14 @@ _MIME_TYPES = {
 }
 
 
-def _send_bytes(handler: Any, status: int, content_type: str, data: bytes) -> None:
+def _send_bytes(handler: Any, status: int, content_type: str, data: bytes, *, filename: str = '') -> None:
     handler.send_response(status)
     handler.send_header('Content-Type', content_type)
     handler.send_header('Content-Length', str(len(data)))
     handler.send_header('Cache-Control', 'no-store')
     handler.send_header('X-Content-Type-Options', 'nosniff')
+    if filename:
+        handler.send_header('Content-Disposition', f'attachment; filename="{filename}"')
     if content_type.startswith('image/'):
         handler.send_header('Cross-Origin-Resource-Policy', 'same-origin')
     handler.end_headers()
@@ -217,9 +221,19 @@ def handle_web_v2_request(
 
     rel = unquote(path[len('/api/console-v2'):] or '/').rstrip('/') or '/'
     try:
+        if rel == '/history/raw' and handler.command == 'GET':
+            serve_history_raw(handler, ensure_control_plane_ready(), session, params)
+            return True
         if rel == '/history/image' and handler.command == 'GET':
             mime, image = handle_history_image(ensure_control_plane_ready(), session, params)
             _send_bytes(handler, 200, mime, image)
+            return True
+        if rel == '/control/windows-client.zip' and handler.command == 'GET':
+            actor, _oid, _is_own, _lib, _me = resolve_actor_and_library(ensure_control_plane_ready(), session, None)
+            if not actor.get('is_admin'):
+                raise V2ApiError('admin_required', 403)
+            blob = build_windows_client_zip()
+            _send_bytes(handler, 200, 'application/zip', blob, filename='evolvmem-windows-client.zip')
             return True
         status, payload = _dispatch_api(ensure_control_plane_ready(), policy, handler.command, rel, params, session)
         handler._send_json(payload, status)

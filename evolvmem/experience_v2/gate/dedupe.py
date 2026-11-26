@@ -96,6 +96,7 @@ def run_l1_dedupe(
     related = {}
     used = 0
     certified_note = False
+    same_ev_grouped = False
     if mark:
         near = conn.execute("""SELECT id,1-(embedding <=> %s::vector) AS similarity FROM experience_notes
             WHERE owner_id=%s AND status='active' AND deleted_at IS NULL AND embedding IS NOT NULL
@@ -103,7 +104,34 @@ def run_l1_dedupe(
         related = {'nearby_notes': [{'uid': n, 'similarity': round(float(s),6)} for n,s in near if s >= threshold],
                    'nearby_proposals': groups.similar(conn, owner_id, proposal_uid, vec_literal, threshold)}
         match = groups.matching_notes(conn, owner_id, mark[1], (problem,solution,reusable), vec_literal)
-        if (not match and configured_judge and not judge_transport
+        same_ev_grouped = False
+        if not match and mark[2]:
+            same_ev = conn.execute(f"""SELECT p.uid, m.rule_key, (1 - (p.embedding <=> %s::vector)) AS sim
+                FROM experience_proposals p JOIN experience_review_members m
+                ON m.proposal_uid=p.uid AND m.owner_id=p.owner_id
+                WHERE p.owner_id=%s AND p.uid<>%s AND m.evidence_source=%s
+                  AND p.source_kind IN ('pipeline','agent') AND p.op='add'
+                  AND NOT p.pinned AND p.importance<8 AND p.kind=%s
+                  AND p.embedding IS NOT NULL AND (1 - (p.embedding <=> %s::vector)) >= %s
+                  AND m.closed_with IS NULL AND m.historical_anchor IS NULL
+                  AND m.rule_key=m.content_key AND {groups._eligible('p')}
+                ORDER BY p.source_track<>'live', p.created_at, p.uid LIMIT 1""",
+                (vec_literal, owner_id, proposal_uid, mark[2], kind, vec_literal, float(threshold))).fetchone()
+            if same_ev and groups.try_key(conn, owner_id, same_ev[1]):
+                ev_proof = {
+                    'method': 'same_evidence_vector',
+                    'key': same_ev[1],
+                    'representative': same_ev[0],
+                    'target_kind': 'proposal',
+                    'similarity': round(float(same_ev[2]), 6),
+                    'reason': '同会话同原始事件高相似自动归组',
+                }
+                conn.execute("""UPDATE experience_review_members SET rule_key=%s, group_proof=%s::jsonb,
+                    historical_anchor=NULL WHERE proposal_uid=%s AND owner_id=%s AND closed_with IS NULL""",
+                    (same_ev[1], json.dumps(ev_proof, ensure_ascii=False), proposal_uid, owner_id))
+                related['equivalent_proposal'] = same_ev[0]
+                same_ev_grouped = True
+        if (not match and not same_ev_grouped and configured_judge and not judge_transport
                 and (related['nearby_notes'] or related['nearby_proposals'])):
             from evolvmem.experience_v2.llm_meter import load_llm_endpoints_from_file, default_http_transport
             try:
@@ -112,7 +140,7 @@ def run_l1_dedupe(
                 endpoint = None
             if endpoint is not None:
                 judge_model,judge_transport = endpoint.model,default_http_transport(endpoint)
-        if not match and judge_transport:
+        if not match and not same_ev_grouped and judge_transport:
             from evolvmem.experience_v2.gate.review_equivalence import certify
             proof = certify(conn,proposal_uid,owner_id,(problem,solution,reusable,scope,kind,misbelief),
                 related['nearby_proposals'],track=track,session=session_id,proposer=model,
@@ -239,7 +267,8 @@ def run_l1_dedupe(
                 'occurrence_count': merged_note['occurrence_count'],
             }
 
-        detail = ('已跨分类核对正式经验和待审候选，未确认相同规则' if mark else
+        detail = ('已按同会话同原始事件高相似自动归入已有待审卡' if same_ev_grouped else
+                  '已跨分类核对正式经验和待审候选，未确认相同规则' if mark else
                   f'L1 未命中同类别高相似经验 (max_sim={best_sim:.3f})')
         conn.execute(
             """

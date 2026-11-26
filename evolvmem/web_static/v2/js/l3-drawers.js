@@ -336,7 +336,9 @@
       openD("拦截门控步进链与元数据 · " + it.id, renderIntTraceHtml(it, null), it.layer + " · " + it.reason_code);
       const token = drawerToken();
       if (s.apiMode === "live" && (E.session || typeof root.fetch === "function")) {
-        (E.session ? E.session.request('GET',"/api/console-v2/interceptions/" + encodeURIComponent(it.id) + "/trace").then(function(r){return {ok:r.status===200,json:function(){return Promise.resolve(r.data);}};}) : root.fetch("/api/console-v2/interceptions/" + encodeURIComponent(it.id) + "/trace", { credentials: "same-origin" }))
+        const oidQ = s.libraryCtx && s.libraryCtx !== s.ownerId ? ("?owner_id=" + encodeURIComponent(s.libraryCtx)) : "";
+        const traceUrl = "/api/console-v2/interceptions/" + encodeURIComponent(it.id) + "/trace" + oidQ;
+        (E.session ? E.session.request('GET', traceUrl).then(function(r){return {ok:r.status===200,json:function(){return Promise.resolve(r.data);}};}) : root.fetch(traceUrl, { credentials: "same-origin" }))
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (td) { writeDrawer(token, td && td.ok ? renderIntTraceHtml(it, td.item || td) : E.unavailablePanel("拦截溯源读取失败", "完整链路尚未核验，请重试。")); })
           .catch(function () { writeDrawer(token, E.unavailablePanel("拦截溯源读取失败", "完整链路尚未核验，请重试。")); });
@@ -359,11 +361,12 @@
       return;
     }
     if (act === "open-evidence" || act === "open-prop-evidence" || act === "open-exp-evidence") {
-      const p = d.uid ? s.proposals.find(function (x) { return x.uid === d.uid; }) : null;
+      const p = d.uid ? (E.findInboxProposal ? E.findInboxProposal(d.uid) : s.proposals.find(function (x) { return x.uid === d.uid; })) : null;
       return openEvidenceBox(d.ref || (p && p.evidence && p.evidence.ref) || "", d.quote || (p && p.evidence && p.evidence.snippet) || "");
     }
     if (act === "open-prop-meta" || act === "open-prop-l3" || act === "open-prop-gate") {
-      const p = s.proposals.find(function (x) { return x.uid === (d.uid || d.id); });
+      const targetUid = d.uid || d.id;
+      const p = E.findInboxProposal ? E.findInboxProposal(targetUid) : s.proposals.find(function (x) { return x.uid === targetUid; });
       if (!p) return;
       const blind = s.shadowMode && p.status === "pending";
       return openD("这条经验的审阅依据", `
@@ -424,5 +427,91 @@
     if (act === "open-policy-l3") {
       return openD("退役 SQLite 路径与 Policy 键值", `<div class="codebox">${esc((s.retiredSqlite || []).join("\n"))}</div><div class="table-wrap"><table><thead><tr><th>键</th><th>值</th><th>说明</th></tr></thead><tbody>${s.policyLocks.map(function (p) { return `<tr><td class="mono">${esc(p.key)}</td><td class="mono">${String(p.val)}</td><td>${esc(p.desc)}</td></tr>`; }).join("")}</tbody></table></div>`);
     }
+    if (act === "open-attribution-drawer" || act === "open-attribution-workbench" || act === "open-bind-workspace") {
+      const presetKey = act === "open-bind-workspace" ? (d.key || s.selectedProjectKey || "") : "";
+      if (typeof E.openAttributionWorkbench === "function") {
+        E.openAttributionWorkbench(presetKey ? { presetWorkspaceKey: presetKey } : {});
+        return;
+      }
+    }
+  };
+
+  E.renderAttributionDrawerBody = function (presetWsKey) {
+    const s = E.state;
+    const rules = s.histAttributionRules;
+    if (!rules) return '<p class="muted">正在读取归属规则、项目清单与工作目录…</p>';
+    const allProjs = rules.all_projects || [];
+    const allWs = rules.all_workspaces || [];
+    const bindings = rules.workspace_bindings || [];
+    const merges = rules.merges || [];
+    const curTarget = (s.histGrouping !== "workspace" && s.selectedProjectKey) || (allProjs[0] && allProjs[0].project) || "automation_control";
+    const chosenWs = presetWsKey !== undefined ? presetWsKey : (s.histDrawerPresetWs || "");
+    const chosenWsMeta = allWs.find(function (w) { return w.workspace_key === chosenWs; });
+    const projOpts = function (selectedVal) {
+      return allProjs.map(function (p) {
+        const labelText = p.display_name && p.display_name !== p.project ? `${p.display_name} (${p.project})` : p.project;
+        return `<option value="${esc(p.project)}" ${p.project === selectedVal ? "selected" : ""}>${esc(labelText)} [${p.block_count}]</option>`;
+      }).join("");
+    };
+    const wsOpts = allWs.map(function (w) {
+      const tag = w.is_generic ? " [公共目录-不建议整目录绑定]" : (w.bound_project ? ` [已绑: ${w.bound_project}]` : "");
+      return `<option value="${esc(w.workspace_key)}" ${w.workspace_key === chosenWs ? "selected" : ""}>${esc(w.name)} (${w.block_count} 会话) — ${esc(w.workspace_path)}${esc(tag)}</option>`;
+    }).join("");
+    const mergeSrcProjs = allProjs.filter(function (p) { return p.project !== curTarget; });
+    const srcOpts = mergeSrcProjs.map(function (p) {
+      const labelText = p.display_name && p.display_name !== p.project ? `${p.display_name} (${p.project})` : p.project;
+      return `<option value="${esc(p.project)}">${esc(labelText)} [${p.block_count}]</option>`;
+    }).join("");
+
+    return `
+      <div class="attr-drawer">
+        ${chosenWsMeta && chosenWsMeta.is_generic ? `<div class="banner banner-warn">提示：<strong>${esc(chosenWsMeta.name)}</strong>（${esc(chosenWsMeta.workspace_path)}）属于公共杂项目录，不建议整目录绑定到单个业务项目，否则会把无关会话混在一起。</div>` : ""}
+        <section class="attr-section">
+          <h3>1. 绑定专属工作目录到业务项目</h3>
+          <p class="muted">当同一项目换了新目录名或新路径时，把目录绑定到同一个权威项目，不修改原始 cwd 记录。</p>
+          <div class="attr-form-grid">
+            <label><span>工作区目录</span><select id="attr-ws-key">${wsOpts || '<option value="">暂无可用目录</option>'}</select></label>
+            <label><span>归属业务项目</span><select id="attr-ws-target">${projOpts(curTarget)}</select></label>
+          </div>
+          <div class="attr-form-actions"><button type="button" class="btn btn-primary btn-sm" data-act="attr-bind-workspace">绑定该目录</button></div>
+        </section>
+
+        <section class="attr-section">
+          <h3>2. 合并同义项目 / 挂载子项目</h3>
+          <p class="muted">「同义别名合并」会把历史项目名归一并同步写入别名表；「挂载为子项目」保持独立卡片，勾选「含子项目」时可一并展开。</p>
+          <div class="attr-form-grid">
+            <label><span>源项目</span><select id="attr-merge-src">${srcOpts || '<option value="">暂无可合并项目</option>'}</select></label>
+            <label><span>归集方式</span><select id="attr-merge-rel"><option value="alias">同义别名合并（合入主项目）</option><option value="child">挂载为子项目（支持展开）</option></select></label>
+            <label><span>目标主项目</span><select id="attr-merge-tgt">${projOpts(curTarget)}</select></label>
+          </div>
+          <div class="attr-form-actions"><button type="button" class="btn btn-primary btn-sm" data-act="attr-merge-project">执行合并/挂载</button></div>
+        </section>
+
+        <section class="attr-section">
+          <h3>3. 规范显示名称 / 新建业务项目</h3>
+          <div class="attr-form-grid">
+            <label><span>选择项目</span><select id="attr-rename-proj">${projOpts(curTarget)}</select></label>
+            <label><span>新显示名</span><input type="text" id="attr-rename-val" placeholder="如：集成平台（automation_control）" /></label>
+          </div>
+          <div class="attr-form-actions"><button type="button" class="btn btn-sm" data-act="attr-rename-project">保存显示名</button></div>
+          <div class="attr-form-grid" style="margin-top:8px">
+            <label><span>新建项目 Key（英文/下划线）</span><input type="text" id="attr-new-key" placeholder="如：erp_sync" /></label>
+            <label><span>显示名称</span><input type="text" id="attr-new-name" placeholder="可选中文名" /></label>
+          </div>
+          <div class="attr-form-actions"><button type="button" class="btn btn-sm" data-act="attr-create-project">创建项目</button></div>
+        </section>
+
+        <section class="attr-section">
+          <h3>4. 已生效规则（可随时撤销）</h3>
+          <h4 style="margin:6px 0">工作区目录绑定 (${bindings.length})</h4>
+          <div class="table-wrap"><table><thead><tr><th>目录</th><th>路径</th><th>归属项目</th><th>操作</th></tr></thead><tbody>
+            ${bindings.map(function (b) { return `<tr><td>${esc(b.name)}</td><td class="mono" style="font-size:11.5px;overflow-wrap:anywhere">${esc(b.workspace_path || b.workspace_key)}</td><td class="mono">${esc(b.project_display_name || b.project)}</td><td><button type="button" class="btn btn-ghost btn-sm" data-act="attr-unbind-workspace" data-key="${esc(b.workspace_key)}">解绑</button></td></tr>`; }).join("") || '<tr><td colspan="4" class="muted">暂无目录绑定</td></tr>'}
+          </tbody></table></div>
+          <h4 style="margin:10px 0 6px">项目合并与子项目关系 (${merges.length})</h4>
+          <div class="table-wrap"><table><thead><tr><th>源项目</th><th>关系</th><th>目标主项目</th><th>操作</th></tr></thead><tbody>
+            ${merges.map(function (m) { return `<tr><td class="mono">${esc(m.source_project)}</td><td>${m.relation === "child" ? "子项目" : "别名合并"}</td><td class="mono">${esc(m.target_display_name || m.target_project)}</td><td><button type="button" class="btn btn-ghost btn-sm" data-act="attr-unmerge-project" data-key="${esc(m.source_project)}">撤销</button></td></tr>`; }).join("") || '<tr><td colspan="4" class="muted">暂无合并规则</td></tr>'}
+          </tbody></table></div>
+        </section>
+      </div>`;
   };
 })(typeof window !== "undefined" ? window : globalThis);

@@ -5,19 +5,23 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
+import io
 from pathlib import Path
 import re
 from typing import Any
 
-from evolvmem.archive_storage import ArchiveStorage, MAGIC as ARCHIVE_MAGIC
-from evolvmem.config import Config
-from evolvmem.codex_transcript import parse_transcript_events
+from evolvmem.history_pg.archive_native import ArchiveReadError, ArchiveSource, data_directory, open_native_archive
+from evolvmem.history_pg.native_projection import METADATA, iter_records
 from evolvmem.history_pg.codex_history import CodexThreadHistory
 from evolvmem.history_pg.config import PgHistoryConfig, PgHistoryPool
 from evolvmem.history_pg.history_images import MAX_IMAGES, codex_image_descriptors
-from evolvmem.history_pg.session_titles import history_session_title
-from evolvmem.transcript_formats import CODEX_FORMAT, adapter_name, parse_transcript, source_format, workspace_details
+from evolvmem.history_pg.session_titles import (
+    history_session_title,
+    load_client_session_title,
+    normalize_client_session_title,
+    save_client_session_title,
+)
+from evolvmem.transcript_formats import CODEX_FORMAT, adapter_name, source_format, workspace_details
 
 _SKIP_PREFIXES = ('# AGENTS.md instructions', '<environment_context>', '<permissions instructions>', '<collaboration_mode>')
 _GENERIC_DIRS = frozenset({'', 'chatgpt', 'documents', 'desktop', 'asus', 'users', 'temp', 'tmp', 'system32'})
@@ -41,10 +45,13 @@ def _is_preamble(role: str, content: str) -> bool:
     return role == 'user' and any(content.lstrip().startswith(p) for p in _SKIP_PREFIXES)
 
 
-def _codex_timed_messages(rows: Iterable[tuple[int, dict]]) -> list[dict[str, Any]]:
+def _codex_timed_messages(
+    rows: Iterable, archive_sha: str = '', archive_id: int | None = None,
+) -> list[dict[str, Any]]:
     msgs: list[dict[str, Any]] = []
     prev: tuple[str, str, str] | None = None
-    for source_line, row in rows:
+    for source_line, offset, size, row in rows:
+        position = dict(source_line=source_line, source_offset=offset, source_bytes=size, source_sha=archive_sha)
         pl = row.get('payload')
         if not isinstance(pl, dict) or pl.get('channel') in ('analysis', 'summary'):
             continue
@@ -54,7 +61,7 @@ def _codex_timed_messages(rows: Iterable[tuple[int, dict]]) -> list[dict[str, An
             role = str(pl['role'])
             parts = pl.get('content', [])
             if role == 'user':
-                images = codex_image_descriptors(parts, source_line=source_line)
+                images = codex_image_descriptors(parts, **position)
             if isinstance(parts, str):
                 content = parts
             elif isinstance(parts, list):
@@ -68,7 +75,7 @@ def _codex_timed_messages(rows: Iterable[tuple[int, dict]]) -> list[dict[str, An
             if role == 'user' and isinstance(pl.get('images'), list):
                 parts = [{'type': 'text', 'text': content}]
                 parts.extend({'type': 'input_image', 'image_url': value} for value in pl['images'][:MAX_IMAGES])
-                images = codex_image_descriptors(parts, source_line=source_line)
+                images = codex_image_descriptors(parts, **position)
         if not role or (not content.strip() and not images) or _is_preamble(role, content):
             continue
         marker = (role, content)
@@ -81,6 +88,8 @@ def _codex_timed_messages(rows: Iterable[tuple[int, dict]]) -> list[dict[str, An
             continue
         prev = (*marker, str(rtype or ''))
         message = {'role': role, 'content': content, 'recorded_at': at}
+        if archive_id is not None:
+            message['archive_id'] = int(archive_id)
         if images:
             message['attachments'] = images
         msgs.append(message)
@@ -90,18 +99,37 @@ def _codex_timed_messages(rows: Iterable[tuple[int, dict]]) -> list[dict[str, An
 def _extract_timed_messages(
     raw: bytes, session_id: str, fmt: str, cutoff_ts: str = '',
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    with io.BytesIO(raw) as stream:
+        return _extract_stream(stream, session_id, fmt, cutoff_ts)
+
+
+def _extract_stream(
+    stream, session_id, fmt, cutoff_ts='', archive_sha='',
+    *, archive_id=None, max_ordinal_exclusive=None,
+):
     cutoff_dt = _parse_iso_dt(cutoff_ts)
     if source_format(fmt) == CODEX_FORMAT:
-        _, events = parse_transcript_events(raw, session_id, max_line_bytes=len(raw))
         history = CodexThreadHistory(session_id)
-        msgs = _codex_timed_messages((n, row) for n, row in events if history.observe(row))
+
+        def _filtered_events():
+            for item in iter_records(stream, require_complete=True):
+                row = item[3]
+                if max_ordinal_exclusive is not None and type(row.get('ordinal')) is int and row['ordinal'] >= max_ordinal_exclusive:
+                    continue
+                if history.observe(row):
+                    yield item
+
+        msgs = _codex_timed_messages(_filtered_events(), archive_sha, archive_id=archive_id)
         det = history.metadata()
+        if det['native_session_id'] != session_id:
+            det['reason'] = 'session_mismatch'
         det.update(cwd=det['workspace_path'], started_at=history.started_at, skipped_subagent=det['thread_kind'] == 'subagent')
         if det['skipped_subagent'] or det['reason'] == 'session_mismatch':
             return [], det
     else:
-        rows, dialogue = parse_transcript(raw, session_id, fmt)
-        det = workspace_details(rows, fmt)
+        from evolvmem.history_pg.native_projection import dsh_messages
+        header, dialogue = dsh_messages(stream, session_id)
+        det = workspace_details([header], fmt)
         if det.get('subagent') or det.get('native_subagent') or det.get('attribution_reason') == 'subagent_session':
             return [], {**det, 'skipped_subagent': True}
         msgs = [
@@ -118,27 +146,46 @@ def _extract_timed_messages(
 def _resolve_history_project(
     conn, *, device_id: str, upload_proj: str, declared_proj: str, cwd: str,
 ) -> str:
+    from evolvmem.history_pg.project_attribution import (
+        is_generic_workspace,
+        load_attribution_state,
+        resolve_alias,
+    )
+    from evolvmem.history_pg.workspace_paths import normalize_workspace_path, workspace_key
+
+    attr_state = load_attribution_state(conn)
     candidate = upload_proj.strip() or declared_proj.strip()
     if not candidate and cwd.strip():
-        ws_fp = hashlib.sha256(f'{device_id}::{cwd}'.encode('utf-8')).hexdigest()[:32]
-        row = conn.execute(
-            "SELECT project FROM em_runtime.context_project_workspace_bindings WHERE workspace_fingerprint = %s AND state = 'active' "
-            'ORDER BY is_default DESC, updated_at DESC LIMIT 1',
-            (ws_fp,),
-        ).fetchone()
-        if row and str(row[0] or '').strip():
-            candidate = str(row[0]).strip()
+        norm_ws = normalize_workspace_path(cwd)
+        if norm_ws and not is_generic_workspace(norm_ws, attr_state):
+            wk = workspace_key(norm_ws)
+            ws_bind = (attr_state.get('workspace_bindings') or {}).get(wk)
+            if ws_bind and str(ws_bind.get('project') or '').strip():
+                candidate = resolve_alias(str(ws_bind['project']).strip(), attr_state)
+        if not candidate:
+            ws_fp = hashlib.sha256(f'{device_id}::{cwd}'.encode('utf-8')).hexdigest()[:32]
+            row = conn.execute(
+                "SELECT project FROM em_runtime.context_project_workspace_bindings WHERE workspace_fingerprint = %s AND state = 'active' "
+                'ORDER BY is_default DESC, updated_at DESC LIMIT 1',
+                (ws_fp,),
+            ).fetchone()
+            if row and str(row[0] or '').strip():
+                candidate = str(row[0]).strip()
     if not candidate:
         norm = cwd.replace('\\', '/').rstrip('/')
         tail = 'codex' if _NEW_CHAT_RE.search(norm + '/') else (Path(norm).name.strip() if norm else '')
-        candidate = 'codex' if tail.lower() in _GENERIC_DIRS else tail
-    row = conn.execute('SELECT project FROM em_runtime.context_project_aliases WHERE lower(alias) = lower(%s) LIMIT 1', (candidate,)).fetchone()
-    if row and str(row[0] or '').strip():
-        candidate = str(row[0]).strip()
+        candidate = 'codex' if (tail.lower() in _GENERIC_DIRS or is_generic_workspace(cwd, attr_state)) else tail
+    resolved = resolve_alias(candidate, attr_state)
+    if resolved:
+        candidate = resolved
     else:
-        row = conn.execute('SELECT project FROM em_history.projects WHERE lower(project) = lower(%s) LIMIT 1', (candidate,)).fetchone()
+        row = conn.execute('SELECT project FROM em_runtime.context_project_aliases WHERE lower(alias) = lower(%s) LIMIT 1', (candidate,)).fetchone()
         if row and str(row[0] or '').strip():
             candidate = str(row[0]).strip()
+        else:
+            row = conn.execute('SELECT project FROM em_history.projects WHERE lower(project) = lower(%s) LIMIT 1', (candidate,)).fetchone()
+            if row and str(row[0] or '').strip():
+                candidate = str(row[0]).strip()
     cleaned = candidate.replace('..', '-').replace('/', '-').replace('\\', '-').replace('\x00', '').strip()
     return cleaned[:128].strip() or 'codex'
 
@@ -166,70 +213,179 @@ def _refresh_project_stats(conn, proj: str, now_iso: str) -> None:
     )
 
 
-def _resolve_data_dir(data_dir: Path | None) -> Path:
-    base = data_dir or Path(os.environ.get('EVOLVMEM_DATA_DIR') or '~/.claude/evolvmem')
-    return base.expanduser().resolve()
 
 
-def _read_transcript_bytes(payload_path: str, expected_sha256: str, data_dir: Path | None = None) -> tuple[bytes | None, str]:
-    """Resolve plain CAS or encrypted ArchiveStorage .bin payload and verify sha256."""
-    p = Path(payload_path)
-    dd = _resolve_data_dir(data_dir)
-    if not p.is_file() and not p.is_absolute():
-        cand = (dd / p).resolve()
-        if cand.is_relative_to(dd) and cand.is_file():
-            p = cand
-    if not p.is_file():
-        return None, 'missing_cas_payload'
-    raw_disk = p.read_bytes()
-    if raw_disk.startswith(ARCHIVE_MAGIC):
-        key_dir = dd if (dd / 'archive.key').is_file() else next((a for a in p.parents if (a / 'archive.key').is_file()), None)
-        if key_dir is None:
-            return None, 'missing_archive_key'
-        key = (key_dir / 'archive.key').read_bytes()
-        if len(key) != 32:
-            return None, 'invalid_archive_key'
+def _resolve_paginated_prefix_pages(
+    conn, *, device_id: str, session_id: str, head_archive_id: int,
+    head_base_ord: int | None, head_base_byte_off: int | None,
+    fmt: str, cutoff_ts: str, cas_root: Any, data_dir: Path | None, namespace: str,
+) -> list[tuple[int, str, int, list[dict[str, Any]]]]:
+    """Collect verified earlier pages of a paginated Codex thread in chronological order."""
+    pages_rev: list[tuple[int, str, int, list[dict[str, Any]]]] = []
+    cur_archive_id = int(head_archive_id)
+    cur_base_ord = head_base_ord
+    cur_base_byte_off = head_base_byte_off
+    seen_aids: set[int] = {cur_archive_id}
+
+    block_row = conn.execute(
+        'SELECT b.source_archive_ids FROM em_history.blocks b WHERE b.block_id = %s',
+        (f'live-{session_id}',),
+    ).fetchone()
+    known_ids: list[int] = []
+    if block_row and block_row[0]:
         try:
-            unpacked = ArchiveStorage(Config(data_dir=key_dir, apply_environment=False), key).unpack(raw_disk)
-        except Exception:
-            return None, 'corrupt_archive'
-        stripped = unpacked.lstrip()
-        if stripped.startswith('{') and '\n' not in unpacked.strip():
+            raw_ids = json.loads(str(block_row[0]))
+            if isinstance(raw_ids, list):
+                known_ids.extend(int(i) for i in raw_ids if str(i).isdigit())
+        except (ValueError, TypeError):
+            pass
+    known_ids.extend(
+        int(r[0]) for r in conn.execute(
+            'SELECT archive_id FROM em_history.sources WHERE block_id = %s ORDER BY archive_id DESC',
+            (f'live-{session_id}',),
+        ).fetchall()
+    )
+    known_ids = sorted({i for i in known_ids if i > 0}, reverse=True)
+
+    for _ in range(16):
+        if cur_base_ord is None or cur_base_ord <= 0:
+            break
+        candidates: list[tuple[int, str, str, str, str, int | None, str]] = []
+        seen_cand: set[int] = set()
+        if known_ids:
+            prior_known = [i for i in known_ids if i < cur_archive_id and i not in seen_aids]
+            if prior_known:
+                rows_k = conn.execute(
+                    'SELECT a.id, a.payload_path, a.payload_sha256, s.manifest_sha256, s.content_sha256, s.logical_bytes, '
+                    "COALESCE((SELECT u.sha256 FROM em_runtime.lan_session_uploads u WHERE u.archive_id = a.id ORDER BY u.received_at DESC LIMIT 1), s.content_sha256, a.payload_sha256, '') "
+                    'FROM em_runtime.session_archives a '
+                    'LEFT JOIN em_runtime.session_archive_storage s ON s.archive_id = a.id '
+                    "WHERE a.id = ANY(%s) AND a.state = 'available' AND a.id < %s "
+                    'ORDER BY a.id DESC',
+                    (prior_known, cur_archive_id),
+                ).fetchall()
+                for r in rows_k:
+                    aid = int(r[0])
+                    if aid not in seen_cand:
+                        seen_cand.add(aid)
+                        candidates.append((aid, str(r[1]), str(r[2]), str(r[3] or ''), str(r[4] or ''), r[5], str(r[6] or '')))
+        rows_u = conn.execute(
+            'SELECT a.id, a.payload_path, a.payload_sha256, s.manifest_sha256, s.content_sha256, s.logical_bytes, u.sha256 '
+            'FROM em_runtime.lan_session_uploads u '
+            'JOIN em_runtime.session_archives a ON a.id = u.archive_id '
+            'LEFT JOIN em_runtime.session_archive_storage s ON s.archive_id = a.id '
+            "WHERE u.device_id = %s AND u.session_id = %s AND a.state = 'available' AND a.id < %s "
+            'ORDER BY u.received_at DESC, a.id DESC',
+            (device_id, session_id, cur_archive_id),
+        ).fetchall()
+        for r in rows_u:
+            aid = int(r[0])
+            if aid not in seen_aids and aid not in seen_cand:
+                seen_cand.add(aid)
+                candidates.append((aid, str(r[1]), str(r[2]), str(r[3] or ''), str(r[4] or ''), r[5], str(r[6] or '')))
+
+        matched_ord_fallback = None
+        selected = None
+        for cand in candidates:
+            cand_aid, cpath, c_psha, c_msha, c_csha, c_lbytes, c_usha = cand
+            cand_sha = c_usha or c_csha or c_psha
+            src = ArchiveSource(cand_aid, cpath, c_psha, c_msha, c_csha, c_lbytes)
             try:
-                env = json.loads(unpacked)
-            except ValueError:
-                env = None
-            if isinstance(env, dict) and isinstance(env.get('transcript'), str) and env['transcript'].strip():
-                raw = env['transcript'].encode('utf-8')
-            else:
-                raw = unpacked.encode('utf-8')
-        else:
-            raw = unpacked.encode('utf-8')
-    else:
-        raw = raw_disk
-    if hashlib.sha256(raw).hexdigest() != expected_sha256:
-        return None, 'cas_sha256_mismatch'
-    return raw, ''
+                with open_native_archive(
+                    src, namespace=namespace, cas_root=cas_root, data_dir=data_dir,
+                    session_id=session_id, expected_native_sha=cand_sha,
+                ) as native:
+                    header = next(iter_records(native, METADATA, only_one=True), None)
+                    if header is None:
+                        continue
+                    cand_history = CodexThreadHistory(session_id)
+                    cand_history.observe(header[3])
+                    if (cand_history.session_id != session_id
+                            or cand_history.thread_kind == 'subagent'
+                            or cand_history._mismatch):
+                        continue
+                    cand_start_ord = cand_history.continuation_base_ordinal if cand_history.continuation_base_ordinal is not None else 0
+                    if cand_start_ord >= cur_base_ord:
+                        continue
+                    native.seek(0, 2)
+                    cand_bytes = int(c_lbytes if c_lbytes is not None else native.tell())
+                    native.seek(0)
+                    if cur_base_byte_off is not None and cand_bytes < cur_base_byte_off:
+                        if matched_ord_fallback is None:
+                            matched_ord_fallback = (cand, cand_sha, cand_history)
+                        continue
+                    cand_msgs, _ = _extract_stream(
+                        native, session_id, fmt, cutoff_ts, cand_sha,
+                        archive_id=cand_aid, max_ordinal_exclusive=cur_base_ord,
+                    )
+                    selected = (cand_aid, cand_sha, cand_bytes, cand_msgs, cand_history)
+                    break
+            except (ArchiveReadError, OSError, ValueError):
+                continue
+
+        if selected is None and matched_ord_fallback is not None:
+            cand, cand_sha, cand_history = matched_ord_fallback
+            cand_aid, cpath, c_psha, c_msha, c_csha, c_lbytes, _ = cand
+            src = ArchiveSource(cand_aid, cpath, c_psha, c_msha, c_csha, c_lbytes)
+            try:
+                with open_native_archive(
+                    src, namespace=namespace, cas_root=cas_root, data_dir=data_dir,
+                    session_id=session_id, expected_native_sha=cand_sha,
+                ) as native:
+                    native.seek(0, 2)
+                    cand_bytes = int(c_lbytes if c_lbytes is not None else native.tell())
+                    native.seek(0)
+                    cand_msgs, _ = _extract_stream(
+                        native, session_id, fmt, cutoff_ts, cand_sha,
+                        archive_id=cand_aid, max_ordinal_exclusive=cur_base_ord,
+                    )
+                    selected = (cand_aid, cand_sha, cand_bytes, cand_msgs, cand_history)
+            except (ArchiveReadError, OSError, ValueError):
+                selected = None
+
+        if selected is None:
+            break
+        sel_aid, sel_sha, sel_bytes, sel_msgs, sel_hist = selected
+        pages_rev.append((sel_aid, sel_sha, sel_bytes, sel_msgs))
+        seen_aids.add(sel_aid)
+        cur_archive_id = sel_aid
+        cur_base_ord = sel_hist.continuation_base_ordinal
+        cur_base_byte_off = sel_hist.continuation_base_byte_offset
+
+    pages_rev.reverse()
+    return pages_rev
 
 
 def sync_session_archive_conn(
     conn, *, device_id: str, session_id: str, sha256: str, archive_id: int, payload_path: str,
     source_format_str: str, project: str = '', declared_project: str = '', attribution_reason: str = '',
-    archive_created_at: str = '', data_dir: Path | None = None,
+    archive_created_at: str = '', data_dir: Path | None = None, cas_root=None, namespace='',
+    source: ArchiveSource | None = None, session_title: str = '',
 ) -> dict[str, Any]:
     """Upsert one CAS session archive into em_history browse tables idempotently."""
     if attribution_reason == 'subagent_session':
         return {'synced': False, 'reason': 'subagent_session'}
-    raw, err_reason = _read_transcript_bytes(payload_path, sha256, data_dir=data_dir)
-    if raw is None:
-        return {'synced': False, 'reason': err_reason}
-
+    source = source or ArchiveSource(archive_id, payload_path, sha256)
+    # Direct administrative calls pin the native upload digest. Service entry points
+    # below also constrain the file to their configured library and CAS roots.
+    if cas_root is None:
+        cas_root = data_dir or (Path(payload_path).parent if Path(payload_path).is_absolute() else data_directory())
+    namespace = namespace or conn.info.dbname
     cut_row = conn.execute(
         "SELECT COALESCE(MAX(observed_last_at), '') FROM em_history.blocks WHERE native_session_id = %s "
         "AND native_device_id = %s AND adapter = %s AND block_id NOT LIKE 'live-%%'",
         (session_id, device_id, adapter_name(source_format_str or CODEX_FORMAT)),
     ).fetchone()
-    msgs, det = _extract_timed_messages(raw, session_id, source_format_str or CODEX_FORMAT, str(cut_row[0] or '') if cut_row else '')
+    cutoff_ts = str(cut_row[0] or '') if cut_row else ''
+    fmt = source_format_str or CODEX_FORMAT
+    try:
+        with open_native_archive(source, namespace=namespace, cas_root=cas_root, data_dir=data_dir,
+                                 session_id=session_id, expected_native_sha=sha256) as native:
+            logical_bytes = native.seek(0, 2)
+            native.seek(0)
+            msgs, det = _extract_stream(native, session_id, fmt, cutoff_ts, sha256, archive_id=int(archive_id))
+    except ArchiveReadError as exc:
+        return {'synced': False, 'reason': exc.reason}
     if det.get('skipped_subagent'):
         return {'synced': False, 'reason': 'subagent_session'}
     if det.get('reason') == 'session_mismatch':
@@ -244,6 +400,17 @@ def sync_session_archive_conn(
     ).fetchone()
     if head and head[0] != sha256:
         return {'synced': False, 'reason': 'superseded_head'}
+    page_records: list[tuple[int, str, int, list[dict[str, Any]]]] = [(int(archive_id), sha256, int(logical_bytes), msgs)]
+    if source_format(fmt) == CODEX_FORMAT and det.get('continuation_base_ordinal') is not None:
+        prefix_pages = _resolve_paginated_prefix_pages(
+            conn, device_id=device_id, session_id=session_id, head_archive_id=int(archive_id),
+            head_base_ord=det.get('continuation_base_ordinal'),
+            head_base_byte_off=det.get('continuation_base_byte_offset'),
+            fmt=fmt, cutoff_ts=cutoff_ts, cas_root=cas_root, data_dir=data_dir, namespace=namespace,
+        )
+        if prefix_pages:
+            page_records = [*prefix_pages, (int(archive_id), sha256, int(logical_bytes), msgs)]
+            msgs = [m for _, _, _, pmsgs in page_records for m in pmsgs]
     # A migrated block can already contain the entire archive. Only a genuinely
     # empty user fork needs an empty live block.
     empty_fork = not msgs and det.get('thread_kind') == 'fork' and not (cut_row and cut_row[0])
@@ -257,10 +424,19 @@ def sync_session_archive_conn(
     proj = _resolve_history_project(conn, device_id=device_id, upload_proj=project, declared_proj=declared_project, cwd=str(det.get('cwd') or ''))
     block_id = f'live-{session_id}'
     user_msgs = [m for m in msgs if m['role'] == 'user']
-    title = (history_session_title(msgs) if source_format(source_format_str or CODEX_FORMAT) == CODEX_FORMAT
-             else ' '.join((user_msgs[0]['content'] if user_msgs else msgs[0]['content']).split())[:120] or f'Session {session_id[:8]}')
-    if empty_fork:
+    explicit_title = normalize_client_session_title(session_title)
+    if explicit_title:
+        save_client_session_title(conn, session_id=session_id, title=explicit_title, device_id=device_id)
+    else:
+        explicit_title = load_client_session_title(conn, session_id)
+    if explicit_title:
+        title = explicit_title
+    elif empty_fork:
         title = '新分支（尚无新消息）'
+    elif source_format(source_format_str or CODEX_FORMAT) == CODEX_FORMAT:
+        title = history_session_title(msgs)
+    else:
+        title = ' '.join((user_msgs[0]['content'] if user_msgs else msgs[0]['content']).split())[:120] or f'Session {session_id[:8]}'
     ts_list = [m['recorded_at'] for m in msgs if m['recorded_at']]
     now_iso = datetime.now(timezone.utc).isoformat()
     fallback_ts = (det.get('started_at') if empty_fork else '') or archive_created_at or now_iso
@@ -280,45 +456,58 @@ def sync_session_archive_conn(
         'ended_at = EXCLUDED.ended_at, source_archive_ids = EXCLUDED.source_archive_ids, projects = EXCLUDED.projects, '
         'block_sha256 = EXCLUDED.block_sha256, device_id = EXCLUDED.device_id',
         (block_id, adap, session_id, session_id, device_id, title[:80], title, msg_cnt, turn_cnt, recovered, missing, first_at, last_at, last_at,
-         json.dumps([int(archive_id)]), json.dumps([proj], ensure_ascii=False), sha256, device_id),
+         json.dumps([p[0] for p in page_records]), json.dumps([proj], ensure_ascii=False), sha256, device_id),
     )
     old_projs = [str(r[0]) for r in conn.execute('SELECT project FROM em_history.block_projects WHERE block_id = %s AND project != %s', (block_id, proj)).fetchall()]
     if old_projs:
         conn.execute('DELETE FROM em_history.block_projects WHERE block_id = %s AND project != %s', (block_id, proj))
     conn.execute("INSERT INTO em_history.block_projects (block_id, project, evidence) VALUES (%s, %s, 'live_sync') ON CONFLICT (block_id, project) DO NOTHING", (block_id, proj))
+    excl_ords: set[int] = set()
+    excl_row = conn.execute("SELECT value FROM em_history.candidate_meta WHERE key = %s", (f'project_attribution:v1:split_excluded:{block_id}',)).fetchone()
+    if excl_row:
+        try:
+            excl_ords = {int(x) for x in (json.loads(excl_row[0] or '{}').get('ordinals') or [])}
+        except (ValueError, TypeError):
+            excl_ords = set()
     conn.execute('DELETE FROM em_history.messages WHERE block_id = %s AND ordinal > %s', (block_id, msg_cnt))
     msg_params = [
-        (block_id, i, m['role'], m['content'], m['recorded_at'] or fallback_ts, int(archive_id), i - 1,
+        (block_id, i, m['role'], m['content'], m['recorded_at'] or fallback_ts, int(m.get('archive_id') or archive_id), i - 1,
          json.dumps(m.get('attachments') or [], ensure_ascii=False))
         for i, m in enumerate(msgs, 1)
+        if i not in excl_ords
     ]
     with conn.cursor() as cur:
         cur.executemany(
             'INSERT INTO em_history.messages (block_id, ordinal, role, content, recorded_at, archive_id, message_index, attachments) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) '
             'ON CONFLICT (block_id, ordinal) DO UPDATE SET role = EXCLUDED.role, content = EXCLUDED.content, recorded_at = EXCLUDED.recorded_at, '
             'archive_id = EXCLUDED.archive_id, message_index = EXCLUDED.message_index, attachments = EXCLUDED.attachments '
-            'WHERE (em_history.messages.role, em_history.messages.content, em_history.messages.recorded_at, em_history.messages.attachments) '
-            'IS DISTINCT FROM (EXCLUDED.role, EXCLUDED.content, EXCLUDED.recorded_at, EXCLUDED.attachments)',
+            'WHERE (em_history.messages.role, em_history.messages.content, em_history.messages.recorded_at, em_history.messages.archive_id, em_history.messages.attachments) '
+            'IS DISTINCT FROM (EXCLUDED.role, EXCLUDED.content, EXCLUDED.recorded_at, EXCLUDED.archive_id, EXCLUDED.attachments)',
             msg_params,
         )
-    conn.execute(
-        'INSERT INTO em_history.sources (archive_id, family_id, block_id, adapter, kind, external_session_id, native_session_id, '
-        'native_device_id, selection_status, state, status, logical_bytes, manifest_bytes, manifest_sha256_verified, content_sha256_verified, native_hash_verified, messages) '
-        "VALUES (%s, %s, %s, %s, 'live_session', %s, %s, %s, 'selected', 'available', 'ok', %s, %s, 1, 1, 1, %s) "
-        'ON CONFLICT (archive_id) DO UPDATE SET block_id = EXCLUDED.block_id, messages = EXCLUDED.messages, logical_bytes = EXCLUDED.logical_bytes',
-        (int(archive_id), session_id, block_id, adap, session_id, session_id, device_id, len(raw), len(raw), msg_cnt),
-    )
+    for p_aid, _, p_bytes, p_msgs in page_records:
+        conn.execute(
+            'INSERT INTO em_history.sources (archive_id, family_id, block_id, adapter, kind, external_session_id, native_session_id, '
+            'native_device_id, selection_status, state, status, logical_bytes, manifest_bytes, manifest_sha256_verified, content_sha256_verified, native_hash_verified, messages) '
+            "VALUES (%s, %s, %s, %s, 'live_session', %s, %s, %s, 'selected', 'available', 'ok', %s, %s, 1, 1, 1, %s) "
+            'ON CONFLICT (archive_id) DO UPDATE SET block_id = EXCLUDED.block_id, messages = EXCLUDED.messages, logical_bytes = EXCLUDED.logical_bytes',
+            (int(p_aid), session_id, block_id, adap, session_id, session_id, device_id, int(p_bytes), int(p_bytes), len(p_msgs)),
+        )
     for target_proj in [*old_projs, proj]:
         _refresh_project_stats(conn, target_proj, now_iso)
     return {'synced': True, 'block_id': block_id, 'project': proj, 'messages': msg_cnt}
 
 
-def sync_single_head(pool: PgHistoryPool, dbname: str, *, device_id: str, session_id: str, sha256: str) -> dict[str, Any]:
+def sync_single_head(
+    pool: PgHistoryPool, dbname: str, *, device_id: str, session_id: str, sha256: str, session_title: str = '',
+) -> dict[str, Any]:
     """Sync one promoted upload into em_history inside its own writer transaction."""
     with pool.connection(dbname, role_kind='writer', statement_timeout_ms=20000) as conn:
         row = conn.execute(
-            'SELECT u.archive_id, a.payload_path, u.source_format, u.project, u.declared_project, u.attribution_reason, a.created_at '
+            'SELECT u.archive_id, a.payload_path, u.source_format, u.project, u.declared_project, u.attribution_reason, a.created_at, '
+            'a.payload_sha256, s.manifest_sha256, s.content_sha256, s.logical_bytes '
             'FROM em_runtime.lan_session_uploads u JOIN em_runtime.session_archives a ON a.id = u.archive_id '
+            'LEFT JOIN em_runtime.session_archive_storage s ON s.archive_id=a.id '
             "WHERE u.device_id = %s AND u.session_id = %s AND u.sha256 = %s AND a.state = 'available'",
             (device_id, session_id, sha256),
         ).fetchone()
@@ -329,7 +518,9 @@ def sync_single_head(pool: PgHistoryPool, dbname: str, *, device_id: str, sessio
                 conn, device_id=device_id, session_id=session_id, sha256=sha256,
                 archive_id=int(row[0]), payload_path=str(row[1]), source_format_str=str(row[2] or CODEX_FORMAT),
                 project=str(row[3] or ''), declared_project=str(row[4] or ''),
-                attribution_reason=str(row[5] or ''), archive_created_at=str(row[6] or ''),
+                attribution_reason=str(row[5] or ''), archive_created_at=str(row[6] or ''), cas_root=pool.config.cas_root, namespace=dbname,
+                source=ArchiveSource(row[0], row[1], row[7], row[8] or '', row[9] or '', row[10]),
+                session_title=session_title,
             )
 
 
@@ -344,10 +535,12 @@ def sync_pending_live_history(
     with pg_pool.connection(dbname, role_kind='writer', statement_timeout_ms=30000) as conn:
         rows = conn.execute(
             'SELECT h.device_id, h.session_id, h.sha256, u.archive_id, a.payload_path, '
-            '       u.source_format, u.project, u.declared_project, u.attribution_reason, a.created_at '
+            '       u.source_format, u.project, u.declared_project, u.attribution_reason, a.created_at, '
+            '       a.payload_sha256, s.manifest_sha256, s.content_sha256, s.logical_bytes '
             'FROM em_runtime.lan_session_heads h '
             'JOIN em_runtime.lan_session_uploads u ON u.device_id = h.device_id AND u.session_id = h.session_id AND u.sha256 = h.sha256 '
             'JOIN em_runtime.session_archives a ON a.id = u.archive_id '
+            'LEFT JOIN em_runtime.session_archive_storage s ON s.archive_id=a.id '
             "LEFT JOIN em_history.blocks b ON b.block_id = ('live-' || h.session_id) "
             "LEFT JOIN em_history.candidate_meta cm ON cm.key = ('live_sync_covered:' || h.session_id) "
             "WHERE a.state = 'available' AND COALESCE(u.attribution_reason, '') != 'subagent_session' "
@@ -365,6 +558,8 @@ def sync_pending_live_history(
                         archive_id=int(r[3]), payload_path=str(r[4]), source_format_str=str(r[5] or CODEX_FORMAT),
                         project=str(r[6] or ''), declared_project=str(r[7] or ''),
                         attribution_reason=str(r[8] or ''), archive_created_at=str(r[9] or ''), data_dir=data_dir,
+                        cas_root=cfg.cas_root, namespace=dbname,
+                        source=ArchiveSource(r[3], r[4], r[10], r[11] or '', r[12] or '', r[13]),
                     )
                 synced += 1 if res.get('synced') else 0
                 skipped += 0 if res.get('synced') else 1

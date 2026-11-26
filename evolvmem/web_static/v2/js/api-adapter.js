@@ -22,14 +22,16 @@
   let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0, evolutionEpoch = 0;
   let inboxEpoch = 0;
   const reviewSubmissions = new Map();
-  function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
+  function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histGrouping,s.histIncludeChildren,s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
   function historyDateQuery(){return {date_from:E.state.histDateFrom || "",date_to:E.state.histDateTo || ""};}
   function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
   function clearLiveData() {
     inboxEpoch++;
-    E.state.inboxCursors = []; E.state.inboxNext = null; E.state.inboxView = "actionable";
+    E.state.inboxCursors = []; E.state.inboxNext = null; E.state.inboxView = "actionable"; E.state.revealedProposal = null;
     E.state.expTotal = null; E.state.expCategoryCounts = null; E.state.expDiagnostics = null; E.state.expLoading = false; E.state.expOffset = 0;
     E.state.overviewHoveredStarId = null; E.state.overviewNotes = []; E.state.overviewReputation = []; E.state.overviewCircuits = [];
+    E.state.histAttributionRules = null; E.state.attrSelectedKeys = []; E.state.attrPendingDrop = null;
+    E.state.attrScanData = null; E.state.histMemoriesData = null; E.state.teamAccess = null;
     if (typeof E.clearLiveData === "function") { E.clearLiveData(); return; }
     Object.keys(E.state).forEach(function (key) { if (Array.isArray(E.state[key]) && key !== "availableLibraries") E.state[key] = []; });
     ["liveMetrics", "liveEvolution", "livePipeline", "liveHistory", "liveControl"].forEach(function (key) { E.state[key] = null; });
@@ -190,11 +192,27 @@
       }
     },
 
-    async switchLibrary(library) {
+    async switchLibrary(library, targetRoute) {
       if (E.session && !E.session.switchLibrary(library)) return false;
       const s = E.state;
       s.libraryCtx = library;
       s.libraryEpoch = (s.libraryEpoch || 0) + 1;
+      const targetLib = (s.availableLibraries || []).find(function (lib) { return lib.id === library; }) || null;
+      if (targetRoute) {
+        s.route = targetRoute;
+      } else if (library !== s.ownerId && targetLib) {
+        const expOnly = ["experiences", "evolution", "skills", "delivery"];
+        const histOnly = ["history", "projects", "attribution"];
+        const ownerOps = ["review-inbox", "pipelines"];
+        const canOps = !!(s.currentUser && s.currentUser.is_admin === true && targetLib.can_read_experience);
+        let routeOk = true;
+        if (ownerOps.indexOf(s.route) >= 0 && !canOps) routeOk = false;
+        else if (expOnly.indexOf(s.route) >= 0 && !targetLib.can_read_experience) routeOk = false;
+        else if (histOnly.indexOf(s.route) >= 0 && !targetLib.can_read_history) routeOk = false;
+        if (!routeOk) {
+          s.route = targetLib.can_read_history ? "history" : (targetLib.can_read_experience ? "experiences" : "overview");
+        }
+      }
       const scope = requestContext();
       clearLiveData(); s.apiError = null; s.pageLoading = true; E.renderAll();
       E.closeDrawer();
@@ -221,7 +239,12 @@
       if (!sel) return;
       sel.innerHTML = E.state.availableLibraries.map(function (lib) {
         const isSelf = lib.id === E.state.ownerId;
-        const label = (lib.display_name || lib.id) + (isSelf ? " (个人主库 · 可读写)" : " (他人授权 · 只读)");
+        let suffix = " (他人授权 · 只读)";
+        if (isSelf) suffix = " (个人主库 · 可读写)";
+        else if (lib.can_read_experience && lib.can_read_history) suffix = " (只读 · 经验+历史)";
+        else if (lib.can_read_history) suffix = " (只读 · 仅历史)";
+        else if (lib.can_read_experience) suffix = " (只读 · 仅经验)";
+        const label = (lib.display_name || lib.id) + suffix;
         return '<option value="' + E.esc(lib.id) + '"' + (E.state.libraryCtx === lib.id ? " selected" : "") + ">" + E.esc(label) + "</option>";
       }).join("");
     },
@@ -234,7 +257,13 @@
       const res = await req("GET", "/overview" + qs({ owner_id: oid }), undefined, undefined, options);
       if(!currentRequest(requestScope))return null;
       if (res.status === 200 && res.data.ok) {
+        if (Array.isArray(res.data.libraries)) {
+          s.availableLibraries = res.data.libraries;
+          this.syncLibrarySelect();
+        }
         const metrics = Object.assign({}, res.data.metrics || {});
+        metrics.experience_restricted = !!res.data.experience_restricted;
+        metrics.can_inspect_owner_ops = !!res.data.can_inspect_owner_ops;
         if (res.data.category_counts && typeof res.data.category_counts === "object") {
           metrics._categoryCounts = res.data.category_counts;
         }
@@ -281,7 +310,7 @@
       const s=E.state, f=s.expFilters;
       s.expLoading=true;
       const oid=s.libraryCtx===s.ownerId ? "" : s.libraryCtx;
-      const st=E.canWrite() ? f.status : "active";
+      const st=(typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite()) ? f.status : "active";
       const res=await req("GET", "/experiences"+qs({owner_id:oid,category:f.category,
         origin:f.origin,status:st,q:f.q,limit:60,offset:s.expOffset || 0}), undefined, valid, options);
       if (!valid()) return null;
@@ -298,9 +327,11 @@
 
     async loadInterceptions() {
       const requestScope=requestContext();
-      if (E.state.apiMode !== "live" || !E.canWrite()) return;
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (E.state.apiMode !== "live" || !canOps) return;
       const s=E.state, f = s.intFilters;
-      const res = await req("GET", "/interceptions" + qs({ layer: f.layer, track: f.track, category: f.category, q: f.q }));
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const res = await req("GET", "/interceptions" + qs({ owner_id: oid, layer: f.layer, track: f.track, category: f.category, q: f.q }));
       if(!currentRequest(requestScope))return null;
       if (res.status === 200 && res.data.ok) {
         s.interceptions = res.data.items || [];
@@ -308,23 +339,27 @@
       }
     },
 
-    async loadInbox() {
+    async loadInbox(options) {
+      const keepReveal = !!(options && options.keepReveal);
       const requestScope=requestContext();
-      if (E.state.apiMode !== "live" || !E.canWrite()) return;
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (E.state.apiMode !== "live" || !canOps) return;
       const s=E.state;
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
       const track = s.inboxTrack;
       const view = s.inboxView || "actionable";
       const cursors = s.inboxCursors || [];
       const after = cursors[cursors.length - 1] || "";
       const epoch = ++inboxEpoch;
       const valid = () => currentRequest(requestScope) && epoch === inboxEpoch && track === s.inboxTrack;
-      const res = await req("GET", "/review-inbox" + qs({ source_track: track, view, after }), undefined, valid);
+      const res = await req("GET", "/review-inbox" + qs({ owner_id: oid, source_track: track, view, after }), undefined, valid);
       if (!valid()) return;
       if (res.status === 200 && res.data.ok) {
+        if (!keepReveal) s.revealedProposal = null;
         const items = res.data.items || [];
         if (!items.length && after) {
           s.inboxCursors = [];
-          return this.loadInbox();
+          return this.loadInbox(options);
         }
         const old = new Map(s.proposals.map(p => [p.uid, p]));
         s.proposals = items.map(normalizeProp);
@@ -343,18 +378,23 @@
         s.selectedProposalUids = (s.selectedProposalUids || []).filter(uid => s.proposals.some(p => p.uid === uid && p.status === "pending"));
         if (res.data.track_agreement) s.trackAgreement = res.data.track_agreement;
         s.shadowMode = !!res.data.shadow_mode;
-        const chosen = s.proposals.find(p => p.track===track && p.uid===s.selectedProposalUid) || s.proposals.find(p => p.track===track);
+        const chosen = (keepReveal && s.revealedProposal)
+          ? s.proposals.find(p => p.track===track)
+          : (s.proposals.find(p => p.track===track && p.uid===s.selectedProposalUid) || s.proposals.find(p => p.track===track));
         if (chosen) await this.loadReviewGuidance(chosen.uid);
       }
     },
 
     async loadReviewSources(p, after = "") {
-      if (!E.canWrite() || !E.state.proposals.includes(p) || p.sourcesLoading) return;
+      const hasProp = () => E.state.proposals.includes(p) || E.state.revealedProposal === p;
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (!canOps || !hasProp() || p.sourcesLoading) return;
       const ctx = requestContext();
-      const valid = () => currentRequest(ctx) && E.state.proposals.includes(p);
+      const valid = () => currentRequest(ctx) && hasProp();
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
       p.sourcesLoading = true;
       p.sourcesError = "";
-      const res = await req("GET", "/review-inbox/sources" + qs({proposal_uid:p.uid, after}),
+      const res = await req("GET", "/review-inbox/sources" + qs({owner_id: oid, proposal_uid:p.uid, after}),
         undefined, valid, {preserveOnError:true});
       if (!valid()) return;
       p.sourcesLoading = false;
@@ -370,8 +410,10 @@
     async loadReviewGuidance(uid) {
       if (typeof uid !== "string" || !uid) return;
       const ctx=requestContext(), p=E.state.proposals.find(x=>x.uid===uid);
-      if (!p || p.guidance || !E.canWrite()) return;
-      const res=await req("GET","/review-inbox/guidance"+qs({proposal_uid:uid}));
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (!p || p.guidance || !canOps) return;
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res=await req("GET","/review-inbox/guidance"+qs({owner_id: oid, proposal_uid:uid}));
       if (!currentRequest(ctx) || !E.state.proposals.includes(p)) return;
       if (res.status===200 && res.data.ok) {
         p.guidance=res.data.items || [];
@@ -392,7 +434,12 @@
       } else if (route === "experiences") {
         if (E.state.expSubtab === "interceptions") await this.loadInterceptions();
         else await this.loadExperiences();
-      } else if (route === "history") await this.loadHistory();
+      } else if (route === "projects") {
+        await this.loadAttributionRules();
+      } else if (route === "history") {
+        if (E.state.histSubtab === "attribution") await Promise.all([this.loadHistory(), this.loadAttributionRules()]);
+        else await this.loadHistory();
+      }
       else if (route === "evolution" || route === "skills" || route === "delivery") await this.loadEvolutionAndSkills();
       else if (route === "control") await this.loadControl();
       if(!currentRequest(requestScope))return null;
@@ -401,9 +448,11 @@
 
     async loadPipeline() {
       const requestScope=requestContext();
-      if (E.state.apiMode !== "live" || !E.canWrite()) return;
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (E.state.apiMode !== "live" || !canOps) return;
       const s = E.state;
-      const res = await req("GET", "/pipeline");
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const res = await req("GET", "/pipeline" + qs({ owner_id: oid }));
       if(!currentRequest(requestScope))return null;
       if (res.status === 200 && res.data.ok) {
         s.livePipeline = res.data;
@@ -429,16 +478,23 @@
       const blk=s.historyBlocks.find(b=>b.id===blockId);
       if(!blk || blk._turnsLoading || (more && blk._hasMore===false))return;
       if(!more && blk._turnsLoaded)return;
-      const offset=more && blk._turnsLoaded?(blk._nextOffset || 0):0, limit=40;
+      let offset=more && blk._turnsLoaded?(blk._nextOffset || 0):0;
+      const limit=40;
       const valid=()=>currentRequest(requestScope) && s.historyBlocks.includes(blk);
       blk._turnsLoading=true;blk._turnsError=null;
       try {
-        const res=await req("GET", "/history"+qs({view:"turns",block_id:blockId,owner_id:s.libraryCtx===s.ownerId?"":s.libraryCtx,limit,offset}),undefined,valid,{preserveOnError:true});
+        const pageRequest=(position,revision)=>req("GET", "/history"+qs({view:"turns",block_id:blockId,owner_id:s.libraryCtx===s.ownerId?"":s.libraryCtx,limit,offset:position,expected_revision:revision}),undefined,valid,{preserveOnError:true});
+        let res=await pageRequest(offset,offset?blk._turnsRevision:undefined);
+        if(valid() && offset && res.status===409 && res.data?.error==="history_revision_changed") {
+          offset=0;
+          res=await pageRequest(0,undefined);
+        }
         if(!valid())return;
         if(res.status!==200 || !res.data.ok || res.data.pg_connected===false || !Array.isArray(res.data.messages)) {
           blk._turnsError="消息读取失败，已显示内容保留，请重试。";return;
         }
         const page=res.data.messages;
+        blk._turnsRevision=res.data.indexed_revision;
         Object.assign(blk, historyRelations(res.data));
         if (Number.isInteger(res.data.total_messages)) blk.messageCount=res.data.total_messages;
         blk.messages=offset?(blk.messages || []).concat(page):page;
@@ -456,20 +512,28 @@
       const requestScope=requestContext();
       if (E.state.apiMode !== "live") return;
       const s = E.state;
+      const grp = s.histGrouping === "workspace" ? "workspace" : "project";
+      const incCh = grp === "project" && s.histIncludeChildren ? "1" : "";
       const epoch=++historyEpoch;let signature=historySignature();
       const valid=()=>currentRequest(requestScope) && epoch===historyEpoch && signature===historySignature();
       const view = viewKey();
       const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
-      const res = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "projects", grouping: "workspace", owner_id: oid }), undefined, valid);
+      const res = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "projects", grouping: grp, include_children: incCh, owner_id: oid }), undefined, valid);
       if (!valid() || view !== viewKey() || res.status !== 200 || !res.data.ok) return;
       s.liveHistory = res.data;
       const seen = {};
       const projs = (res.data.projects || []).map(function (p) {
         const key = p.project;
-        seen[key] = true;
+        seen[grp + ":" + key] = true;
         return {
           key: key, title: p.display_name || key, sessions: p.block_count || 0,
-          blocks: p.total_block_count ?? p.block_count ?? 0, matchedBlocks:p.block_count || 0, deleted: p.status === "deleted", kind: "workspace", workspacePath: p.workspace_path || "",
+          blocks: p.total_block_count ?? p.block_count ?? 0, matchedBlocks:p.block_count || 0, deleted: p.status === "deleted", kind: grp, workspacePath: p.workspace_path || "",
+          memoryCount: p.memory_count || 0,
+          boundWorkspaces: Array.isArray(p.bound_workspaces) ? p.bound_workspaces : [],
+          aliases: Array.isArray(p.aliases) ? p.aliases : [],
+          childProjects: Array.isArray(p.child_projects) ? p.child_projects : [],
+          parentProject: p.parent_project || "",
+          originFolders: Array.isArray(p.origin_folders) ? p.origin_folders : [],
           lastAt: (p.last_at || "").slice(0, 16)
         };
       });
@@ -482,9 +546,9 @@
               const k = it.project || it.key;
               const hit = projs.find(function (p) { return p.key === k && p.kind === it.kind; });
               if (hit) hit.deleted = true;
-              else if (k && !seen[k]) {
-                seen[k] = true;
-                projs.push({ key: k, title: it.title || k, sessions: it.block_count || 0, blocks: it.total_block_count ?? it.block_count ?? 0, matchedBlocks:it.block_count || 0, deleted: true, kind: it.kind, workspacePath: it.workspace_path || "", lastAt: (it.deleted_at || "").slice(0, 16) });
+              else if (k && !seen[it.kind + ":" + k]) {
+                seen[it.kind + ":" + k] = true;
+                projs.push({ key: k, title: it.title || k, sessions: it.block_count || 0, blocks: it.total_block_count ?? it.block_count ?? 0, matchedBlocks:it.block_count || 0, deleted: true, kind: it.kind, workspacePath: it.workspace_path || "", memoryCount: 0, boundWorkspaces: [], aliases: [], childProjects: [], originFolders: [], lastAt: (it.deleted_at || "").slice(0, 16) });
               }
             }
           });
@@ -495,27 +559,38 @@
       if(!active.some(p=>p.key===s.selectedProjectKey))s.selectedProjectKey=active[0]?.key || null;
       signature=historySignature();
       const q = (s.histQuery || "").trim();
+      const mapOrigin = function (item) {
+        return {
+          originWorkspaceKey: item.origin_workspace_key || "",
+          originWorkspaceName: item.origin_workspace_name || "",
+          originWorkspacePath: item.origin_workspace_path || item.workspace_path || "",
+          attributionSource: item.attribution_source || "",
+          viaChildProject: item.via_child_project || "",
+          viaChildDisplayName: item.via_child_display_name || "",
+        };
+      };
       if (s.histScope === "unassigned" && !q) {
-        const uRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "unassigned", grouping: "workspace", owner_id: oid }), undefined, valid);
+        s.histCurrentProjectMeta = null;
+        const uRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "unassigned", grouping: grp, include_children: incCh, owner_id: oid }), undefined, valid);
         if (!valid() || view !== viewKey() || uRes.status !== 200 || !uRes.data.ok) return;
         if (uRes.status === 200 && uRes.data.ok) {
           s.historyBlocks = (uRes.data.blocks || []).map(function (b) {
             return {
-              id: b.block_id, project: null, workspacePath: "", workspaceReason: b.reason || "", title: b.title || b.block_id,
-              sourceRef: "pg:" + b.block_id, ...historyMetadata(b),
+              id: b.block_id, project: null, workspacePath: b.workspace_path || "", workspaceReason: b.reason || "", title: b.title || b.block_id,
+              sourceRef: "pg:" + b.block_id, ...historyMetadata(b), ...mapOrigin(b),
               bm25: 0, trgm: 0, vector: 0, rrf: 1, hasAttachment: false, attachmentBytes: 0, transcript: []
             };
           });
         }
       } else if (q && s.histScope !== "trash") {
         if(s.histScope === "projects" && s.histSearchRange !== "all" && !s.selectedProjectKey){s.historyBlocks=[];s.selectedBlockId=null;return;}
-        const sRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "search", grouping: "workspace", scope: s.histScope === "unassigned" ? "unassigned" : "", project: s.histScope === "projects" && s.histSearchRange !== "all" ? s.selectedProjectKey : "", q: q, owner_id: oid }), undefined, valid);
+        const sRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "search", grouping: grp, include_children: incCh, scope: s.histScope === "unassigned" ? "unassigned" : "", project: s.histScope === "projects" && s.histSearchRange !== "all" ? s.selectedProjectKey : "", q: q, owner_id: oid }), undefined, valid);
         if (!valid() || view !== viewKey() || sRes.status !== 200 || !sRes.data.ok) return;
         if (sRes.status === 200 && sRes.data.ok) {
           s.historyBlocks = (sRes.data.items || []).map(function (it) {
             return {
               id: it.block_id, project: (it.projects && it.projects[0]) || null, workspacePath: it.workspace_path || "", workspaceReason: it.reason || "",
-              title: it.title || it.block_id, sourceRef: "pg:" + it.block_id, ...historyMetadata(it),
+              title: it.title || it.block_id, sourceRef: "pg:" + it.block_id, ...historyMetadata(it), ...mapOrigin(it),
               bm25: 0, trgm: 0, vector: 0, rrf: Math.min(1, Number(it.score || 0.5)),
               hasAttachment: false, attachmentBytes: 0, transcript: it.snippet ? ["摘要：" + it.snippet] : []
             };
@@ -527,18 +602,22 @@
           ? s.selectedProjectKey : (activeProjs[0] && activeProjs[0].key);
         s.selectedProjectKey = curKey || null;
         if (curKey) {
-          const pRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "project", grouping: "workspace", project_id: curKey, owner_id: oid }), undefined, valid);
+          const pRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "project", grouping: grp, include_children: incCh, project_id: curKey, owner_id: oid }), undefined, valid);
           if (!valid() || view !== viewKey() || pRes.status !== 200 || !pRes.data.ok) return;
           if (pRes.status === 200 && pRes.data.ok) {
+            s.histCurrentProjectMeta = pRes.data.project || null;
             s.historyBlocks = (pRes.data.blocks || []).map(function (b) {
               return {
                 id: b.block_id, project: curKey, workspacePath: b.workspace_path || (activeProjs.find(p => p.key === curKey) || {}).workspacePath || "", title: b.title || b.block_id,
-                sourceRef: "pg:" + b.block_id, ...historyMetadata(b),
+                sourceRef: "pg:" + b.block_id, ...historyMetadata(b), ...mapOrigin(b),
                 bm25: 0, trgm: 0, vector: 0, rrf: 1, hasAttachment: false, attachmentBytes: 0, transcript: []
               };
             });
           }
-        } else s.historyBlocks = [];
+        } else { s.historyBlocks = []; s.histCurrentProjectMeta = null; }
+      }
+      if (grp === "project" && s.histProjectMode === "memories" && s.selectedProjectKey) {
+        this.loadProjectMemories(false).then(function () { if (valid()) E.renderAll(); });
       }
       if (s.historyBlocks.length && (!s.selectedBlockId || !s.historyBlocks.some(function (b) { return b.id === s.selectedBlockId; }))) {
         s.selectedBlockId = s.historyBlocks[0].id;
@@ -547,6 +626,157 @@
         await this.loadBlockTurns(s.selectedBlockId);
         if(!valid())return null;
       }
+    },
+
+    async loadProjectMemories(append) {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const s = E.state;
+      const proj = s.selectedProjectKey;
+      if (!proj) { s.histMemoriesData = null; return null; }
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const prevItems = append && s.histMemoriesData && s.histMemoriesData.project === proj ? (s.histMemoriesData.items || []) : [];
+      const offset = append ? prevItems.length : 0;
+      s.histMemoriesLoading = true;
+      const res = await req("GET", "/history" + qs({
+        ...historyDateQuery(),
+        view: "memories",
+        grouping: "project",
+        project_id: proj,
+        include_children: s.histIncludeChildren ? 1 : 0,
+        include_history: s.histMemIncludeHistory ? 1 : 0,
+        content_type: s.histMemType || "",
+        q: (s.histMemQuery || "").trim(),
+        order: s.histMemOrder === "asc" ? "asc" : "desc",
+        offset: offset,
+        limit: 80,
+        owner_id: oid,
+      }));
+      if (!currentRequest(requestScope)) return null;
+      s.histMemoriesLoading = false;
+      if (res.status !== 200 || !res.data || !res.data.ok) return null;
+      if (append && prevItems.length) {
+        res.data.items = prevItems.concat(res.data.items || []);
+      }
+      s.histMemoriesData = res.data;
+      return res.data;
+    },
+
+    async loadScatteredSuggestions(projectKey, queryText, scope) {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const s = E.state;
+      const proj = String(projectKey || s.attrActiveTarget || s.selectedProjectKey || "").trim();
+      if (!proj) { s.attrScanData = null; return null; }
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      s.attrScanLoading = true;
+      const res = await req("GET", "/history" + qs({
+        view: "scattered",
+        grouping: "project",
+        project_id: proj,
+        q: String(queryText != null ? queryText : (s.attrScanQuery || "")).trim(),
+        scope: String(scope || "all"),
+        limit: 80,
+        owner_id: oid,
+      }));
+      if (!currentRequest(requestScope)) return null;
+      s.attrScanLoading = false;
+      if (res.status !== 200 || !res.data || !res.data.ok) return null;
+      s.attrScanData = res.data;
+      return res.data;
+    },
+
+    async fetchProjectBlocks(projectKey) {
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("GET", "/history" + qs({
+        view: "project",
+        project_id: String(projectKey || ""),
+        grouping: "project",
+        include_children: "0",
+        owner_id: oid,
+      }));
+      return (res.status === 200 && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || ("http_" + res.status) };
+    },
+
+    async fetchProjectMemories(projectKey, opts) {
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const o = opts && typeof opts === "object" ? opts : {};
+      const res = await req("GET", "/history" + qs({
+        view: "memories",
+        grouping: "project",
+        project_id: String(projectKey || ""),
+        include_children: "0",
+        include_history: o.includeHistory ? "1" : "0",
+        content_type: o.contentType || "",
+        q: o.q || "",
+        order: o.order || "desc",
+        offset: String(Math.max(0, Number(o.offset) || 0)),
+        limit: String(Math.min(200, Math.max(1, Number(o.limit) || 200))),
+        owner_id: oid,
+      }));
+      return (res.status === 200 && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || ("http_" + res.status) };
+    },
+
+    async fetchBlockTurns(blockId, offset, limit) {
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("GET", "/history" + qs({
+        view: "turns",
+        block_id: String(blockId || ""),
+        offset: String(Math.max(0, Number(offset) || 0)),
+        limit: String(Math.min(200, Math.max(1, Number(limit) || 100))),
+        owner_id: oid,
+      }));
+      return (res.status === 200 && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || ("http_" + res.status) };
+    },
+
+    async postHistoryManage(action, payload) {
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("POST", "/history/manage", { ...(payload || {}), action: action, owner_id: oid });
+      return (res.status === 200 && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || ("http_" + res.status) };
+    },
+
+    async loadAttributionRules() {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("GET", "/history" + qs({ view: "attribution_rules", grouping: "project", owner_id: oid }));
+      if (!currentRequest(requestScope) || res.status !== 200 || !res.data.ok) return null;
+      E.state.histAttributionRules = res.data;
+      return res.data;
+    },
+
+    async mutateHistoryAttribution(action, payload, okMsg) {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("POST", "/history/manage", { ...(payload || {}), action: action, owner_id: oid });
+      if (!currentRequest(requestScope)) return null;
+      if (res.status !== 200 || !res.data.ok) {
+        E.toast("项目归属操作失败：" + ((res.data && res.data.error) || res.status), "danger");
+        return null;
+      }
+      const doc = root.document;
+      const leftTop = doc?.getElementById("attr-left-list")?.scrollTop || 0;
+      const rightTop = doc?.getElementById("attr-right-list")?.scrollTop || 0;
+      const pmTop = doc?.getElementById("pm-stage-scroll")?.scrollTop || 0;
+      await Promise.all([this.loadHistory(), this.loadAttributionRules()]);
+      if (!currentRequest(requestScope)) return null;
+      const syncNote = typeof E.formatDbSyncSummary === "function" ? E.formatDbSyncSummary(res.data.db_sync) : "";
+      E.toast((okMsg || "项目归属已更新") + syncNote);
+      E.renderAll();
+      if (doc) {
+        const nl = doc.getElementById("attr-left-list");
+        const nr = doc.getElementById("attr-right-list");
+        const np = doc.getElementById("pm-stage-scroll");
+        if (nl) nl.scrollTop = leftTop;
+        if (nr) nr.scrollTop = rightTop;
+        if (np) np.scrollTop = pmTop;
+      }
+      return res.data;
     },
 
     async manageHistoryProject(action, key, title) {
@@ -573,8 +803,9 @@
       const valid = () => currentRequest(requestScope) && epoch === evolutionEpoch;
       const s = E.state;
       const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
-      const effects = s.ownerId && !oid && s.route === "evolution" && s.evoSubtab === "metrics";
-      const pitfalls = s.ownerId && !oid && s.route === "evolution" && s.evoSubtab === "errsig";
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : !oid;
+      const effects = s.ownerId && canOps && s.route === "evolution" && s.evoSubtab === "metrics";
+      const pitfalls = s.ownerId && canOps && s.route === "evolution" && s.evoSubtab === "errsig";
       const res = await req("GET", "/evolution-and-skills" + qs({ owner_id: oid, include_effects: effects ? 1 : undefined, include_pitfalls: pitfalls ? 1 : undefined }), undefined, valid);
       if(!valid())return null;
       if (res.status === 200 && res.data.ok) {
@@ -658,12 +889,20 @@
       if(!currentRequest(requestScope))return null;
       if (res.status === 200 && res.data.ok) {
         s.liveControl = res.data;
+        s.teamAccess = res.data.team_access || null;
+        if (Array.isArray(res.data.libraries)) {
+          s.availableLibraries = res.data.libraries;
+          if (s.libraryCtx && !s.availableLibraries.some(function (lib) { return lib.id === s.libraryCtx; })) {
+            s.libraryCtx = s.ownerId;
+          }
+          this.syncLibrarySelect();
+        }
         s.controlUsers = []; s.grants = []; s.agents = [];
         if (Array.isArray(res.data.users)) {
           s.controlUsers = res.data.users.map(function (u) {
             return {
-              id: u.id, displayName: u.display_name || u.id, isAdmin: !!u.is_admin,
-              enabled: !!u.enabled, revision: u.revision || 0, activeSessions: null
+              id: u.id, displayName: u.display_name || u.id, openId: u.open_id || "",
+              isAdmin: !!u.is_admin, enabled: !!u.enabled, revision: u.revision || 0, activeSessions: null
             };
           });
         }
@@ -694,7 +933,7 @@
       const res = await req("POST", "/control/action", body);
       if(!currentRequest(requestScope))return null;
       if (res.status !== 200 || !res.data.ok) {
-        E.toast("权限变更失败：" + (res.data.error || res.status), "danger");
+        E.toast("权限变更失败：" + (res.data.detail || res.data.error || res.status), "danger");
         return false;
       }
       await this.loadControl();
@@ -702,6 +941,22 @@
       E.toast("控制面权限已保存至 PG");
       E.renderAll();
       return true;
+    },
+
+    async postControlTeamAction(body, okMsg) {
+      const requestScope = requestContext();
+      const res = await req("POST", "/control/action", body);
+      if (!currentRequest(requestScope)) return null;
+      if ((res.status !== 200 && res.status !== 201) || !res.data || !res.data.ok) {
+        E.toast("操作失败：" + ((res.data && (res.data.detail || res.data.error)) || res.status), "danger");
+        return null;
+      }
+      const data = res.data;
+      await this.loadControl();
+      if (!currentRequest(requestScope)) return data;
+      if (okMsg) E.toast(okMsg);
+      E.renderAll();
+      return data;
     },
 
     async refreshExperienceViews() {
@@ -778,12 +1033,16 @@
       return !!active && currentRequest(active);
     },
 
-    async decideProposal(uid, verdict, reason, edits, note = "") {
+    async decideProposal(uid, verdict, reason, edits, note = "", options = null) {
       if (this.reviewSubmitting(uid)) return false;
       const scope = requestContext();
+      const found = E.findInboxProposal ? E.findInboxProposal(uid) : E.state.proposals.find(x => x.uid === uid);
+      const prev = found ? Object.assign({}, found) : null;
+      const wantReveal = !!(options && options.revealInPlace);
       const onCard = () => currentRequest(scope) && E.state.route === "review-inbox" && E.state.selectedProposalUid === uid;
       reviewSubmissions.set(uid, scope);
       let updated = false;
+      let stayedOnCard = false;
       try {
         if (onCard()) E.renderAll({onlyDetail:true});
         const res = await req("POST", "/review-inbox/decide", { proposal_uid: uid, user_verdict: verdict, user_reason: reason, edited_payload: edits, note: note });
@@ -802,13 +1061,42 @@
           if (E.state.route !== "review-inbox" || onCard()) E.toast(message, "danger");
           return false;
         }
-        await this.loadInbox();
+        if (res.data.counts) {
+          E.state.liveMetrics = Object.assign({}, E.state.liveMetrics, {
+            pending_live: res.data.counts.live,
+            pending_backfill: res.data.counts.backfill
+          });
+        }
+        if (res.data.track_agreement) E.state.trackAgreement = res.data.track_agreement;
+        stayedOnCard = wantReveal && !!prev && onCard() && E.state.inboxView !== "reviewed";
+        if (stayedOnCard) {
+          const rev = res.data.review || { user_verdict: verdict, user_reason: reason || null, note: note || "" };
+          E.state.revealedProposal = Object.assign({}, prev, {
+            status: verdict === "reject" ? "rejected" : "approved",
+            rejectReason: verdict === "reject" ? (reason || rev.user_reason || null) : null,
+            review: rev,
+            gateVerdict: res.data.gate_verdict !== undefined ? res.data.gate_verdict : prev.gateVerdict,
+            gateReason: res.data.gate_reason || "",
+            confidence: res.data.gate_confidence != null ? res.data.gate_confidence : null,
+            gateChain: Array.isArray(res.data.gate_chain) ? res.data.gate_chain : (prev.gateChain || []),
+            gateAgreement: res.data.gate_agreement === true || res.data.gate_agreement === false ? res.data.gate_agreement : null,
+            decisionState: res.data.state || (verdict === "reject" ? "rejected" : "accepted"),
+            _revealedAfterSubmit: true
+          });
+          E.state.selectedProposalUid = uid;
+          E.state.editingUid = null;
+          E.state.rejectBoxOpen = false;
+          await this.loadInbox({ keepReveal: true });
+        } else {
+          if (wantReveal && !onCard() && E.state.route === "review-inbox") E.toast("上一条审阅已提交", "info");
+          await this.loadInbox();
+        }
         if (!currentRequest(scope)) return null;
         updated = true;
         return true;
       } finally {
         if (reviewSubmissions.get(uid) === scope) reviewSubmissions.delete(uid);
-        if (currentRequest(scope) && updated) E.renderAll({preserveReviewEditor:true});
+        if (currentRequest(scope) && updated) E.renderAll({preserveReviewEditor: !stayedOnCard});
         else if (onCard()) E.renderAll({onlyDetail:true});
       }
     },

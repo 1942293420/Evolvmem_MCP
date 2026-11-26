@@ -71,7 +71,7 @@ TOOL_ACTIONS = MappingProxyType({
                      'continuity_find', 'continuity_list', 'continuity_resume',
                      'session_archive_status'), 'read'),
     **dict.fromkeys(('memory_add', 'memory_replace', 'memory_remove', 'memory_publish',
-                     'session_archive_upload', 'session_archive_retry', 'session_archive_assign',
+                     'session_archive_upload', 'session_archive_retry', 'session_archive_assign', 'session_archive_title_sync',
                      'experience_record', 'continuity_begin', 'continuity_checkpoint',
                      'context_record_outcome', 'context_confirm', 'context_sweep'), 'write'),
     'library_acl_update': 'admin',

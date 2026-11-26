@@ -9,6 +9,7 @@ def _id(value):
 
 
 def _relationship(payload):
+    sid = _id(payload.get('id'))
     source = payload.get('source')
     base = payload.get('history_base')
     base = base if isinstance(base, dict) else {}
@@ -17,11 +18,21 @@ def _relationship(payload):
     base_parent = _id(base.get('thread_id'))
     if system_parent or (isinstance(source, dict) and 'subagent' in source):
         return 'subagent', system_parent or fork_parent, None, False
-    parent = fork_parent or base_parent
-    cutoff = payload.get('forked_from_ordinal_exclusive', base.get('end_ordinal_exclusive'))
+    # Codex Desktop >= 0.169.1 splits long threads into paginated rollouts where Page 2+
+    # sets history_mode='paginated' and history_base.thread_id == payload['id'].
+    self_paginated = bool(
+        sid and base_parent == sid and payload.get('history_mode') == 'paginated'
+        and fork_parent != sid
+    )
+    eff_base_parent = '' if self_paginated else base_parent
+    parent = fork_parent or eff_base_parent
+    if self_paginated:
+        cutoff = payload.get('forked_from_ordinal_exclusive')
+    else:
+        cutoff = payload.get('forked_from_ordinal_exclusive', base.get('end_ordinal_exclusive'))
     ordinal = cutoff if type(cutoff) is int and cutoff >= 0 else None
-    conflict = bool(fork_parent and base_parent and fork_parent != base_parent)
-    if parent and ordinal is not None and base.get('end_ordinal_exclusive', ordinal) != ordinal:
+    conflict = bool(fork_parent and eff_base_parent and fork_parent != eff_base_parent)
+    if not self_paginated and parent and ordinal is not None and base.get('end_ordinal_exclusive', ordinal) != ordinal:
         conflict = True
     return ('fork' if parent else 'root'), parent, ordinal if parent else None, conflict
 
@@ -42,6 +53,8 @@ class CodexThreadHistory:
         self.thread_kind = 'unknown'
         self.fork_ordinal = None
         self.started_at = ''
+        self.continuation_base_ordinal = None
+        self.continuation_base_byte_offset = None
         self._has_header = False
         self._ancestors = set()
         self._inherited = False
@@ -62,6 +75,14 @@ class CodexThreadHistory:
                 self.thread_kind, self.parent_session_id, self.fork_ordinal = relation, parent, ordinal
                 stamp = payload.get('timestamp') or row.get('timestamp')
                 self.started_at = stamp if isinstance(stamp, str) else ''
+                if (sid and payload.get('history_mode') == 'paginated'
+                        and isinstance(payload.get('history_base'), dict)
+                        and _id(payload['history_base'].get('thread_id')) == sid
+                        and _id(payload.get('forked_from_id')) != sid):
+                    end_ord = payload['history_base'].get('end_ordinal_exclusive')
+                    end_off = payload['history_base'].get('end_byte_offset')
+                    self.continuation_base_ordinal = end_ord if type(end_ord) is int and end_ord >= 0 else None
+                    self.continuation_base_byte_offset = end_off if type(end_off) is int and end_off >= 0 else None
                 if sid:
                     self.ids.add(sid)
                 if parent:
@@ -100,4 +121,6 @@ class CodexThreadHistory:
         return dict(reason=reason, workspace_path=next(iter(self.paths.values())) if reason == 'verified' else '',
                     native_ids=sorted(self.ids), native_session_id=self.session_id, thread_kind=self.thread_kind,
                     parent_session_id=self.parent_session_id, fork_parent_ordinal_exclusive=self.fork_ordinal,
-                    unverified_inline_tail=self._inherited)
+                    unverified_inline_tail=self._inherited,
+                    continuation_base_ordinal=self.continuation_base_ordinal,
+                    continuation_base_byte_offset=self.continuation_base_byte_offset)

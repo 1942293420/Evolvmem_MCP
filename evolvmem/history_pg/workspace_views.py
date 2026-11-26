@@ -41,9 +41,35 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
         self._dates = HistoryDateRange(date_from, date_to)
         super().__init__(*args, **kwargs)
 
-    def _blocks(self, *, include_workspace_trash: bool = False, include_all_trash: bool = False, include_memberships: bool = False, apply_dates: bool = True) -> list[dict[str, Any]]:
+    def _blocks(self, *, include_workspace_trash: bool = False, include_all_trash: bool = False, include_memberships: bool = False, apply_dates: bool = True, focus_block: str | None = None) -> list[dict[str, Any]]:
         visibility = 'TRUE' if include_all_trash else _LEGACY_VISIBLE_BLOCK_SQL if include_workspace_trash else _VISIBLE_BLOCK_SQL
         with self._cfg.connect(self._dbname, role_kind='reader') as conn:
+            focus_filter = ''
+            params = [BLOCK_INDEX_PREFIX, FOLDER_INDEX_PREFIX]
+            if focus_block is not None:
+                focus = conn.execute(
+                    'SELECT b.native_session_id,m.value FROM em_history.blocks b '
+                    'LEFT JOIN em_history.candidate_meta m ON m.key=%s || b.block_id '
+                    f'WHERE b.block_id=%s AND {visibility}', (BLOCK_INDEX_PREFIX, focus_block),
+                ).fetchone()
+                if not focus:
+                    return []
+                try:
+                    metadata = json.loads(focus[1] or '{}')
+                except (ValueError, TypeError):
+                    metadata = {}
+                metadata = metadata if isinstance(metadata, dict) else {}
+                native_id = metadata.get('native_session_id') or focus[0] or ''
+                related = [s for s in (focus[0], native_id, metadata.get('parent_session_id')) if isinstance(s, str) and s]
+                # Include duplicate native IDs so the normal ambiguity and device
+                # tests still apply. Only this family's metadata crosses the wire.
+                parsed = "(CASE WHEN pg_input_is_valid(m.value,'jsonb') THEN m.value::jsonb END)"
+                focus_filter = (
+                    " AND (b.block_id=%s OR (b.adapter='codex' AND (b.native_session_id=ANY(%s) "
+                    f"OR {parsed}->>'native_session_id'=ANY(%s) "
+                    f"OR NULLIF({parsed}->>'parent_session_id','')=%s)))"
+                )
+                params.extend((focus_block, related, related, native_id))
             rows = conn.execute(
                 'SELECT b.block_id,b.title,b.adapter,b.message_count,b.turn_count,'
                 'b.observed_first_at,b.observed_last_at,b.attachment_recovered,m.value,f.value,'
@@ -51,8 +77,8 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
                 'FROM em_history.blocks b '
                 'LEFT JOIN em_history.candidate_meta m ON m.key = %s || b.block_id '
                 'LEFT JOIN em_history.candidate_meta f ON f.key = %s || b.block_id '
-                f'WHERE {visibility} ORDER BY b.observed_last_at DESC,b.block_id',
-                (BLOCK_INDEX_PREFIX, FOLDER_INDEX_PREFIX),
+                f'WHERE {visibility}{focus_filter} ORDER BY b.observed_last_at DESC,b.block_id',
+                params,
             ).fetchall()
         result = []
         by_thread = {}
@@ -174,7 +200,7 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
     def block_page(self, block_id: str) -> dict[str, Any]:
         result = super().block_page(block_id)
         if result.get('ok'):
-            block = next((b for b in self._blocks(apply_dates=False) if b['block_id'] == unquote(block_id)), None)
+            block = next((b for b in self._blocks(apply_dates=False, focus_block=unquote(block_id)) if b['block_id'] == unquote(block_id)), None)
             if block is None:
                 return {'ok': False, 'error': 'block_not_found'}
             result['block'].update({field: block[field] for field in (*_THREAD_FIELDS, 'projects', 'workspace_path', 'workspace_reason', 'observed_first_at', 'observed_last_at', 'time_basis')})
@@ -187,7 +213,7 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
                         tail: bool = False, expected_revision: str | None = None) -> dict[str, Any]:
         result = super().block_turn_page(block_id, offset=offset, limit=limit, tail=tail, expected_revision=expected_revision)
         if result.get('ok'):
-            block = next((b for b in self._blocks(apply_dates=False) if b['block_id'] == unquote(block_id)), None)
+            block = next((b for b in self._blocks(apply_dates=False, focus_block=unquote(block_id)) if b['block_id'] == unquote(block_id)), None)
             if block is None:
                 return {'ok': False, 'error': 'block_not_found'}
             result['time_basis'] = block['time_basis']

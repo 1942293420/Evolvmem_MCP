@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -339,13 +340,55 @@ class ConsoleService:
         return {k: (bool(row[k]) if k in ('enabled', 'is_admin', 'lan_enabled') else row[k])
                 for k in ('id', 'display_name', 'enabled', 'is_admin', 'open_id', 'lan_enabled', 'revision')}
 
+    def _pg_connectivity_snapshot(self):
+        """Probe explicit PG backend readiness without reading implicit host config defaults."""
+        if not self.pg_mode:
+            return None, False
+        pg_hist_cfg = None
+        hist_cfg_path = (os.environ.get('EVOLVMEM_HISTORY_PG_CONFIG') or '').strip()
+        if hist_cfg_path and Path(hist_cfg_path).expanduser().is_file():
+            try:
+                from evolvmem.history_pg.config import load_pg_history_config
+                pg_hist_cfg = load_pg_history_config()
+            except (ValueError, OSError, RuntimeError):
+                pg_hist_cfg = None
+        pg_exp_ready = False
+        exp_cfg_path = (os.environ.get('EVOLVMEM_EXPERIENCE_PG_CONFIG') or '').strip()
+        exp_dsn = (os.environ.get('EVOLVMEM_EXPERIENCE_PG_DSN') or '').strip()
+        if (exp_cfg_path and Path(exp_cfg_path).expanduser().is_file()) or exp_dsn:
+            try:
+                from evolvmem.experience_v2.pg_experience_store import (
+                    PgExperienceUnavailableError,
+                    load_pg_experience_settings,
+                )
+                load_pg_experience_settings()
+                pg_exp_ready = True
+            except (PgExperienceUnavailableError, ValueError, OSError):
+                pg_exp_ready = False
+        return pg_hist_cfg, pg_exp_ready
+
     @staticmethod
-    def _library_view(actor, owner, source, perms, *, counts=False, inspect=False, search=None):
+    def _pg_owner_connectivity(owner, pg_history_cfg, pg_exp_ready):
+        if not owner.get('enabled'):
+            return False, False
+        pg_hist = False
+        if pg_history_cfg is not None:
+            try:
+                pg_hist = bool(pg_history_cfg.resolve_user_history_db(owner['id']))
+            except ValueError:
+                pg_hist = False
+        return pg_hist, bool(pg_exp_ready)
+
+    @staticmethod
+    def _library_view(actor, owner, source, perms, *, counts=False, inspect=False, search=None,
+                      pg_history_connected=False, pg_experience_connected=False):
         history, experience = perms
         env = json.loads(source['history_environ']) if source else {}
         candidate = env.get('EVOLVMEM_HISTORY_CANDIDATE_DB')
-        history_connected = bool(candidate and Path(candidate).is_file() and env.get('EVOLVMEM_HISTORY_CANDIDATE_TOKEN_FILE'))
-        experience_connected = bool(source and source['data_dir'] and (Path(source['data_dir']) / 'memory.db').is_file())
+        sqlite_history = bool(candidate and Path(candidate).is_file() and env.get('EVOLVMEM_HISTORY_CANDIDATE_TOKEN_FILE'))
+        sqlite_experience = bool(source and source['data_dir'] and (Path(source['data_dir']) / 'memory.db').is_file())
+        history_connected = sqlite_history or bool(pg_history_connected)
+        experience_connected = sqlite_experience or bool(pg_experience_connected)
         result = {
             'id': owner['id'], 'display_name': owner['display_name'], 'enabled': bool(owner['enabled']),
             'can_read_history': history, 'can_read_experience': experience,
@@ -359,9 +402,9 @@ class ConsoleService:
                                      else 'partially_connected' if result['connected'] else 'not_connected')
         if counts:
             if history:
-                result['history_count'] = ConsoleService._history_count(env) if history_connected else 0
+                result['history_count'] = ConsoleService._history_count(env) if sqlite_history else 0
             if experience:
-                result['experience_count'] = ConsoleService._experience(source, {'origin': 'manual'}, None, search=search)['total'] if experience_connected else 0
+                result['experience_count'] = ConsoleService._experience(source, {'origin': 'manual'}, None, search=search)['total'] if sqlite_experience else 0
         return result
 
     def _permissions(self, conn, actor, owner, *, inspect=False):
@@ -456,8 +499,21 @@ class ConsoleService:
             return (bool(g['history_read']), bool(g['experience_read'])) if g else (False, False)
 
         ordered = sorted(users, key=lambda u: (0 if u['id'] == actor['id'] else 1, u['display_name'], u['id']))
+        pg_hist_cfg, pg_exp_ready = self._pg_connectivity_snapshot()
+
+        def _lib_view(owner, perm_pair, *, counts=False, force_inspect=None):
+            pg_hist, pg_exp = self._pg_owner_connectivity(owner, pg_hist_cfg, pg_exp_ready)
+            return self._library_view(
+                actor, owner, owner, perm_pair,
+                counts=counts,
+                inspect=inspect if force_inspect is None else force_inspect,
+                search=self.experience_search,
+                pg_history_connected=pg_hist,
+                pg_experience_connected=pg_exp,
+            )
+
         if path == '/me' and method == 'GET':
-            libs = [self._library_view(actor, o, o, perms(o), inspect=inspect, search=self.experience_search)
+            libs = [_lib_view(o, perms(o))
                     for o in ordered if (o['enabled'] or actor['is_admin']) and any(perms(o))]
             return actor, '', '', (200, JSON, {
                 'ok': True, 'current_user': {'id': actor['id'], 'display_name': actor['display_name'], 'is_admin': bool(actor['is_admin'])},
@@ -465,7 +521,7 @@ class ConsoleService:
                 'policy': {'cross_user_write': False, 'new_accounts_lan_provisioned': False, 'default_cross_user_read': False},
             })
         if path == '/libraries' and method == 'GET':
-            libs = [self._library_view(actor, o, o, perms(o), counts=True, inspect=inspect, search=self.experience_search)
+            libs = [_lib_view(o, perms(o), counts=True)
                     for o in ordered if (o['enabled'] or actor['is_admin']) and any(perms(o))]
             return actor, '', '', (200, JSON, {'ok': True, 'libraries': libs})
         if path == '/skills' and method == 'GET':
@@ -477,7 +533,7 @@ class ConsoleService:
                 raise ConsoleError('skill_not_found', 404) from None
         if path == '/users' and method == 'GET':
             self._admin(actor)
-            out = [{**self._account(r), **self._library_view(actor, r, r, (True, True), inspect=True, search=self.experience_search),
+            out = [{**self._account(r), **_lib_view(r, (True, True), force_inspect=True),
                     'login_bound': bool(r['open_id']), 'lan_state': 'existing_identity' if r['lan_enabled'] else 'not_provisioned'}
                    for r in users]
             return actor, '', '', (200, JSON, {'ok': True, 'users': out, 'pending': self._pg_store.list_pending(self._expected_owner_id)})

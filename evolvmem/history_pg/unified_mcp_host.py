@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import threading
 import time
 from typing import Any
@@ -30,6 +32,7 @@ from evolvmem.experience_v2.writer import ExperienceWriteError
 from evolvmem.history_pg.candidate_reader import PgHistoryCandidateReader
 from evolvmem.history_pg import history_mcp
 from evolvmem.history_pg.capture_store import PgCaptureStore
+from evolvmem.history_pg.capture_v3 import title_sync_spec, upload_spec
 from evolvmem.history_pg.config import (
     HistoryPgBusyError,
     PgHistoryConfig,
@@ -40,13 +43,14 @@ from evolvmem.history_pg.config import (
 from evolvmem.history_pg.continuity_store import PgContinuityStore
 from evolvmem.lan_sharing import LanError
 from evolvmem.library_foundation import FoundationError, RequestIdentity
+from evolvmem.library_host import PROTOCOLS
 
 _EXP_V2_TOOLS = tuple(exp_v2_mcp.EXPERIENCE_V2_MCP_SPECS.keys())
 _MANUAL_EXP_TOOLS = tuple(manual_experience_mcp.MANUAL_EXPERIENCE_SPECS.keys())
 _TOOL_NAMES = (
     "memory_status", "context_session_start", "context_project_recall", "context_search", "context_read", "context_status",
     "continuity_begin", "continuity_find", "continuity_resume", "continuity_checkpoint", "continuity_list",
-    "experience_delivery_list", "experience_delivery_confirm", "experience_recall", "session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry",
+    "experience_delivery_list", "experience_delivery_confirm", "experience_recall", "session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry", "session_archive_title_sync",
     "history_projects", "history_search", "history_block",
     *_EXP_V2_TOOLS, *_MANUAL_EXP_TOOLS,
 )
@@ -105,6 +109,9 @@ class UnifiedMcpHost:
         allow_sleep_probe: bool = False,
         experience_config_path: Path | str | None = None,
         data_dir: Path | str | None = None,
+        config_path: Path | str | None = None,
+        pg_config_path: Path | str | None = None,
+        activity_path: Path | str | None = None,
     ) -> None:
         self.pg_config = pg_config
         self.experience_config_path = str(experience_config_path) if experience_config_path else ""
@@ -123,12 +130,247 @@ class UnifiedMcpHost:
         self.delivery = TransportReceipts(receipt_root / "mcp-delivery-receipts", self._exp_settings)
         self._lock = threading.Lock()
         self._principal_to_user: dict[str, str] = {}
+        self._cred_meta: dict[str, dict[str, str]] = {}
+        self._config_path = Path(config_path).expanduser() if config_path else None
+        self._pg_config_path = Path(pg_config_path).expanduser() if pg_config_path else None
+        self._config_sig: tuple[int, int] | None = self._file_sig(self._config_path)
+        self._pg_config_sig: tuple[int, int] | None = self._file_sig(self._pg_config_path)
+        self._last_reload_check: float = 0.0
+        env_act = str(os.environ.get("EVOLVMEM_MCP_ACTIVITY_FILE") or "").strip()
+        if activity_path is not None:
+            self._activity_path: Path | None = Path(activity_path).expanduser()
+        elif env_act:
+            self._activity_path = Path(env_act).expanduser()
+        elif self._config_path is not None:
+            self._activity_path = self._config_path.parent / "mcp-client-activity.json"
+        else:
+            self._activity_path = None
+        self._activity_lock = threading.Lock()
+        self._activity_users: dict[str, dict[str, Any]] = self._load_activity_file(self._activity_path)
+        self._activity_dirty = False
+        self._activity_event = threading.Event()
+        self._activity_stop = threading.Event()
+        self._activity_thread: threading.Thread | None = None
+        if self._activity_path is not None:
+            t = threading.Thread(target=self._activity_flush_loop, name="evolvmem-mcp-activity", daemon=True)
+            t.start()
+            self._activity_thread = t
+
+    @staticmethod
+    def _load_activity_file(path: Path | None) -> dict[str, dict[str, Any]]:
+        if path is None or not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(raw, dict) or not isinstance(raw.get("users"), dict):
+            return {}
+        return {
+            str(uid).strip().lower(): dict(meta)
+            for uid, meta in raw["users"].items()
+            if str(uid).strip() and isinstance(meta, dict)
+        }
+
+    def _flush_activity_now(self) -> None:
+        if self._activity_path is None:
+            return
+        with self._activity_lock:
+            if not self._activity_dirty:
+                return
+            snapshot = {
+                "version": 1,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "users": deepcopy(self._activity_users),
+            }
+            self._activity_dirty = False
+        tmp = self._activity_path.parent / f".{self._activity_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        try:
+            self._activity_path.parent.mkdir(parents=True, exist_ok=True)
+            raw = (json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, raw)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(str(tmp), 0o600)
+            os.replace(str(tmp), str(self._activity_path))
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            with self._activity_lock:
+                self._activity_dirty = True
+
+    def _activity_flush_loop(self) -> None:
+        while not self._activity_stop.is_set():
+            triggered = self._activity_event.wait(timeout=2.0)
+            self._activity_event.clear()
+            if triggered and not self._activity_stop.is_set():
+                time.sleep(0.5)
+            self._flush_activity_now()
+
+    def close(self) -> None:
+        """Stop the background telemetry flusher and persist pending activity."""
+        self._activity_stop.set()
+        self._activity_event.set()
+        if self._activity_thread is not None and self._activity_thread.is_alive():
+            self._activity_thread.join(timeout=1.5)
+        self._flush_activity_now()
+
+    def record_activity(
+        self,
+        identity: RequestIdentity,
+        *,
+        event: str,
+        tool: str = "",
+        client_name: str = "",
+        client_ip: str = "",
+    ) -> None:
+        """Non-blocking client connection telemetry (stores zero secrets)."""
+        try:
+            with self._lock:
+                meta = dict(self._cred_meta.get(identity.credential_id) or {})
+                fallback_uid = self._principal_to_user.get(identity.principal_id, "")
+            uid = str(meta.get("user_id") or fallback_uid or "").strip().lower()
+            if not uid:
+                return
+            dev_id = str(meta.get("device_id") or "default").strip() or "default"
+            tok_id = str(meta.get("token_id") or "").strip()[:12]
+            now = datetime.now(timezone.utc).isoformat()
+            ev = str(event or "mcp").strip()[:80]
+            tl = str(tool or "").strip()[:80]
+            cn = str(client_name or "").strip()[:80]
+            ip = str(client_ip or "").strip()[:64]
+            with self._activity_lock:
+                u = self._activity_users.get(uid)
+                if not isinstance(u, dict):
+                    u = {
+                        "first_seen_at": now,
+                        "request_count": 0,
+                        "mcp_request_count": 0,
+                        "zip_download_count": 0,
+                        "devices": {},
+                    }
+                    self._activity_users[uid] = u
+                if not u.get("first_seen_at"):
+                    u["first_seen_at"] = now
+                u["last_seen_at"] = now
+                u["last_event"] = ev
+                if tl:
+                    u["last_tool"] = tl
+                if cn:
+                    u["last_client"] = cn
+                u["last_device_id"] = dev_id
+                if tok_id:
+                    u["last_token_id"] = tok_id
+                if ip:
+                    u["last_ip"] = ip
+                u["request_count"] = int(u.get("request_count") or 0) + 1
+                if ev == "zip_download":
+                    u["zip_downloaded_at"] = now
+                    u["zip_download_count"] = int(u.get("zip_download_count") or 0) + 1
+                else:
+                    u["last_mcp_at"] = now
+                    u["mcp_request_count"] = int(u.get("mcp_request_count") or 0) + 1
+                devs = u.get("devices")
+                if not isinstance(devs, dict):
+                    devs = {}
+                    u["devices"] = devs
+                d = devs.get(dev_id)
+                if not isinstance(d, dict):
+                    d = {
+                        "first_seen_at": now,
+                        "request_count": 0,
+                        "mcp_request_count": 0,
+                    }
+                    devs[dev_id] = d
+                if tok_id:
+                    d["token_id"] = tok_id
+                d["last_seen_at"] = now
+                d["last_event"] = ev
+                if tl:
+                    d["last_tool"] = tl
+                if cn:
+                    d["last_client"] = cn
+                if ip:
+                    d["last_ip"] = ip
+                d["request_count"] = int(d.get("request_count") or 0) + 1
+                if ev == "zip_download":
+                    d["zip_downloaded_at"] = now
+                else:
+                    d["mcp_request_count"] = int(d.get("mcp_request_count") or 0) + 1
+                self._activity_dirty = True
+                self._activity_event.set()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _file_sig(path: Path | None) -> tuple[int, int] | None:
+        if path is None:
+            return None
+        try:
+            st = path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
+    def _maybe_reload_configs(self, *, force: bool = False) -> None:
+        cfg_path = getattr(self, "_config_path", None)
+        pg_cfg_path = getattr(self, "_pg_config_path", None)
+        if cfg_path is None and pg_cfg_path is None:
+            return
+        now_m = time.monotonic()
+        if not force and (now_m - self._last_reload_check) < 0.5:
+            return
+        with self._lock:
+            now_m = time.monotonic()
+            if not force and (now_m - self._last_reload_check) < 0.5:
+                return
+            self._last_reload_check = now_m
+            if self._config_path is not None:
+                sig = self._file_sig(self._config_path)
+                if sig is not None and sig != self._config_sig:
+                    try:
+                        raw = json.loads(self._config_path.read_text(encoding="utf-8"))
+                        if isinstance(raw, dict) and isinstance(raw.get("tokens"), dict):
+                            self.tokens = dict(raw["tokens"])
+                            self._config_sig = sig
+                    except (OSError, ValueError, TypeError):
+                        pass
+            if self._pg_config_path is not None:
+                psig = self._file_sig(self._pg_config_path)
+                if psig is not None and psig != self._pg_config_sig:
+                    try:
+                        raw_pg = json.loads(self._pg_config_path.read_text(encoding="utf-8"))
+                        if isinstance(raw_pg, dict):
+                            if isinstance(raw_pg.get("user_history_dbs"), dict):
+                                new_user_dbs = {str(k): str(v) for k, v in raw_pg["user_history_dbs"].items() if k and v}
+                                self.pg_config.user_history_dbs.update(new_user_dbs)
+                                for stale_k in list(self.pg_config.user_history_dbs.keys()):
+                                    if stale_k not in new_user_dbs:
+                                        self.pg_config.user_history_dbs.pop(stale_k, None)
+                            if isinstance(raw_pg.get("device_dbs"), dict):
+                                new_dev_dbs = {str(k): str(v) for k, v in raw_pg["device_dbs"].items() if k and v}
+                                self.pg_config.device_dbs.update(new_dev_dbs)
+                                for stale_k in list(self.pg_config.device_dbs.keys()):
+                                    if stale_k not in new_dev_dbs:
+                                        self.pg_config.device_dbs.pop(stale_k, None)
+                            self._pg_config_sig = psig
+                    except (OSError, ValueError, TypeError):
+                        pass
 
     def authenticate(self, token: str, *, deadline=None) -> RequestIdentity | None:
         if not token:
             return None
+        self._maybe_reload_configs(force=False)
         tok_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
         entry = self.tokens.get(tok_sha)
+        if not entry:
+            self._maybe_reload_configs(force=True)
+            entry = self.tokens.get(tok_sha)
         if not entry:
             return None
         user_id = str(entry.get("user_id") or "")
@@ -148,11 +390,21 @@ class UnifiedMcpHost:
         if user_row is None or not user_row.get("enabled"):
             return None
         principal_id = str(user_row["principal_id"])
+        cred_id = _uuid_for("cred", tok_sha)
         with self._lock:
             self._principal_to_user[principal_id] = user_id
+            cred_meta = getattr(self, "_cred_meta", None)
+            if cred_meta is None:
+                cred_meta = {}
+                self._cred_meta = cred_meta
+            cred_meta[cred_id] = {
+                "user_id": user_id,
+                "device_id": dev_label,
+                "token_id": tok_sha[:12],
+            }
         return RequestIdentity(
             principal_id=principal_id,
-            credential_id=_uuid_for("cred", tok_sha),
+            credential_id=cred_id,
             device_id=_uuid_for("dev", dev_label),
             credential_epoch=1,
         )
@@ -245,6 +497,10 @@ class UnifiedMcpHost:
                 specs.append(deepcopy(exp_v2_mcp.EXPERIENCE_V2_MCP_SPECS[name]))
             elif name in manual_experience_mcp.MANUAL_EXPERIENCE_SPECS:
                 specs.append(deepcopy(manual_experience_mcp.MANUAL_EXPERIENCE_SPECS[name]))
+            elif name == "session_archive_upload":
+                specs.append(upload_spec())
+            elif name == "session_archive_title_sync":
+                specs.append(title_sync_spec())
             else:
                 specs.append({
                     "name": name,
@@ -277,12 +533,17 @@ class UnifiedMcpHost:
             sec = float(args["_sleep_seconds"])
             with self.pool.connection(self.pg_config.resolve_user_history_db(user_id), role_kind="reader", statement_timeout_ms=timeout_ms) as conn:
                 conn.execute("SELECT pg_sleep(%s)", (sec,))
-        if name in ("session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry"):
+        if name in ("session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry", "session_archive_title_sync"):
+            if name == "session_archive_upload" and args.get("archive_format") == "evm3":
+                device = str(args.get("device_id") or "").strip()
+                if identity.device_id not in (device, _uuid_for("dev", device)):
+                    raise LanError("archive_device_mismatch")
             fn = {
                 "session_archive_upload": self.capture.upload,
                 "session_archive_status": self.capture.status,
                 "session_archive_assign": self.capture.assign,
                 "session_archive_retry": self.capture.retry,
+                "session_archive_title_sync": self.capture.sync_titles,
             }[name]
             return fn(user_id, args, statement_timeout_ms=timeout_ms)
         if name == "experience_recall":
@@ -403,7 +664,8 @@ class UnifiedMcpHost:
             return
         if method == "initialize":
             params = request.get("params") or {}
-            proto = params.get("protocolVersion") or "2025-11-25"
+            requested = str(params.get("protocolVersion") or "").strip()
+            proto = requested if requested in PROTOCOLS else PROTOCOLS[0]
             publish({
                 "jsonrpc": "2.0", "id": req_id,
                 "result": {
@@ -512,6 +774,8 @@ def main() -> int:
         allow_sleep_probe=bool(raw.get("allow_sleep_probe", False)),
         experience_config_path=raw.get("experience_config_path"),
         data_dir=raw.get("data_dir"),
+        config_path=Path(args.config),
+        pg_config_path=Path(raw["pg_config_path"]) if raw.get("pg_config_path") else None,
     )
     server = lan_server.make_http_server(None, host=args.host, port=args.port, library_host=host, allow_legacy=False)
     from evolvmem.experience_v2.outcome_worker import start_worker
@@ -521,6 +785,7 @@ def main() -> int:
     finally:
         if stop is not None:
             stop.set()
+        host.close()
     return 0
 
 

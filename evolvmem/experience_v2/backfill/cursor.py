@@ -57,7 +57,7 @@ def plan_scoped_sessions(
     seen_pages: set[str] = set()
     offset = 0
     while len(filtered) < max_items:
-        page = history_reader.list_sessions(project=proj_filter, limit=step, offset=offset)
+        page = history_reader.list_sessions(project=proj_filter, limit=step, offset=offset, dedupe_logical_sessions=True, dedupe_upload_versions=True)
         if not page:
             break
         for item in page:

@@ -83,6 +83,7 @@ class HistoryReader(Protocol):
         limit: int = 100,
         offset: int = 0,
         dedupe_logical_sessions: bool = True,
+        dedupe_upload_versions: bool = False,
     ) -> list[HistorySessionSummary]: ...
 
     def get_session(self, source_ref: str) -> HistorySession | None: ...
@@ -106,6 +107,7 @@ class InMemoryHistoryReader:
         limit: int = 100,
         offset: int = 0,
         dedupe_logical_sessions: bool = True,
+        dedupe_upload_versions: bool = False,
     ) -> list[HistorySessionSummary]:
         items = [s.summary for s in self._sessions.values()]
         if project is not None:
@@ -336,6 +338,7 @@ class SqliteHistoryReader:
         limit: int = 100,
         offset: int = 0,
         dedupe_logical_sessions: bool = True,
+        dedupe_upload_versions: bool = False,
     ) -> list[HistorySessionSummary]:
         off = max(0, int(offset))
         lim = max(0, int(limit))

@@ -151,9 +151,19 @@
       if (E.isProduction()) {
         const m = s.liveMetrics;
         const pSum = m && m.pending_live != null && m.pending_backfill != null ? m.pending_live + m.pending_backfill : null;
+        const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
         if (t.id === "review-inbox") badge = '<span class="nav-count' + (pSum ? " warn" : "") + '">' + (pSum != null ? pSum : "—") + "</span>";
-        else if (t.id === "experiences") badge = '<span class="nav-count">' + (m && m.active_notes != null ? m.active_notes : "—") + "</span>";
-        else if (t.id === "skills") badge = '<span class="nav-count">' + (s.liveEvolution ? s.skills.length : "—") + "</span>";
+        else if (t.id === "experiences") badge = '<span class="nav-count">' + (m && !m.experience_restricted && m.active_notes != null ? m.active_notes : "—") + "</span>";
+        else if (t.id === "skills") {
+          const skCnt = foreign
+            ? (s.liveEvolution && Array.isArray(s.liveEvolution.habit_and_skill_candidates) ? s.liveEvolution.habit_and_skill_candidates.length : "—")
+            : (s.liveEvolution ? s.skills.length : "—");
+          badge = '<span class="nav-count">' + skCnt + "</span>";
+        }
+        else if (t.id === "projects" && s.histAttributionRules) {
+          const mgd = (s.histAttributionRules.all_projects || []).filter(function (p) { return p.managed && (p.lifecycle || "active") !== "archived" && (p.lifecycle || "active") !== "ignored"; }).length;
+          badge = '<span class="nav-count">' + mgd + "</span>";
+        }
       }
       return `<button type="button" class="nav-tab ${activeTab === t.id ? "active" : ""} ${dimmed ? "dimmed" : ""}" data-act="goto-tab" data-route="${t.id}"${activeTab === t.id ? ' aria-current="page"' : ""}>
         ${t.icon}<span>${esc(t.label)}</span>${badge}
@@ -193,15 +203,32 @@
     const viewKey = s.route === "pipelines" ? "pipelines" : s.route === "delivery" ? "evolution" : s.route;
     if (s.route === "delivery" && s.evoSubtab !== "handbook") s.evoSubtab = "handbook";
     if (s.route === "pipelines") s.expSubtab = "pipelines";
+    let scopeBar = "";
+    if (typeof E.isForeignLibrary === "function" && E.isForeignLibrary() && s.apiMode === "live") {
+      const curLib = E.currentLibrary && E.currentLibrary();
+      const permLabel = curLib
+        ? (curLib.can_read_experience && curLib.can_read_history ? "只读 · 经验+历史"
+          : (curLib.can_read_history ? "只读 · 仅历史" : (curLib.can_read_experience ? "只读 · 仅经验" : "授权只读")))
+        : "授权只读";
+      scopeBar = `<div class="foreign-lib-bar" role="status">
+        <div class="foreign-lib-meta">
+          <span class="badge badge-warn">${esc(permLabel)}</span>
+          <span>当前知识库视角：<strong>${esc(E.currentLibraryLabel())}</strong> <code class="mono">${esc(s.libraryCtx)}</code></span>
+          <span class="muted">· 审阅箱、经验库、项目管理、历史会话、进化工坊与权限信息已全部切换至该成员数据</span>
+        </div>
+        <button type="button" class="btn btn-sm" data-act="switch-lib-self">← 返回我的主库</button>
+      </div>`;
+    }
     const fn = E.views[viewKey] || E.views.overview;
-    return (E.isProduction() ? "" : '<div class="banner banner-warn" role="status">离线演示：以下为示例数据，操作不会写入正式系统。</div>') + fn();
+    return (E.isProduction() ? "" : '<div class="banner banner-warn" role="status">离线演示：以下为示例数据，操作不会写入正式系统。</div>') + scopeBar + fn();
   };
 
   const jumpDescriptions = {
     overview: "查看知识库统计与系统流程",
     "review-inbox": "审阅本人库的新会话与旧会话候选",
     experiences: "按分类、来源与关键词查找经验",
-    history: "按文件夹检索、分页阅读原文",
+    history: "按业务项目或文件夹检索、分页阅读原文",
+    attribution: "全屏拖拽工作台：将散落项目与工作目录归入统一业务项目",
     evolution: "查看进化能力、自动晋升与采用记录",
     skills: "浏览有权限访问的 Skill 目录",
     control: "查看成员、授权与当前配置",
@@ -213,6 +240,7 @@
     const query = String(value || "").trim().toLowerCase();
     const routes = E.NAV_TABS.map(function (tab) { return [tab.id, tab.label]; });
     if (E.canWrite()) routes.push(["pipelines", "提取流水线"]);
+    routes.push(["attribution", "项目归属编排"]);
     routes.push(["delivery", "常驻手册"]);
     const hits = routes.filter(function (pair) { return (pair[1] + jumpDescriptions[pair[0]]).toLowerCase().includes(query); });
     const notes = query ? E.state.experiences.filter(function (note) {
@@ -331,7 +359,7 @@
       const isNormalLive = (!E.session || (E.session.isReady() && E.session.dataReady)) &&
         s.simMode === "normal" &&
         !(E.isProduction() && (s.apiMode === "loading" || s.apiError || s.apiMode === "error" || s.pageLoading));
-      const isHistWorkspace = s.route === "history" && s.histSubtab === "browse" && s.apiMode === "live" && (!E.session || E.session.dataReady);
+      const isHistWorkspace = s.route === "history" && (s.histSubtab === "browse" || s.histSubtab === "attribution") && s.apiMode === "live" && (!E.session || E.session.dataReady);
       mainEl.classList.toggle("history-workspace", isHistWorkspace);
       mainEl.classList.toggle("app-frame-locked", isNormalLive && !isHistWorkspace);
 
@@ -422,9 +450,15 @@
     if (act === "close-drawer") { E.closeDrawer(); return false; }
     if (act === "close-modal") { E.closeModal(); return false; }
     if (act === "retry-api") { if (E.api) E.api.bootstrap(); return false; }
+    if (act === "switch-lib-self") {
+      if (E.api && s.ownerId) {
+        Promise.resolve(E.api.switchLibrary(s.ownerId)).then(function () { E.renderAll(); });
+      }
+      return false;
+    }
     if (E.isProduction() && E.isPlannedAction(act)) { E.toast("该功能待开发，尚未接通后台。", "warn"); return false; }
     if (E.session && (!E.session.isReady() || !E.session.dataReady)) return false;
-    if (!E.canWrite() && /^(approve-prop|reject-prop|batch-approve|batch-reject-apply|trash-exp|restore-exp|submit-new-exp|rb-dry-run|rb-apply|toggle-user|toggle-grant|toggle-r9|toggle-proj-del|confirm-history-delete)$/.test(act)) {
+    if (!E.canWrite() && /^(approve-prop|reject-prop|batch-approve|batch-reject-apply|trash-exp|restore-exp|submit-new-exp|rb-dry-run|rb-apply|toggle-user|toggle-grant|toggle-r9|toggle-proj-del|confirm-history-delete|attr-bind-workspace|attr-unbind-workspace|attr-merge-project|attr-unmerge-project|attr-rename-project|attr-create-project|attr-open-create|attr-submit-create|attr-open-rename|attr-submit-rename|attr-batch-apply|attr-claim-one|attr-unassign-block|pm-open-create|pm-create-submit|pm-open-edit|pm-edit-submit|pm-open-quick-merge|pm-quick-merge-submit|pm-promote-one|pm-archive-one|pm-restore-one|pm-ignore-one|pm-demote-one|pm-batch-promote|pm-batch-merge|pm-batch-child|pm-batch-ignore|pm-sync-existing|pm-rollback-move|pm-open-purge|pm-batch-purge|pm-purge-submit)$/.test(act)) {
       E.toast("只读权限不可执行写操作", "danger");
       return false;
     }
@@ -434,9 +468,11 @@
     }
     if (act === "goto-tab" || act === "goto-module") {
       s.pitfallBindingView = null;
+      s.revealedProposal = null;
       const r = ds.route || "overview";
       if (r === "pipelines") { s.route = "experiences"; s.expSubtab = "pipelines"; }
       else if (r === "delivery") { s.route = "evolution"; s.evoSubtab = "handbook"; }
+      else if (r === "attribution") { s.route = "history"; s.histSubtab = "attribution"; }
       else {
         s.route = r;
         if (ds.sub && r === "experiences") s.expSubtab = ds.sub;
@@ -473,10 +509,22 @@
       return E.applyAction("goto-tab", { route: "experiences", sub: ds.sub || "list" });
     }
     if (act === "select-proposal") {
+      const hadReveal = !!s.revealedProposal;
+      s.revealedProposal = null;
       s.selectedProposalUid = ds.uid;
       if (s.apiMode === "live") E.api.loadReviewGuidance(ds.uid);
       s.editingUid = null; s.rejectBoxOpen = false;
-      pendingRenderOpts = { onlyDetail: true }; return true;
+      if (!hadReveal) pendingRenderOpts = { onlyDetail: true };
+      return true;
+    }
+    if (act === "next-pending-proposal") {
+      s.revealedProposal = null;
+      const nextItem = s.proposals.find(function (p) { return p.track === s.inboxTrack; }) || null;
+      s.selectedProposalUid = nextItem ? nextItem.uid : null;
+      s.editingUid = null; s.rejectBoxOpen = false;
+      E.closeDrawer();
+      if (nextItem && s.apiMode === "live" && E.api) E.api.loadReviewGuidance(nextItem.uid);
+      return true;
     }
     if (act === "toggle-reject-box") { s.rejectBoxOpen = !s.rejectBoxOpen; pendingRenderOpts = { onlyDetail: true }; return true; }
     if (act === "exp-subtab") {
@@ -564,7 +612,10 @@
       const p = s.historyProjects.find(function (x) { return x.key === b.project; });
       const lineage = [["原生会话 ID", b.nativeSessionId], ["父会话 ID", b.parentSessionId]].filter(function (pair) { return pair[1]; })
         .map(function (pair) { return `<dt>${pair[0]}</dt><dd class="mono">${esc(pair[1])}</dd>`; }).join("");
-      E.openModal("来源与记录信息", `<dl class="history-source-fields"><dt>文件夹</dt><dd>${esc(p?.title || (b.relatedOnly ? "关联记录未返回文件夹" : "未归属"))}</dd><dt>工作文件夹</dt><dd>${esc(b.workspacePath || p?.workspacePath || "没有可靠目录信息")}</dd><dt>归档指针</dt><dd class="mono">${esc(b.sourceRef || b.id)}</dd>${lineage}<dt>${b.timeBasis === "archive_fallback" ? "归档入库时间" : "记录开始"}</dt><dd>${esc(E.formatHistoryTime(b.firstAt))}</dd><dt>最近记录</dt><dd>${esc(E.formatHistoryTime(b.lastAt))}</dd></dl><p class="muted">${b.timeBasis === "archive_fallback" ? "原对话时间未保留；入库时间不能代替发生时间。" : "有明确时区的时间统一显示北京时间；未注明时区的来源保留原值。"}</p><p class="muted">当前接口未提供可核验的分项检索评分，此处只展示已读取的来源信息。</p>`);
+      const isProjGrp = (s.histGrouping || "project") === "project";
+      const srcMap = { block_override: "手工单条归属", workspace_binding: "工作目录绑定", project_alias: "同义项目别名合并", direct_project: "原始项目登记", unassigned: "未归属" };
+      const attrNote = isProjGrp ? `<dt>业务项目归属</dt><dd>${esc(p?.title || (b.relatedOnly ? "关联记录" : "未归属"))}${b.attributionSource ? `（${esc(srcMap[b.attributionSource] || b.attributionSource)}）` : ""}</dd>` : `<dt>文件夹</dt><dd>${esc(p?.title || (b.relatedOnly ? "关联记录未返回文件夹" : "未归属"))}</dd>`;
+      E.openModal("来源与记录信息", `<dl class="history-source-fields">${attrNote}<dt>原始工作目录</dt><dd>${esc(b.originWorkspacePath || b.workspacePath || p?.workspacePath || b.originWorkspaceName || "没有可靠目录信息")}</dd><dt>归档指针</dt><dd class="mono">${esc(b.sourceRef || b.id)}</dd>${lineage}<dt>${b.timeBasis === "archive_fallback" ? "归档入库时间" : "记录开始"}</dt><dd>${esc(E.formatHistoryTime(b.firstAt))}</dd><dt>最近记录</dt><dd>${esc(E.formatHistoryTime(b.lastAt))}</dd></dl><p class="muted">${b.timeBasis === "archive_fallback" ? "原对话时间未保留；入库时间不能代替发生时间。" : "有明确时区的时间统一显示北京时间；未注明时区的来源保留原值。"}</p><p class="muted">当前接口未提供可核验的分项检索评分，此处只展示已读取的来源信息。</p>`);
       return false;
     }
     if (act === "history-load-more") {
@@ -575,7 +626,16 @@
       }
       return false;
     }
-    if (act === "hist-subtab") { s.histSubtab = ds.sub; pendingRenderOpts = { keepHead: true }; return true; }
+    if (act === "hist-subtab") {
+      s.histSubtab = ds.sub;
+      if (ds.sub === "attribution" && s.apiMode === "live" && E.api && typeof E.api.loadAttributionRules === "function") {
+        E.api.loadAttributionRules().then(function () { E.renderAll(); });
+      } else if (ds.sub === "browse" && s.apiMode === "live" && E.api && typeof E.api.loadHistory === "function") {
+        E.api.loadHistory().then(function () { E.renderAll(); });
+      }
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
     if (act === "hist-pick-proj") {
       const project = (s.historyProjects || []).find(function (p) { return !p.deleted && p.key === ds.key; });
       if (!project) return false;
@@ -596,6 +656,270 @@
     }
     if (act === "hist-pick-unassigned") {
       return E.applyAction("hist-scope", { val: "unassigned" });
+    }
+    if (act === "hist-grouping") {
+      const next = ds.val === "workspace" ? "workspace" : "project";
+      if (s.histGrouping === next) return false;
+      s.histGrouping = next;
+      if (s.histScope === "trash") s.histScope = "projects";
+      try { if (typeof localStorage !== "undefined") localStorage.setItem("evolvmem.histGrouping", next); } catch (_) {}
+      s.selectedProjectKey = null;
+      s.selectedBlockId = null;
+      s.historyBlocks = [];
+      s.histProjectOpen = false;
+      s.histCurrentProjectMeta = null;
+      s.libraryEpoch = (s.libraryEpoch || 0) + 1;
+      if (s.apiMode === "live" && E.api) { E.api.loadHistory().then(function () { E.renderAll(); }); }
+      return true;
+    }
+    if (act === "hist-toggle-children") {
+      s.histIncludeChildren = !s.histIncludeChildren;
+      s.historyBlocks = [];
+      s.selectedBlockId = null;
+      s.histMemoriesData = null;
+      s.libraryEpoch = (s.libraryEpoch || 0) + 1;
+      if (s.apiMode === "live" && E.api) { E.api.loadHistory().then(function () { E.renderAll(); }); }
+      return true;
+    }
+    if (act === "hist-proj-mode") {
+      const next = ds.val === "memories" ? "memories" : "sessions";
+      if (s.histProjectMode === next) return false;
+      s.histProjectMode = next;
+      if (next === "memories" && s.apiMode === "live" && E.api && typeof E.api.loadProjectMemories === "function") {
+        E.api.loadProjectMemories(false).then(function () { E.renderAll(); });
+      }
+      return true;
+    }
+    if (act === "hist-mem-toggle-history") {
+      s.histMemIncludeHistory = !s.histMemIncludeHistory;
+      if (s.apiMode === "live" && E.api) E.api.loadProjectMemories(false).then(function () { E.renderAll(); });
+      return true;
+    }
+    if (act === "hist-mem-toggle-order") {
+      s.histMemOrder = s.histMemOrder === "asc" ? "desc" : "asc";
+      if (s.apiMode === "live" && E.api) E.api.loadProjectMemories(false).then(function () { E.renderAll(); });
+      return true;
+    }
+    if (act === "hist-mem-type") {
+      s.histMemType = ds.val || "";
+      if (s.apiMode === "live" && E.api) E.api.loadProjectMemories(false).then(function () { E.renderAll(); });
+      return true;
+    }
+    if (act === "hist-mem-load-more") {
+      if (s.apiMode === "live" && E.api) E.api.loadProjectMemories(true).then(function () { E.renderAll(); });
+      return false;
+    }
+    if (act === "open-scattered-scan") {
+      if (typeof E.openAttributionWorkbench === "function") {
+        E.openAttributionWorkbench({ leftTab: "scattered", targetProject: ds.key || s.selectedProjectKey || "" });
+      }
+      return false;
+    }
+    if (act === "attr-bind-workspace") {
+      const wk = document.getElementById("attr-ws-key")?.value || "";
+      const tgt = document.getElementById("attr-ws-target")?.value || "";
+      if (!wk || !tgt) { E.toast("请选择目录和目标项目", "warn"); return false; }
+      E.api.mutateHistoryAttribution("bind_workspace", { workspace_key: wk, target_project: tgt }, "目录已绑定到项目 " + tgt);
+      return false;
+    }
+    if (act === "attr-unbind-workspace") {
+      if (!ds.key) return false;
+      E.api.mutateHistoryAttribution("unbind_workspace", { workspace_key: ds.key }, "已解除目录绑定");
+      return false;
+    }
+    if (act === "attr-merge-project") {
+      const src = document.getElementById("attr-merge-src")?.value || "";
+      const rel = document.getElementById("attr-merge-rel")?.value || "alias";
+      const tgt = document.getElementById("attr-merge-tgt")?.value || "";
+      if (!src || !tgt) { E.toast("请选择源项目与目标项目", "warn"); return false; }
+      E.api.mutateHistoryAttribution("merge_project", { source_project: src, target_project: tgt, relation: rel }, "已将 " + src + (rel === "child" ? " 挂载为子项目" : " 合并到 " + tgt));
+      return false;
+    }
+    if (act === "attr-unmerge-project") {
+      if (!ds.key) return false;
+      E.api.mutateHistoryAttribution("unmerge_project", { source_project: ds.key }, "已撤销合并规则：" + ds.key);
+      return false;
+    }
+    if (act === "attr-rename-project") {
+      const proj = document.getElementById("attr-rename-proj")?.value || "";
+      const dname = (document.getElementById("attr-rename-val")?.value || "").trim();
+      if (!proj || !dname) { E.toast("请输入新的项目显示名称", "warn"); return false; }
+      E.api.mutateHistoryAttribution("rename_project", { project: proj, display_name: dname }, "项目显示名已更新");
+      return false;
+    }
+    if (act === "attr-create-project") {
+      const proj = (document.getElementById("attr-new-key")?.value || "").trim();
+      const dname = (document.getElementById("attr-new-name")?.value || "").trim();
+      if (!proj) { E.toast("请输入新项目 Key", "warn"); return false; }
+      E.api.mutateHistoryAttribution("create_project", { project: proj, display_name: dname }, "已创建业务项目 " + proj);
+      return false;
+    }
+    if (act === "attr-left-tab") {
+      const next = (ds.val === "workspaces" || ds.val === "scattered") ? ds.val : "projects";
+      if (s.attrLeftTab !== next) {
+        s.attrLeftTab = next;
+        if (next === "workspaces") s.attrLeftFilter = "unbound";
+        else if (next === "projects") s.attrLeftFilter = "unassigned_parent";
+        else s.attrScanFilter = "all";
+        s.attrSelectedKeys = [];
+      }
+      if (next === "scattered" && s.apiMode === "live" && E.api && typeof E.api.loadScatteredSuggestions === "function") {
+        const tgt = s.attrActiveTarget || s.selectedProjectKey || (s.histAttributionRules?.all_projects?.[0]?.project) || "";
+        if (tgt) E.api.loadScatteredSuggestions(tgt, s.attrScanQuery || "").then(function () { E.renderAll(); });
+      }
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-scan-filter") {
+      s.attrScanFilter = ds.val || "all";
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-run-scan") {
+      const qv = (root.document?.getElementById("attr-scan-q")?.value || s.attrScanQuery || "").trim();
+      s.attrScanQuery = qv;
+      const tgt = s.attrActiveTarget || s.selectedProjectKey || (s.histAttributionRules?.all_projects?.[0]?.project) || "";
+      if (tgt && s.apiMode === "live" && E.api) {
+        E.api.loadScatteredSuggestions(tgt, qv).then(function () { E.renderAll(); });
+      }
+      return true;
+    }
+    if (act === "attr-scan-for-target") {
+      if (!ds.key) return false;
+      E.pinAttrTarget(ds.key);
+      s.attrLeftTab = "scattered";
+      s.attrScanFilter = "all";
+      s.attrSelectedKeys = [];
+      if (s.apiMode === "live" && E.api) {
+        E.api.loadScatteredSuggestions(ds.key, s.attrScanQuery || "").then(function () { E.renderAll(); });
+      }
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-claim-one") {
+      if (!ds.key || !ds.target) return false;
+      if (typeof E.executeAttrDrop === "function") E.executeAttrDrop("block", [ds.key], {}, ds.target, "assign_blocks");
+      return false;
+    }
+    if (act === "attr-unassign-block") {
+      if (!ds.key) return false;
+      E.api.mutateHistoryAttribution("unassign_blocks", { block_ids: [ds.key] }, "已撤销散落会话认领").then(function (ok) {
+        if (ok && s.attrLeftTab === "scattered" && E.api && typeof E.api.loadScatteredSuggestions === "function") {
+          const tgt = s.attrActiveTarget || s.selectedProjectKey || "";
+          if (tgt) E.api.loadScatteredSuggestions(tgt, s.attrScanQuery || "").then(function () { E.renderAll(); });
+        }
+      });
+      return false;
+    }
+    if (act === "attr-left-filter") {
+      s.attrLeftFilter = ds.val || (s.attrLeftTab === "workspaces" ? "unbound" : "unassigned_parent");
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-left-sort") {
+      s.attrLeftSort = s.attrLeftSort === "name" ? "blocks" : "name";
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-toggle-all-visible") {
+      const visible = typeof E.getVisibleSelectableLeftKeys === "function" ? E.getVisibleSelectableLeftKeys() : [];
+      const cur = new Set(s.attrSelectedKeys || []);
+      const allIn = visible.length > 0 && visible.every(function (k) { return cur.has(k); });
+      if (allIn) visible.forEach(function (k) { cur.delete(k); });
+      else visible.forEach(function (k) { cur.add(k); });
+      s.attrSelectedKeys = Array.from(cur);
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-clear-sel") {
+      s.attrSelectedKeys = [];
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-right-filter") {
+      s.attrRightFilter = ds.val || "focus";
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-drop-mode") {
+      s.attrDropMode = ds.val === "child" ? "child" : "alias";
+      pendingRenderOpts = { keepHead: true };
+      return true;
+    }
+    if (act === "attr-select-target") {
+      if (!ds.key || s.attrActiveTarget === ds.key) return false;
+      s.attrActiveTarget = ds.key;
+      const doc = root.document;
+      if (doc) {
+        doc.querySelectorAll(".attr-target-card").forEach(function (c) {
+          c.classList.toggle("is-active-target", c.getAttribute("data-drop-target") === ds.key);
+        });
+        if (s.attrLeftTab === "scattered" && s.apiMode === "live" && E.api && typeof E.api.loadScatteredSuggestions === "function") {
+          E.api.loadScatteredSuggestions(ds.key, s.attrScanQuery || "").then(function () { E.renderAll(); });
+        } else if (typeof E.refreshAttributionLeftPane === "function") {
+          E.refreshAttributionLeftPane();
+        }
+      }
+      return false;
+    }
+    if (act === "attr-jump-browse") {
+      if (!ds.key) return false;
+      s.histGrouping = "project";
+      s.histScope = "projects";
+      s.selectedProjectKey = ds.key;
+      s.histSubtab = "browse";
+      s.historyBlocks = [];
+      s.selectedBlockId = null;
+      try { if (typeof localStorage !== "undefined") localStorage.setItem("evolvmem.histGrouping", "project"); } catch (_) {}
+      if (s.apiMode === "live" && E.api) E.api.loadHistory().then(function () { E.renderAll(); });
+      return true;
+    }
+    if (act === "attr-open-create") {
+      if (typeof E.openAttrCreateProjectModal === "function") E.openAttrCreateProjectModal(null);
+      return false;
+    }
+    if (act === "attr-submit-create") {
+      const doc = root.document;
+      const proj = (doc?.getElementById("attr-modal-key")?.value || "").trim();
+      const dname = (doc?.getElementById("attr-modal-name")?.value || "").trim();
+      const rel = doc?.getElementById("attr-modal-rel")?.value || s.attrDropMode || "alias";
+      if (!proj) { E.toast("请输入项目 Key", "warn"); return false; }
+      const pending = s.attrPendingDrop;
+      s.attrPendingDrop = null;
+      E.pinAttrTarget(proj);
+      E.closeModal();
+      E.api.mutateHistoryAttribution("create_project", { project: proj, display_name: dname }, "已创建业务项目 " + (dname || proj)).then(function (created) {
+        if (created && pending && pending.keys && pending.keys.length && typeof E.executeAttrDrop === "function") {
+          E.executeAttrDrop(pending.kind, pending.keys, pending.paths, proj, rel);
+        }
+      });
+      return false;
+    }
+    if (act === "attr-open-rename") {
+      if (ds.key && typeof E.openAttrRenameProjectModal === "function") E.openAttrRenameProjectModal(ds.key, ds.name || ds.key);
+      return false;
+    }
+    if (act === "attr-submit-rename") {
+      const doc = root.document;
+      const dname = (doc?.getElementById("attr-modal-rename-val")?.value || "").trim();
+      if (!ds.key || !dname) { E.toast("请输入新的项目显示名称", "warn"); return false; }
+      E.closeModal();
+      E.api.mutateHistoryAttribution("rename_project", { project: ds.key, display_name: dname }, "显示名称已更新为「" + dname + "」");
+      return false;
+    }
+    if (act === "attr-batch-apply") {
+      const keys = (s.attrSelectedKeys || []).slice();
+      const target = ds.target || s.attrActiveTarget || "";
+      if (!keys.length || !target) { E.toast("请先勾选项目/目录并选择右侧目标项目", "warn"); return false; }
+      const kind = s.attrLeftTab === "workspaces" ? "workspace" : s.attrLeftTab === "scattered" ? "block" : "project";
+      const paths = {};
+      if (kind === "workspace") {
+        ((s.histAttributionRules && s.histAttributionRules.all_workspaces) || []).forEach(function (w) { paths[w.workspace_key] = w.workspace_path || ""; });
+      }
+      if (typeof E.executeAttrDrop === "function") {
+        E.executeAttrDrop(kind, keys, paths, target, ds.mode || s.attrDropMode || "alias");
+      }
+      return false;
     }
     if (act === "hist-scope") {
       s.histScope = ds.val;
@@ -680,6 +1004,7 @@
       else s.inboxCursors = [];
       if (act === "switch-track") s.inboxTrack = ds.track;
       if (act === "inbox-view") s.inboxView = ds.view;
+      s.revealedProposal = null;
       s.selectedProposalUid = null;
       s.selectedProposalUids = [];
       s.rejectBoxOpen = false;
@@ -692,7 +1017,7 @@
       return true;
     }
     if (act === "review-sources-toggle" || act === "review-sources-more") {
-      const p = s.proposals.find(row => row.uid === ds.uid);
+      const p = E.findInboxProposal ? E.findInboxProposal(ds.uid) : s.proposals.find(row => row.uid === ds.uid);
       if (!p || !E.canWrite() || p.groupSize < 2) return false;
       if (act === "review-sources-toggle") p.sourcesOpen = !p.sourcesOpen;
       if (p.sourcesOpen && (!p.sources || act === "review-sources-more")) {
@@ -727,7 +1052,7 @@
       const p = s.proposals.find(function (x) { return x.uid === ds.uid; });
       if (p && p.status === "pending") {
         if (s.apiMode === "live" && E.api) {
-          E.api.decideProposal(p.uid, p._edited ? "edit_accept" : "accept", null, p._edited ? { problem: p.problem, solution: p.solution, reusable_experience: p.reusable } : null, p.reasonDraft || "");
+          E.api.decideProposal(p.uid, p._edited ? "edit_accept" : "accept", null, p._edited ? { problem: p.problem, solution: p.solution, reusable_experience: p.reusable } : null, p.reasonDraft || "", { revealInPlace: !ds.batch });
           return false;
         }
         p.status = "approved";
@@ -754,7 +1079,7 @@
       const p = s.proposals.find(function (x) { return x.uid === ds.uid; });
       if (p && p.status === "pending") {
         if (s.apiMode === "live" && E.api) {
-          E.api.decideProposal(p.uid, "reject", ds.reason, null, p.reasonDraft || "");
+          E.api.decideProposal(p.uid, "reject", ds.reason, null, p.reasonDraft || "", { revealInPlace: !ds.batch });
           return false;
         }
         p.status = "rejected"; p.rejectReason = ds.reason; s.rejectBoxOpen = false;
@@ -771,14 +1096,14 @@
       }
       return true;
     }
-    if (act === "batch-approve") { s.selectedProposalUids.slice().forEach(function (uid) { E.applyAction("approve-prop", { uid: uid }); }); s.selectedProposalUids = []; return true; }
+    if (act === "batch-approve") { s.selectedProposalUids.slice().forEach(function (uid) { E.applyAction("approve-prop", { uid: uid, batch: true }); }); s.selectedProposalUids = []; return true; }
     if (act === "batch-reject-open") {
       E.openModal("批量选择驳回原因", `<div class="tag-row">${E.REJECT_REASONS.map(function (r) {
         return `<button type="button" class="btn btn-danger btn-sm" data-act="batch-reject-apply" data-reason="${r[0]}">${esc(r[1])}</button>`;
       }).join("")}</div>`);
       return false;
     }
-    if (act === "batch-reject-apply") { s.selectedProposalUids.slice().forEach(function (uid) { E.applyAction("reject-prop", { uid: uid, reason: ds.reason }); }); s.selectedProposalUids = []; E.closeModal(); return true; }
+    if (act === "batch-reject-apply") { s.selectedProposalUids.slice().forEach(function (uid) { E.applyAction("reject-prop", { uid: uid, reason: ds.reason, batch: true }); }); s.selectedProposalUids = []; E.closeModal(); return true; }
     if (act === "trash-exp") {
       if (s.apiMode === "live" && E.api) {
         E.api.writeExperience({ action: "retire", note_id: ds.id }).then(function (ok) { if (current() && ok) E.toast("已退居 retired 归档态", "warn"); });
@@ -919,6 +1244,12 @@
     if (act === "cmd-jump") { E.closeModal(); return E.applyAction("goto-tab", ds); }
     if (act === "open-cmd") { E.openCmdPalette(); return false; }
     if (act === "reset-demo") { E.state = E.createInitialState(); E.closeDrawer(); E.toast("演示状态已恢复默认"); return true; }
+    if (act.indexOf("pm-") === 0 && typeof E.handleProjectManagerAction === "function") {
+      return E.handleProjectManagerAction(act, ds, function (opts) { pendingRenderOpts = opts; });
+    }
+    if (act.indexOf("team-") === 0 && typeof E.handleTeamAccessAction === "function") {
+      return E.handleTeamAccessAction(act, ds);
+    }
     if (act.indexOf("open-") === 0) { if (E.openL3Drawer) E.openL3Drawer(act, ds); return false; }
     return false;
   };
@@ -936,7 +1267,7 @@
       }
       const utilities = doc.querySelector(".topbar-utilities[open]");
       if (utilities && !topOverlay() && !utilities.contains(ev.target)) utilities.open = false;
-      if (ev.target && ev.target.classList && ev.target.classList.contains("prop-check")) return;
+      if (ev.target && ev.target.classList && (ev.target.classList.contains("prop-check") || ev.target.classList.contains("attr-left-chk"))) return;
       const el = ev.target.closest("[data-act]");
       if (!el) return;
       if (el.tagName === "A") ev.preventDefault();
@@ -978,6 +1309,22 @@
         const b = s.handbookBlocks.find(function (i) { return i.id === t.getAttribute("data-id"); });
         if (b) { b.selected = t.checked; E.renderAll({ keepHead: true }); }
       }
+      else if (t.classList.contains("attr-left-chk")) {
+        const k = t.getAttribute("data-key");
+        if (k) {
+          const cur = new Set(s.attrSelectedKeys || []);
+          if (t.checked) cur.add(k); else cur.delete(k);
+          s.attrSelectedKeys = Array.from(cur);
+          const card = t.closest(".attr-drag-card");
+          if (card) card.classList.toggle("is-selected", t.checked);
+          if (typeof E.refreshAttributionLeftPane === "function") {
+            const leftTop = doc.getElementById("attr-left-list")?.scrollTop || 0;
+            E.refreshAttributionLeftPane();
+            const nl = doc.getElementById("attr-left-list");
+            if (nl) nl.scrollTop = leftTop;
+          }
+        }
+      }
     });
     var _histTimer = null;
     doc.addEventListener("input", function (ev) {
@@ -1011,6 +1358,24 @@
       }
       else if (t.id === "dormant-slider") { s.dormantSlider = Number(t.value); E.renderAll({ keepHead: true }); }
       else if (t.id === "err-tester-input") { s.errorInput = t.value; E.renderAll({ keepHead: true }); }
+      else if (t.id === "attr-left-q") {
+        s.attrLeftQuery = t.value;
+        if (typeof E.refreshAttributionLeftPane === "function") E.refreshAttributionLeftPane();
+      }
+      else if (t.id === "attr-right-q") {
+        s.attrRightQuery = t.value;
+        if (typeof E.refreshAttributionRightPane === "function") E.refreshAttributionRightPane();
+      }
+      else if (t.id === "attr-scan-q") {
+        s.attrScanQuery = t.value;
+      }
+      else if (t.id === "hist-mem-q") {
+        s.histMemQuery = t.value;
+        if (s.apiMode === "live" && E.api && typeof E.api.loadProjectMemories === "function") {
+          clearTimeout(_histTimer);
+          _histTimer = setTimeout(function () { E.api.loadProjectMemories(false).then(function () { E.renderAll(); }); }, 280);
+        }
+      }
       else if (t.id === "cmd-search-input") {
         const results = doc.getElementById("cmd-search-results");
         if (results) results.innerHTML = commandResults(t.value);
@@ -1043,6 +1408,9 @@
       const star = ev.target && ev.target.closest ? ev.target.closest("[data-star-hover]") : null;
       if (star) syncStarDockPreview(star);
     });
+    if (typeof E.bindAttributionWorkbenchDnD === "function") E.bindAttributionWorkbenchDnD();
+    if (typeof E.bindProjectManagerEvents === "function") E.bindProjectManagerEvents();
+    if (typeof E.bindProjectSessionModalEvents === "function") E.bindProjectSessionModalEvents();
     doc.addEventListener("keydown", function (ev) {
       if (ev.defaultPrevented || ev.isComposing) return;
       if ((ev.key === "Enter" || ev.key === " ") && ev.target && ev.target.matches && ev.target.matches(".star-node[data-act='click-star']")) {

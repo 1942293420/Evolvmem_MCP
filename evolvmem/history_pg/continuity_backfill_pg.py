@@ -11,11 +11,16 @@ import uuid
 
 from psycopg.rows import dict_row
 
+from evolvmem.history_pg.archive_native import ArchiveReadError, ArchiveSource, open_native_archive
+from evolvmem.history_pg.native_projection import DIALOGUE, OUTCOME, dsh_messages, iter_records
+from evolvmem.history_pg.codex_history import CodexThreadHistory
 from evolvmem.history_pg.config import PgHistoryConfig, PgHistoryPool, load_pg_history_config
 from evolvmem.history_pg.live_history_sync import _is_preamble, sync_pending_live_history
 from html import unescape
 import re
-from evolvmem.transcript_formats import CODEX_FORMAT, parse_transcript, workspace_details
+from evolvmem.transcript_formats import CODEX_FORMAT, source_format, workspace_details
+
+_TERMINAL_ARCHIVE_ERRORS = frozenset({"subagent_session", "session_mismatch", "invalid_archive_identity"})
 
 
 def _utc_now() -> str:
@@ -43,6 +48,45 @@ def _request_excerpt(content: str) -> str:
     return " ".join(unescape(text).split())[:160]
 
 
+def _source_summary(native, session_id, fmt):
+    from evolvmem.codex_transcript import dialogue_messages
+    history = CodexThreadHistory(session_id)
+    if source_format(fmt) == CODEX_FORMAT:
+        selection = {**DIALOGUE, 'payload': {**DIALOGUE['payload'], 'output': OUTCOME['payload']['output']}}
+        def codex_messages():
+            previous = None
+            for _, _, _, row in iter_records(native, selection, require_complete=True):
+                if not history.observe(row):
+                    continue
+                for msg in dialogue_messages([row]):
+                    marker = (msg['role'], msg['content'])
+                    if previous and previous[:2] == marker and previous[2] != row.get('type'):
+                        previous = None
+                        continue
+                    previous = (*marker, row.get('type'))
+                    yield msg
+        messages = codex_messages()
+    else:
+        header, messages = dsh_messages(native, session_id)
+        det = workspace_details([header], fmt)
+        if det.get('subagent'):
+            raise ArchiveReadError('subagent_session')
+    first = last = ''
+    count = 0
+    for msg in messages:
+        count += 1
+        if msg.get('role') == 'user' and (excerpt := _request_excerpt(str(msg.get('content') or ''))):
+            first, last = first or excerpt, excerpt
+    if fmt == CODEX_FORMAT:
+        det = history.metadata()
+        if det['native_session_id'] != session_id or det['reason'] in ('subagent_session', 'session_mismatch') or det['unverified_inline_tail']:
+            raise ArchiveReadError(det['reason'] if det['reason'] in ('subagent_session','session_mismatch') else 'session_mismatch')
+        cwd = det['workspace_path']
+    else:
+        cwd = det.get('cwd') or ''
+    return cwd, first or 'Session captured', last or first or 'Session captured', count
+
+
 def run_continuity_backfill(
     cfg: PgHistoryConfig,
     user_id: str = "jiangli",
@@ -61,10 +105,12 @@ def run_continuity_backfill(
         conn.row_factory = dict_row
         pending = conn.execute(
             "SELECT u.device_id, u.session_id, u.sha256, u.project, u.declared_project, u.source_format, "
-            "u.archive_id, a.payload_path "
+            "u.archive_id, a.payload_path, a.payload_sha256, s.manifest_sha256, s.content_sha256, s.logical_bytes "
             "FROM em_runtime.lan_session_uploads u "
             "JOIN em_runtime.session_archives a ON a.id = u.archive_id "
-            "WHERE u.backfill_status = 'pending' AND u.archive_id IS NOT NULL "
+            "LEFT JOIN em_runtime.session_archive_storage s ON s.archive_id=a.id "
+            "WHERE u.backfill_status = 'pending' AND u.archive_id IS NOT NULL AND a.state='available' "
+            "AND NOT EXISTS (SELECT 1 FROM em_runtime.archive_source_exclusions x WHERE x.archive_id=a.id) "
             "ORDER BY u.received_at ASC FOR UPDATE OF u SKIP LOCKED LIMIT %s",
             (int(limit),),
         ).fetchall()
@@ -73,34 +119,34 @@ def run_continuity_backfill(
             dev_id = row["device_id"]
             sess_id = row["session_id"]
             sha = row["sha256"]
-            cas_path = Path(row["payload_path"])
-            if not cas_path.exists():
-                skipped += 1
-                errors.append("missing_cas_payload")
-                continue
-            raw = cas_path.read_bytes()
-            if hashlib.sha256(raw).hexdigest() != sha:
-                skipped += 1
-                errors.append("cas_sha256_mismatch")
-                continue
-
+            source = ArchiveSource(row['archive_id'], row['payload_path'], row['payload_sha256'],
+                                   row['manifest_sha256'] or '', row['content_sha256'] or '', row['logical_bytes'])
             fmt = row["source_format"] or CODEX_FORMAT
-            rows, dialogue = parse_transcript(raw, sess_id, fmt)
-            det = workspace_details(rows, fmt)
-            cwd = str(det.get("cwd") or "")
+            try:
+                with open_native_archive(source, namespace=dbname, cas_root=cfg.cas_root,
+                                         session_id=sess_id, expected_native_sha=sha) as native:
+                    cwd, first_q, last_q, turn_count = _source_summary(native, sess_id, fmt)
+            except (ArchiveReadError, OSError, ValueError) as exc:
+                reason = exc.reason if isinstance(exc, ArchiveReadError) else 'archive_verification_failed'
+                if isinstance(exc, ArchiveReadError) and reason in _TERMINAL_ARCHIVE_ERRORS:
+                    with conn.transaction():
+                        conn.execute(
+                            "UPDATE em_runtime.lan_session_uploads SET backfill_status='skipped', backfill_result=%s "
+                            "WHERE device_id=%s AND session_id=%s AND sha256=%s AND backfill_status='pending'",
+                            (json.dumps({"code": "skipped", "reason": reason}, ensure_ascii=False), dev_id, sess_id, sha),
+                        )
+                skipped += 1
+                errors.append(reason)
+                continue
             proj = row["project"] or _project_from_details(row["declared_project"] or "", cwd)
-            user_msgs = [snippet for m in dialogue if m.get("role") == "user"
-                         and (snippet := _request_excerpt(str(m.get("content") or "")))]
-            first_q = str(user_msgs[0])[:160] if user_msgs else "Session captured"
-            last_q = str(user_msgs[-1])[:160] if user_msgs else first_q
 
             now_utc = _utc_now()
             ws_fp = hashlib.sha256(f"{dev_id}::{cwd or proj}".encode("utf-8")).hexdigest()[:32]
             ident_key = f"backfill:{dev_id}:{sess_id}:{sha[:16]}"
             l0 = f"[{proj}] {first_q}"[:200]
-            l1 = f"Session {sess_id} ({len(dialogue)} turns)\nInitial: {first_q}\nLatest: {last_q}"[:800]
+            l1 = f"Session {sess_id} ({turn_count} turns)\nInitial: {first_q}\nLatest: {last_q}"[:800]
             l2 = json.dumps(
-                {"session_id": sess_id, "device_id": dev_id, "turns": len(dialogue), "source_format": fmt, "archive_id": int(row["archive_id"])},
+                {"session_id": sess_id, "device_id": dev_id, "turns": turn_count, "source_format": fmt, "archive_id": int(row["archive_id"])},
                 ensure_ascii=False,
             )
 
@@ -167,7 +213,7 @@ def run_continuity_backfill(
                     "VALUES (%s,%s,%s,%s) ON CONFLICT (device_id, session_id) DO UPDATE SET applied_revision=EXCLUDED.applied_revision, workstream_id=EXCLUDED.workstream_id",
                     (dev_id, sess_id, after_rev, ws_id),
                 )
-                bf_res = json.dumps({"workstream_id": ws_id, "context_id": cid, "turns": len(dialogue), "llm_calls": 0}, ensure_ascii=False)
+                bf_res = json.dumps({"workstream_id": ws_id, "context_id": cid, "turns": turn_count, "llm_calls": 0}, ensure_ascii=False)
                 conn.execute(
                     "UPDATE em_runtime.lan_session_uploads SET backfill_status='completed', backfill_result=%s, project=COALESCE(NULLIF(project,''), %s) "
                     "WHERE device_id=%s AND session_id=%s AND sha256=%s",

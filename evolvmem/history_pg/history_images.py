@@ -129,17 +129,20 @@ def decode_image(value):
     return 'recovered', mime, raw
 
 
-def codex_image_descriptors(content_parts, *, source_line=0):
+def codex_image_descriptors(content_parts, *, source_line=0, source_offset=None, source_bytes=None, source_sha=''):
+    from evolvmem.history_pg.native_projection import image_receipt
     result = []
     for index, (name, value) in enumerate(image_slots(content_parts)):
         if index == MAX_IMAGES:
             result.append({'kind':'codex_image', 'name':'其他图片', 'status':'too_large'})
             break
-        status, mime, raw = decode_image(value)
-        descriptor = {'kind':'codex_image', 'name':name, 'status':status}
-        if raw:
-            descriptor.update(sha256=hashlib.sha256(raw).hexdigest(), mime_type=mime,
-                              source_line=int(source_line or 0), bytes=len(raw))
+        receipt = image_receipt(value)
+        descriptor = {'kind':'codex_image', 'name':name, 'status':receipt.status}
+        if receipt.size:
+            descriptor.update(sha256=receipt.sha, mime_type=receipt.mime,
+                              source_line=int(source_line or 0), bytes=receipt.size)
+            if source_offset is not None and source_bytes is not None and source_sha:
+                descriptor.update(source_offset=source_offset, source_bytes=source_bytes, source_sha=source_sha)
         result.append(descriptor)
     return result
 
@@ -165,9 +168,13 @@ def message_attachments(message, archives):
             if mime and mime not in _MIME:
                 result.append({'name':named, 'status':'unsupported'})
                 continue
-            result.append({'name':named, 'status':'recovered', 'sha256':digest,
+            descriptor = {'name':named, 'status':'recovered', 'sha256':digest,
                            'kind':'codex_image' if entry.get('kind') == 'codex_image' else 'attachment',
-                           'source_line':entry.get('source_line') or 0})
+                           'source_line':entry.get('source_line') or 0}
+            for key in ('source_offset', 'source_bytes', 'source_sha'):
+                if key in entry:
+                    descriptor[key] = entry[key]
+            result.append(descriptor)
         else:
             result.append({'name':named, 'status':status if status in ('too_large', 'unsupported', 'invalid') else 'missing'})
     return result
