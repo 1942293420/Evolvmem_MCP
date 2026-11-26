@@ -353,13 +353,16 @@ class LanTools:
         from evolvmem.experience_v2 import mcp_tools as exp_v2_mcp
         from evolvmem.experience_v2.control.agent_identity import get_active_attribution, resolve_mcp_client_info
         attr = get_active_attribution() or self.attribution_for(user) or resolve_mcp_client_info(None, actor=user, default_client='unknown')
+        req_args = dict(args)
+        if name in ('experience_changes_since', 'experience_feedback_report'):
+            req_args.pop('request_id', None)
         if name == 'experience_propose':
-            validate_request_id(args.get('request_id'))
-            if self.runtime.settings.authenticate(args.get('request_id')) is not None:
+            validate_request_id(req_args.get('request_id'))
+            if self.runtime.settings.authenticate(req_args.get('request_id')) is not None:
                 raise LanError('invalid_request_id')
         try:
             return exp_v2_mcp.call_experience_v2_tool(
-                name, args, owner_id=user, actor_id=user, attribution=attr,
+                name, req_args, owner_id=user, actor_id=user, attribution=attr,
                 history_db_paths=(
                     self.runtime._namespace_for(user, 'personal') / 'memory.db',
                     os.environ.get('EVOLVMEM_HISTORY_CANDIDATE_DB') or '',

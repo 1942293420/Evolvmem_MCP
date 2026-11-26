@@ -17,11 +17,11 @@ from evolvmem.history_pg.native_projection import OUTCOME, iter_records
 
 from evolvmem.lan_sharing import LanError
 from evolvmem.transcript_formats import CODEX_FORMAT, DSH_FORMAT
-from .outcome_rules import Exposure, attribute
+from .outcome_rules import Exposure, attribute, extract_experience_signatures
 from .pg_experience_store import open_experience_conn
 
 LOG = logging.getLogger(__name__)
-RULES_VERSION = 2
+RULES_VERSION = 3
 
 
 class ArchiveSource:
@@ -89,6 +89,7 @@ def _update_unavailable(db, tokens, reason):
 def process_one(db, source):
     candidate = db.execute("""SELECT recipient_id,session_id FROM retrieval_impressions
         WHERE delivery_state='delivered' AND outcome_due<=now()
+          AND outcome_check_status NOT IN ('legacy_skipped','reported')
         ORDER BY outcome_due,id LIMIT 1""").fetchone()
     if not candidate:
         return False
@@ -97,10 +98,15 @@ def process_one(db, source):
                         ('usage:'+recipient+'\x1f'+session,)).fetchone()[0]
     if not locked:
         return False
-    records = db.execute("""SELECT delivery_id::text,item_uid,delivered_at,outcome_command_keys,usage_result
-        FROM retrieval_impressions WHERE recipient_id=%s AND session_id=%s
-        AND delivery_state='delivered' ORDER BY id""", (recipient,session)).fetchall()
-    exposures = [Exposure(t,n,at,tuple(keys)) for t,n,at,keys,_ in records]
+    records = db.execute("""SELECT i.delivery_id::text,i.item_uid,i.delivered_at,i.outcome_command_keys,i.usage_result,
+               coalesce(n.problem,''),coalesce(n.solution,''),coalesce(n.reusable_experience,'')
+        FROM retrieval_impressions i
+        LEFT JOIN experience_notes n ON n.id=i.item_uid AND n.owner_id=i.owner_id
+        WHERE i.recipient_id=%s AND i.session_id=%s AND i.delivery_state='delivered' ORDER BY i.id""", (recipient,session)).fetchall()
+    exposures = [
+        Exposure(t,n,at,tuple(keys),tuple(extract_experience_signatures(prob,sol,reusable)) if (prob or sol or reusable) else ())
+        for t,n,at,keys,_,prob,sol,reusable in records
+    ]
     tokens = [e.token for e in exposures]
     try:
         try:
@@ -111,8 +117,9 @@ def process_one(db, source):
             raise ArchiveIssue('archive_unavailable')
         archive, device, fmt, digest, path = head
         ref = dict(archive_id=archive, device_id=device, sha256=digest, format=fmt)
-        if any(not prior or prior.get('source') != ref or prior.get('rules_version') != RULES_VERSION
-               for *_, prior in records):
+        if any((not prior or prior.get('source') != ref or prior.get('rules_version') != RULES_VERSION)
+               and (not prior or prior.get('reason') != 'agent_explicit_report')
+               for _, _, _, _, prior, *_ in records):
             if hasattr(source, 'open'):
                 with source.open(path, digest) as stream:
                     outcomes = attribute(_rows(stream,fmt,session),fmt,exposures)
@@ -122,10 +129,15 @@ def process_one(db, source):
                 if hashlib.sha256(raw).hexdigest() != digest:
                     raise ArchiveIssue('archive_hash_mismatch')
                 outcomes = attribute(_rows(io.BytesIO(raw),fmt,session),fmt,exposures)
-            with db.cursor() as cursor:
-                cursor.executemany("""UPDATE retrieval_impressions SET usage_result=%s
-                              WHERE delivery_id=%s AND delivery_state='delivered'""",
-                              [(Jsonb({**outcome,'source':ref,'rules_version':RULES_VERSION}), token) for token,outcome in outcomes.items()])
+            explicit_tokens = {t for t, _, _, _, prior, *_ in records if isinstance(prior, dict) and prior.get('reason') == 'agent_explicit_report'}
+            updates = [(Jsonb({**outcome,'source':ref,'rules_version':RULES_VERSION}), token)
+                       for token, outcome in outcomes.items() if token not in explicit_tokens]
+            if updates:
+                with db.cursor() as cursor:
+                    cursor.executemany("""UPDATE retrieval_impressions SET usage_result=%s
+                                  WHERE delivery_id=%s AND delivery_state='delivered'
+                                    AND outcome_check_status <> 'reported'
+                                    AND coalesce(usage_result->>'reason','') <> 'agent_explicit_report'""", updates)
     except ArchiveIssue as exc:
         _update_unavailable(db,tokens,str(exc))
         return True
@@ -138,7 +150,8 @@ def process_one(db, source):
         outcome_due=clock_timestamp()+CASE
             WHEN delivered_at < now()-interval '1 day' THEN interval '1 day'
             WHEN delivered_at < now()-interval '1 hour' THEN interval '10 minutes'
-            ELSE interval '30 seconds' END WHERE delivery_id=ANY(%s::uuid[])""",(tokens,))
+            ELSE interval '30 seconds' END WHERE delivery_id=ANY(%s::uuid[])
+            AND outcome_check_status <> 'reported'""",(tokens,))
     return True
 
 
@@ -171,6 +184,9 @@ def start_worker(settings, capture):
                               file=sys.stderr, flush=True)
                         first_sweep = False
                     next_confidence = time.monotonic() + 300
+                    from .pitfall_trigger import auto_bind_unbound_owners
+                    with open_experience_conn(settings()) as db:
+                        auto_bind_unbound_owners(db)
                 except Exception as exc:
                     LOG.warning('Experience confidence retry (%s)',type(exc).__name__)
                     next_confidence = time.monotonic() + 30

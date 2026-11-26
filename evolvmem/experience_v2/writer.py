@@ -426,24 +426,28 @@ class ExperienceWriter:
                         ),
                     )
                 elif op.action == 'feedback_score':
-                    from .confidence import MIN_SESSIONS, SLEEP_THRESHOLD, posterior
+                    from .confidence import MIN_SESSIONS, SLEEP_THRESHOLD, usage_stats
                     status = before_note['status']
                     if status not in ('active', 'dormant') or before_note['deleted_at'] is not None:
                         return {'ok': True, 'changed': False}
-                    a, b, stability = posterior(conn, op.owner_id, target_id)
+                    a, b, stability, use_count, last_used_at = usage_stats(conn, op.owner_id, target_id)
                     if (status == 'active' and not before_note['pinned'] and a + b - 2 >= MIN_SESSIONS
                             and stability < SLEEP_THRESHOLD):
                         status = 'dormant'
                     prior = before_note['stability']
+                    last_used_iso = _iso(last_used_at)
                     if (before_note['confidence_a'] == a and before_note['confidence_b'] == b
                             and before_note['status'] == status
+                            and int(before_note.get('use_count') or 0) == int(use_count)
+                            and before_note.get('last_used_at') == last_used_iso
                             and (prior == stability or (prior is not None and stability is not None
                                                        and abs(prior - stability) < 0.0000001))):
                         return {'ok': True, 'changed': False}
                     conn.execute('''UPDATE experience_notes SET confidence_a=%s,confidence_b=%s,stability=%s,
+                        use_count=%s,last_used_at=%s,
                         updated_at=CASE WHEN status<>%s THEN %s ELSE updated_at END,
                         revision=revision+CASE WHEN status<>%s THEN 1 ELSE 0 END,status=%s
-                        WHERE owner_id=%s AND id=%s''', (a,b,stability,status,now,status,status,op.owner_id,target_id))
+                        WHERE owner_id=%s AND id=%s''', (a,b,stability,use_count,last_used_at,status,now,status,status,op.owner_id,target_id))
                 elif op.action in ('wake', 'sleep'):
                     waking = op.action == 'wake'
                     reset = ', confidence_a=1, confidence_b=1, stability=NULL' if waking else ''

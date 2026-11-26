@@ -20,6 +20,17 @@ _PASSED = re.compile(r'(?im)^(?:=*\s*)?[1-9]\d* passed(?:[, ]|$)|^ok\s+\S+\s+[\d
 _TERMINALS = {'task_complete':'closed','turn_complete':'closed','session_end':'closed',
               'turn_aborted':'interrupted','task_started':'start'}
 _SHELL = {'exec_command','functions.exec_command','shell','shell_command','bash','Bash','terminal'}
+_READONLY_CMDS = re.compile(r'^\s*(?:cat|head|tail|less|more|grep|rg|ls|ll|find|stat|wc|echo|printf|pwd|which|type)\b')
+_SIG_EXCLUDED_RE = re.compile(r"不要|不能|禁止|避免|别(?:再)?(?:用|运行)|示例|反例|例如|假设|(?:do not|don't|never|avoid|example)\b", re.I)
+_CLI_STARTERS = frozenset({'python', 'python3', 'pytest', 'docker', 'systemctl', 'psql', 'pg_dump', 'pg_restore',
+                           'git', 'pip', 'uv', 'npm', 'npx', 'node', 'bash', 'sh', 'ssh', 'scp', 'curl', 'sqlite3',
+                           'alembic', 'powershell', 'pwsh'})
+_GENERIC_PATHS = frozenset({'test.py', 'main.py', 'index.js', 'index.ts', 'config.json', 'settings.json', 'package.json', 'readme.md'})
+_GENERIC_ENVS = frozenset({'PYTHONPATH', 'CREATED_AT', 'UPDATED_AT', 'DELETED_AT', 'ERROR_CODE', 'EXIT_CODE'})
+_GENERIC_IDENTS = frozenset({'owner_id', 'user_id', 'session_id', 'project_id', 'event_key', 'error_message',
+                             'exit_code', 'file_path', 'created_at', 'updated_at', 'deleted_at', 'input_tokens', 'output_tokens'})
+_GENERIC_FLAGS = frozenset({'--help', '--version', '--quiet', '--verbose', '--json', '--force', '--check',
+                            '--output', '--input', '--format', '--limit', '--offset', '--host', '--port', '--user', '--config'})
 
 
 def command_key(command):
@@ -58,12 +69,66 @@ def command_keys(solution):
     return sorted(keys)
 
 
+def _extract_signatures_from_text(text: str) -> set[str]:
+    sigs: set[str] = set()
+    if not isinstance(text, str) or not text.strip():
+        return sigs
+    for raw_cmd in re.findall(r'\x60([^\x60\n]{3,220})\x60', text) + [line.strip() for line in text.splitlines() if line.strip()]:
+        toks = [t for t in raw_cmd.lstrip('$ ').split() if t]
+        if len(toks) >= 2 and toks[0].lower() in _CLI_STARTERS:
+            t0 = toks[0].lower()
+            t1 = toks[1].lower()
+            if t1 == '-m' and len(toks) >= 3:
+                sigs.add(f'sig:cmd:{t0} -m {toks[2].lower()}')
+            elif re.fullmatch(r'[a-z0-9._-]+', t1):
+                sigs.add(f'sig:cmd:{t0} {t1}')
+    for m in re.finditer(r'(?<!:)\b([\w.-]+/[\w./-]{3,}|[\w.-]+\.(?:py|sql|json|toml|ya?ml|sh|ps1|[cm]?js|tsx?|conf|service))\b', text):
+        cand = m.group(1).strip('./').lower()
+        if len(cand) >= 6 and not cand.startswith(('http/', 'https/')) and cand not in _GENERIC_PATHS:
+            sigs.add('sig:path:' + cand)
+            base = posixpath.basename(cand)
+            if len(base) >= 7 and base not in _GENERIC_PATHS:
+                sigs.add('sig:path:' + base)
+    for m in re.finditer(r'\b([A-Z][A-Z0-9_]{4,60})\b', text):
+        env_name = m.group(1)
+        if '_' in env_name and env_name not in _GENERIC_ENVS:
+            sigs.add('sig:env:' + env_name)
+    for m in re.finditer(r'\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b', text):
+        ident = m.group(1)
+        if len(ident) >= 8 and ident not in _GENERIC_IDENTS:
+            sigs.add('sig:ident:' + ident)
+    for m in re.finditer(r'(?<![\w-])(--[a-z][a-z0-9-]{3,40})(?![\w-])', text):
+        flag = m.group(1).lower()
+        if flag not in _GENERIC_FLAGS:
+            sigs.add('sig:flag:' + flag)
+    return sigs
+
+
+def extract_experience_signatures(problem: str, solution: str, reusable_experience: str = '') -> list[str]:
+    """Extract deterministic non-generic commands, paths, env vars, flags, and identifiers."""
+    sigs: set[str] = set()
+    for field in (problem or '', solution or '', reusable_experience or ''):
+        suppress_block = False
+        kept_lines: list[str] = []
+        for line in str(field).splitlines():
+            if _SIG_EXCLUDED_RE.search(line):
+                suppress_block = True
+                continue
+            if not line.strip():
+                suppress_block = False
+            if not suppress_block:
+                kept_lines.append(line)
+        sigs.update(_extract_signatures_from_text('\n'.join(kept_lines)))
+    return sorted(sigs)[:24]
+
+
 @dataclass(frozen=True)
 class Exposure:
     token: str
     note: str
     at: datetime
     keys: tuple[str, ...]
+    signatures: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,6 +142,8 @@ class Event:
     passed: bool = False
     text: str = ''
     cwd: str = ''
+    raw_text: str = ''
+    read_only: bool = False
 
 
 def _parts(message):
@@ -84,16 +151,49 @@ def _parts(message):
                      and isinstance(p.get('text'), str) and p.get('type') in ('input_text','text'))
 
 
-def _call(line, at, name, cid, args):
-    if name not in _SHELL or not isinstance(cid, str) or not cid:
-        return
+def _flatten_raw_args(args, depth: int = 0) -> str:
+    if depth > 2 or args is None:
+        return ''
     if isinstance(args, str):
+        return args[:2000]
+    if isinstance(args, dict):
+        parts = []
+        for k, v in args.items():
+            if isinstance(v, (str, dict, list)):
+                sub = _flatten_raw_args(v, depth + 1)
+                if sub:
+                    parts.append(sub)
+        return ' '.join(parts)[:2000]
+    if isinstance(args, list):
+        return ' '.join(_flatten_raw_args(x, depth + 1) for x in args[:8])[:2000]
+    return ''
+
+
+def _call(line, at, name, cid, args):
+    if not isinstance(cid, str) or not cid:
+        return
+    parsed = args
+    if isinstance(parsed, str):
         try:
-            args = json.loads(args)
+            parsed = json.loads(parsed)
         except ValueError:
+            if name in _SHELL:
+                return
+            parsed = {'raw': args}
+    if name in _SHELL:
+        if not isinstance(parsed, dict):
             return
-    if isinstance(args, dict) and (key := command_key(args.get('cmd') or args.get('command'))):
-        return Event(line, at, 'call', key=key, cid=cid, cwd=str(args.get('workdir') or args.get('cwd') or ''))
+        cmd = parsed.get('cmd') or parsed.get('command')
+        if not isinstance(cmd, str) or not cmd.strip():
+            return
+        return Event(line, at, 'call', key=command_key(cmd), cid=cid,
+                     cwd=str(parsed.get('workdir') or parsed.get('cwd') or ''),
+                     raw_text=cmd[:2000], read_only=bool(_READONLY_CMDS.match(cmd)))
+    raw = _flatten_raw_args(parsed)
+    if raw:
+        cwd = str(parsed.get('workdir') or parsed.get('cwd') or '') if isinstance(parsed, dict) else ''
+        return Event(line, at, 'tool_call', cid=cid, cwd=cwd,
+                     raw_text=f'{name or ""} {raw}'[:2000], read_only=True)
 
 
 def _codex(row, line):
@@ -208,15 +308,19 @@ def _decision(adoption='unknown', outcome='unknown', reason='insufficient_eviden
 
 
 def _closed(exp, siblings, events, close, following):
-    calls, results = {}, {}
+    calls, all_calls, results = {}, {}, {}
     for event in events:
-        if event.kind == 'call' and event.key in exp.keys:
-            calls[event.cid] = event
-        elif event.kind == 'result' and event.cid in calls:
+        if event.kind in ('call', 'tool_call'):
+            all_calls[event.cid] = event
+            if event.kind == 'call' and event.key and event.key in exp.keys:
+                calls[event.cid] = event
+        elif event.kind == 'result' and event.cid in all_calls:
             results[event.cid] = event
     matched = []
     prior = {}
     for cid, result in results.items():
+        if cid not in calls:
+            continue
         call = calls[cid]
         if result.line <= call.line or result.at < call.at:
             continue
@@ -241,6 +345,27 @@ def _closed(exp, siblings, events, close, following):
         if signal == 'used' and not matched:
             return _decision('used',reason='user_reported_use',evidence=(event,close))
     if not matched:
+        if exp.signatures:
+            t2_matched: list[tuple[Event, Event | None]] = []
+            for event in events:
+                if event.kind not in ('call', 'tool_call') or event.at < exp.at or not event.raw_text:
+                    continue
+                call_sigs = _extract_signatures_from_text(event.raw_text)
+                overlap = [s for s in exp.signatures if s in call_sigs]
+                if any(sum(s in e.signatures and e.at <= event.at for e in siblings) == 1 for s in overlap):
+                    paired = results.get(event.cid)
+                    if paired is not None and (paired.line <= event.line or paired.at < event.at):
+                        paired = None
+                    t2_matched.append((event, paired))
+            if t2_matched:
+                action_pairs = [(c, r) for c, r in t2_matched if c.kind == 'call' and not c.read_only and r is not None]
+                if action_pairs:
+                    last_c, last_r = action_pairs[-1]
+                    if last_r.rc != 0:
+                        return _decision('used', 'failure', 'rule_signature_matched_failed', (last_c, last_r, close))
+                    return _decision('used', 'success', 'rule_signature_matched_succeeded', (last_c, last_r, close))
+                first_c, _ = t2_matched[-1]
+                return _decision('used', 'unknown', 'rule_signature_referenced', (first_c, close))
         return _decision(evidence=(close,))
     latest = {call.key: (call,result) for call,result in matched}
     verdicts = {('failure' if r.rc != 0 else 'success' if r.passed else 'unknown') for _,r in latest.values()}
@@ -305,7 +430,7 @@ def attribute(rows, fmt, exposures):
             if e.kind=='user':
                 following=e
                 break
-            if e.kind in ('closed','interrupted','call','result'):
+            if e.kind in ('closed','interrupted','call','tool_call','result'):
                 break
         for exp in siblings:
             if end is None or end.kind != 'closed':

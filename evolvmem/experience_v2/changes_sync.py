@@ -257,4 +257,5 @@ def recall_pg_experiences(
     diagnostics.update(embedding_ms=round((encoded-started)*1000, 2),
                        total_ms=round((time.monotonic()-started)*1000, 2))
     return {'results': selected, 'used_chars': used_chars,
-            'source': 'pg_experience_v2', 'diagnostics': diagnostics}
+            'source': 'pg_experience_v2', 'diagnostics': diagnostics,
+            'feedback_hint': '采纳或跳过召回经验后，请调用 experience_feedback_report 回报 delivery_id、adoption 和 outcome。'}

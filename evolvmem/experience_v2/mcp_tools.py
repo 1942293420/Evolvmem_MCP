@@ -1,9 +1,11 @@
 """Task 2.5/2.10: MCP specs and handlers for experience_v2 tools."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 import math
 import time
+import uuid
 from typing import Any, Sequence
 
 from evolvmem.experience_v2.delivery import HOOK_SURFACES
@@ -83,12 +85,33 @@ EXPERIENCE_V2_MCP_SPECS: dict[str, dict[str, Any]] = {
             'required': ['cursor'],
         },
     },
+    'experience_feedback_report': {
+        'name': 'experience_feedback_report',
+        'description': (
+            'Report whether recalled experiences from experience_recall were applied ' 
+            'and whether they succeeded or failed in the current session.'
+        ),
+        'annotations': {'readOnlyHint': False, 'openWorldHint': False},
+        'inputSchema': {
+            'type': 'object',
+            'additionalProperties': False,
+            'properties': {
+                'session_id': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+                'delivery_id': {'type': 'string', 'format': 'uuid'},
+                'item_uid': {'type': 'string', 'minLength': 1, 'maxLength': 128},
+                'adoption': {'type': 'string', 'enum': ['used', 'not_used', 'inapplicable']},
+                'outcome': {'type': 'string', 'enum': ['success', 'failure', 'unknown']},
+                'note': {'type': 'string', 'maxLength': 400},
+            },
+            'required': ['session_id', 'adoption', 'outcome'],
+        },
+    },
 }
 
 
 EXPERIENCE_RECALL_SPEC = {
     "name": "experience_recall",
-    "description": "Recall relevant experiences from the authenticated user's authorized owners.",
+    "description": "Recall relevant experiences from the authenticated user's authorized owners. After applying or skipping recalled experiences in this session, report the outcome via experience_feedback_report.",
     "annotations": {"readOnlyHint": True, "openWorldHint": False},
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": ["query", "session_id"],
@@ -256,6 +279,9 @@ def call_experience_v2_tool(
                     limit=int(args.get('limit', 50)),
                     bootstrap_only=bool(args.get('bootstrap_only', False)),
                 )
+            if tool_name == 'experience_feedback_report':
+                return _handle_feedback_report(conn, settings=settings, owner_id=owner_id,
+                                              actor_id=actor_id, attribution=attribution, args=args)
             from evolvmem.experience_v2.gate.propose import _ConfigOnlyReputationStore
             engine = (
                 ReputationCoordinator(_ConfigOnlyReputationStore(), config=reputation_config)
@@ -276,6 +302,97 @@ def call_experience_v2_tool(
         raise ManualMcpError('pg_experience_unavailable') from None
     except ProposalPolicyError as exc:
         raise ManualMcpError(exc.code) from None
+
+
+def _handle_feedback_report(
+    conn,
+    *,
+    settings,
+    owner_id: str,
+    actor_id: str,
+    attribution: AgentAttribution,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    from psycopg.types.json import Jsonb
+    from evolvmem.experience_v2 import confidence as conf_mod
+    from evolvmem.experience_v2.outcome_worker import RULES_VERSION
+    from evolvmem.experience_v2.writer import ExperienceWriteError
+
+    session_id = str(args.get('session_id') or '').strip()
+    adoption = args.get('adoption')
+    outcome = args.get('outcome')
+    delivery_id = args.get('delivery_id')
+    item_uid = args.get('item_uid')
+    if (not session_id or len(session_id) > 128
+            or adoption not in ('used', 'not_used', 'inapplicable')
+            or outcome not in ('success', 'failure', 'unknown')
+            or (not delivery_id and not item_uid)):
+        raise ManualMcpError('invalid_arguments')
+    if delivery_id is not None:
+        try:
+            delivery_id = str(uuid.UUID(str(delivery_id)))
+        except ValueError:
+            raise ManualMcpError('invalid_arguments') from None
+    if item_uid is not None:
+        item_uid = str(item_uid).strip()
+        if not item_uid or len(item_uid) > 128:
+            raise ManualMcpError('invalid_arguments')
+    note_text = str(args.get('note') or '').strip()[:400]
+    effective_outcome = outcome if adoption == 'used' else 'unknown'
+    with conn.transaction():
+        if delivery_id is not None:
+            row = conn.execute(
+                """SELECT delivery_id::text, owner_id, item_uid FROM retrieval_impressions
+                   WHERE delivery_id = %s::uuid AND recipient_id = %s AND session_id = %s FOR UPDATE""",
+                (delivery_id, owner_id, session_id),
+            ).fetchone()
+            if row and item_uid and row[2] != item_uid:
+                raise ManualMcpError('invalid_arguments')
+        else:
+            row = conn.execute(
+                """SELECT delivery_id::text, owner_id, item_uid FROM retrieval_impressions
+                   WHERE recipient_id = %s AND session_id = %s AND item_uid = %s
+                   ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE""",
+                (owner_id, session_id, item_uid),
+            ).fetchone()
+        if not row:
+            raise ManualMcpError('impression_not_found')
+        matched_delivery_id, note_owner_id, matched_item_uid = row
+        usage_result = {
+            'adoption': adoption,
+            'outcome': effective_outcome,
+            'reason': 'agent_explicit_report',
+            'note': note_text,
+            'evidence': [{'kind': 'agent_report', 'actor': str(actor_id or owner_id),
+                          'client': attribution.client if attribution else ''}],
+            'reported_at': datetime.now(timezone.utc).isoformat(),
+            'rules_version': RULES_VERSION,
+            'llm_calls': 0,
+        }
+        conn.execute(
+            """UPDATE retrieval_impressions
+               SET delivery_state = CASE WHEN delivery_state = 'offered' THEN 'delivered' ELSE delivery_state END,
+                   delivered_at = COALESCE(delivered_at, clock_timestamp()),
+                   delivery_evidence = COALESCE(NULLIF(delivery_evidence, ''), 'agent_feedback_confirmed'),
+                   usage_result = %s,
+                   outcome_check_status = 'reported'
+               WHERE delivery_id = %s::uuid""",
+            (Jsonb(usage_result), matched_delivery_id),
+        )
+    confidence_updated = False
+    try:
+        res = conf_mod.refresh_note(conn, settings.ticket_secret, note_owner_id, matched_item_uid)
+        confidence_updated = 'experience' in (res or {})
+    except ExperienceWriteError:
+        confidence_updated = False
+    return {
+        'ok': True,
+        'delivery_id': matched_delivery_id,
+        'item_uid': matched_item_uid,
+        'adoption': adoption,
+        'outcome': effective_outcome,
+        'confidence_updated': confidence_updated,
+    }
 
 
 def call_pg_experience_recall(

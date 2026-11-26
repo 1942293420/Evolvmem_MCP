@@ -16,21 +16,51 @@ SLEEP_THRESHOLD = 0.45
 VERIFIED_USAGE = """
     delivery_state='delivered' AND recipient_id IS NOT NULL AND session_id <> ''
     AND delivered_at IS NOT NULL AND usage_result->>'adoption'='used'
-    AND usage_result->'source'->>'archive_id' IS NOT NULL
-    AND usage_result->'source'->>'sha256' ~ '^[a-f0-9]{64}$'
     AND (
-        (usage_result->>'reason' IN ('user_reported_success','user_reported_failure','user_corrected_method')
-         AND usage_result @? '$.evidence[*] ? (@.kind == "user" && @.line.type() == "number" && @.line >= 1)')
-        OR (usage_result->>'reason' IN ('command_recovered','failed_then_passed','targeted_test_passed','verification_failed')
-         AND usage_result @? '$.evidence[*] ? (@.kind == "result" && @.line.type() == "number" && @.line >= 1)')
+        (
+            usage_result->'source'->>'archive_id' IS NOT NULL
+            AND usage_result->'source'->>'sha256' ~ '^[a-f0-9]{64}$'
+            AND (
+                (usage_result->>'reason' IN ('user_reported_success','user_reported_failure','user_corrected_method')
+                 AND usage_result @? '$.evidence[*] ? (@.kind == "user" && @.line.type() == "number" && @.line >= 1)')
+                OR (usage_result->>'reason' IN ('command_recovered','failed_then_passed','targeted_test_passed','verification_failed','rule_signature_matched_succeeded','rule_signature_matched_failed')
+                 AND usage_result @? '$.evidence[*] ? (@.kind == "result" && @.line.type() == "number" && @.line >= 1)')
+            )
+        )
+        OR (
+            usage_result->>'reason' = 'agent_explicit_report'
+            AND usage_result @? '$.evidence[*] ? (@.kind == "agent_report")'
+        )
     )
     AND usage_result->>'outcome' IN ('success','failure')
 """
 
+VERIFIED_USE_EVENT = """
+    delivery_state='delivered' AND recipient_id IS NOT NULL AND session_id <> ''
+    AND delivered_at IS NOT NULL AND usage_result->>'adoption'='used'
+    AND (
+        (
+            usage_result->'source'->>'archive_id' IS NOT NULL
+            AND usage_result->'source'->>'sha256' ~ '^[a-f0-9]{64}$'
+            AND (
+                (usage_result->>'reason' IN ('user_reported_success','user_reported_failure','user_corrected_method','user_reported_use')
+                 AND usage_result @? '$.evidence[*] ? (@.kind == "user" && @.line.type() == "number" && @.line >= 1)')
+                OR (usage_result->>'reason' IN ('command_recovered','failed_then_passed','targeted_test_passed','verification_failed','rule_signature_matched_succeeded','rule_signature_matched_failed')
+                 AND usage_result @? '$.evidence[*] ? (@.kind == "result" && @.line.type() == "number" && @.line >= 1)')
+                OR (usage_result->>'reason' = 'rule_signature_referenced'
+                 AND usage_result @? '$.evidence[*] ? ((@.kind == "call" || @.kind == "tool_call") && @.line.type() == "number" && @.line >= 1)')
+            )
+        )
+        OR (
+            usage_result->>'reason' = 'agent_explicit_report'
+            AND usage_result @? '$.evidence[*] ? (@.kind == "agent_report")'
+        )
+    )
+"""
 
-def posterior(db, owner, note):
-    # A wake or content revision starts a new evaluation period. A corrected
-    # archive replaces its old result in-place in retrieval_impressions.
+
+def usage_stats(db, owner, note):
+    # A wake or content revision starts a new confidence period, while use_count tracks total verified uses.
     rows = db.execute(f"""
         WITH boundary AS (
             SELECT max(created_at) AS at FROM experience_events
@@ -42,17 +72,30 @@ def posterior(db, owner, note):
             WHERE owner_id=%s AND item_uid=%s AND {VERIFIED_USAGE}
               AND (boundary.at IS NULL OR delivered_at > boundary.at)
             ORDER BY recipient_id,session_id,delivered_at DESC,id DESC
+        ), uses AS (
+            SELECT DISTINCT ON (recipient_id,session_id) delivered_at
+            FROM retrieval_impressions
+            WHERE owner_id=%s AND item_uid=%s AND {VERIFIED_USE_EVENT}
+            ORDER BY recipient_id,session_id,delivered_at DESC,id DESC
         )
-        SELECT count(*) FILTER (WHERE outcome='success'),
-               count(*) FILTER (WHERE outcome='failure'), max(delivered_at) FROM votes
-        """, (owner,note,owner,note)).fetchone()
-    positive, negative, last = rows
+        SELECT (SELECT count(*) FILTER (WHERE outcome='success') FROM votes),
+               (SELECT count(*) FILTER (WHERE outcome='failure') FROM votes),
+               (SELECT max(delivered_at) FROM votes),
+               (SELECT count(*) FROM uses),
+               (SELECT max(delivered_at) FROM uses)
+        """, (owner,note,owner,note,owner,note)).fetchone()
+    positive, negative, last, use_count, last_used_at = rows
     a, b = 1 + positive, 1 + negative
     if last is None:
-        return a, b, None
+        return a, b, None, int(use_count or 0), last_used_at
     age_days = max(0, (datetime.now(timezone.utc).date() - last.astimezone(timezone.utc).date()).days)
     stability = a / (a + b) * 2 ** (-age_days / HALF_LIFE_DAYS)
-    return a, b, round(stability, 6)
+    return a, b, round(stability, 6), int(use_count or 0), last_used_at
+
+
+def posterior(db, owner, note):
+    a, b, stability, _, _ = usage_stats(db, owner, note)
+    return a, b, stability
 
 
 def refresh_note(db, secret, owner, note):
@@ -73,9 +116,11 @@ def refresh_library(settings, stop):
             page = db.execute("""
                 SELECT n.id,n.owner_id FROM experience_notes n
                 WHERE n.id>%s AND n.deleted_at IS NULL AND n.status IN ('active','dormant')
-                  AND (n.stability IS NOT NULL OR EXISTS (
+                  AND (n.stability IS NOT NULL OR n.use_count > 0 OR EXISTS (
                      SELECT 1 FROM retrieval_impressions i WHERE i.owner_id=n.owner_id AND i.item_uid=n.id
-                        AND i.delivery_state='delivered' AND i.usage_result->>'outcome' IN ('success','failure')))
+                        AND i.delivery_state='delivered'
+                        AND (i.usage_result->>'outcome' IN ('success','failure')
+                             OR i.usage_result->>'reason' IN ('agent_explicit_report','rule_signature_referenced','rule_signature_matched_succeeded','rule_signature_matched_failed','user_reported_use'))))
                 ORDER BY n.id LIMIT 100
                 """,(cursor,)).fetchall()
         if not page:

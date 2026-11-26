@@ -621,7 +621,7 @@ class UnifiedMcpHost:
             return {**res, "count": len(items), "llm_calls": 0}
         if name in _EXP_V2_TOOLS:
             req_args = dict(args)
-            if name == "experience_changes_since":
+            if name in ("experience_changes_since", "experience_feedback_report"):
                 req_args.pop("request_id", None)
             if name == "experience_propose":
                 req_id = req_args.get("request_id")

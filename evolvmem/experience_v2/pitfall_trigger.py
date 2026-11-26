@@ -196,3 +196,85 @@ def recall_pitfall(conn, *, owner_id, authorized_owner_ids, project, constraints
                      (delivery_id,owner_id,session_id,event_key))
         result["results"] = [preview]
     return result
+
+
+def _note_signature_rank(problem, solution, scope, evidence, target_signature):
+    scope_obj = scope if isinstance(scope, dict) else {}
+    if scope_obj.get("error_signature") == target_signature:
+        return 3
+    if isinstance(evidence, list):
+        for item in evidence:
+            if isinstance(item, dict) and item.get("kind") == "native_tool_failure" and item.get("signature") == target_signature:
+                return 3
+    if error_signature(problem or "") == target_signature:
+        return 2
+    if error_signature(solution or "") == target_signature or error_signature(f"{problem or ''}\n{solution or ''}") == target_signature:
+        return 1
+    return 0
+
+
+def auto_bind_pitfall_events(conn, owner_id: str) -> dict[str, int]:
+    """Zero-token deterministic binder linking unbound pitfall events to matching active notes."""
+    unbound = conn.execute(
+        """SELECT DISTINCT ON (e.project, e.signature) e.project, e.signature, e.session_id, e.event_key
+           FROM experience_pitfall_events e
+           WHERE e.owner_id = %s AND e.project <> ''
+             AND NOT EXISTS (
+                 SELECT 1 FROM experience_pitfall_bindings b
+                 WHERE b.owner_id = e.owner_id AND b.project = e.project AND b.signature = e.signature
+             )
+           ORDER BY e.project, e.signature, e.observed_at DESC, e.event_key DESC""",
+        (owner_id,),
+    ).fetchall()
+    bound = 0
+    for project, signature, session_id, event_key in unbound:
+        if not has_bound_project(project):
+            continue
+        notes = conn.execute(
+            f"""SELECT id, revision, problem, solution, scope, evidence, pinned, importance
+                FROM experience_notes WHERE {BINDABLE_NOTE_FILTER}""",
+            ([owner_id], project, project),
+        ).fetchall()
+        best = None
+        for nid, revision, problem, solution, scope, evidence, pinned, importance in notes:
+            if project_requirements(scope, project) is None:
+                continue
+            sig_rank = _note_signature_rank(problem, solution, scope, evidence, signature)
+            if sig_rank <= 0:
+                continue
+            rank = (sig_rank, bool(pinned), int(importance or 0), int(revision), nid)
+            if best is None or rank > best[0]:
+                best = (rank, nid, int(revision))
+        if best is None:
+            continue
+        _, note_id, note_revision = best
+        row = conn.execute(
+            """INSERT INTO experience_pitfall_bindings
+                   (owner_id, project, signature, note_id, note_revision, session_id, event_key, revision)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 1)
+               ON CONFLICT (owner_id, project, signature) DO NOTHING
+               RETURNING note_id""",
+            (owner_id, project, signature, note_id, note_revision, session_id, event_key),
+        ).fetchone()
+        if row:
+            bound += 1
+    return {"checked": len(unbound), "bound": bound}
+
+
+def auto_bind_unbound_owners(conn) -> dict[str, int]:
+    owners = [
+        row[0]
+        for row in conn.execute(
+            """SELECT DISTINCT e.owner_id FROM experience_pitfall_events e
+               WHERE e.project <> '' AND NOT EXISTS (
+                   SELECT 1 FROM experience_pitfall_bindings b
+                   WHERE b.owner_id = e.owner_id AND b.project = e.project AND b.signature = e.signature
+               )"""
+        ).fetchall()
+    ]
+    total_checked = total_bound = 0
+    for owner in owners:
+        res = auto_bind_pitfall_events(conn, owner)
+        total_checked += res["checked"]
+        total_bound += res["bound"]
+    return {"owners": len(owners), "checked": total_checked, "bound": total_bound}
