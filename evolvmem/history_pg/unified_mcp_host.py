@@ -501,6 +501,59 @@ class UnifiedMcpHost:
                 specs.append(upload_spec())
             elif name == "session_archive_title_sync":
                 specs.append(title_sync_spec())
+            elif name == "continuity_checkpoint":
+                specs.append({
+                    "name": name,
+                    "description": (
+                        "Save or update workstream checkpoint under revision CAS. Pass workstream_id and "
+                        "expected_checkpoint_revision (or expected_revision) from continuity_begin/resume to prevent parallel overwrites."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "workstream_id": {"type": "string"},
+                            "action": {"type": "string"},
+                            "project": {"type": "string"},
+                            "project_hint": {"type": "string"},
+                            "workspace_path": {"type": "string"},
+                            "device_id": {"type": "string"},
+                            "summary": {"type": "string"},
+                            "objective": {"type": "string"},
+                            "next_step": {"type": "string"},
+                            "next_action": {"type": "string"},
+                            "expected_checkpoint_revision": {"type": "integer", "minimum": 0},
+                            "expected_revision": {"type": "integer", "minimum": 0},
+                            "expected_state_version": {"type": "integer", "minimum": 0},
+                            "expected_focus_revision": {"type": "integer", "minimum": 0},
+                            "make_focus": {"type": "boolean"},
+                            "adopted_experiences": {"type": "array", "items": {"type": "string"}},
+                            "request_id": {"type": "string"},
+                        },
+                        "additionalProperties": True,
+                    },
+                    "annotations": {"readOnlyHint": False},
+                })
+            elif name == "continuity_find":
+                specs.append({
+                    "name": name,
+                    "description": (
+                        "Read-only keyword search over continuity workstreams, project names, Chinese aliases, "
+                        "and checkpoint contents. Never switches focus."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "project": {"type": "string"},
+                            "project_hint": {"type": "string"},
+                            "workspace_path": {"type": "string"},
+                            "status": {"type": "string"},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                        },
+                        "additionalProperties": True,
+                    },
+                    "annotations": {"readOnlyHint": True},
+                })
             else:
                 specs.append({
                     "name": name,
