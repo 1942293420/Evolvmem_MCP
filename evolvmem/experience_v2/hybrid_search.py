@@ -106,12 +106,12 @@ def _execute(conn, sql, params, deadline):
     return conn.execute(sql, params)
 
 
-def _keyword(query, terms):
+def _keyword(query, terms, expr=_BLOB):
     # Literal patterns stay parameters. Chinese uses overlapping bigrams, with a
     # quality gate before popularity can rank a candidate.
     patterns = [_like(term) for term in terms]
-    matched = f"(SELECT count(*) FROM unnest(%s::text[]) t(pattern) WHERE {_BLOB} ILIKE t.pattern ESCAPE '\\')"
-    phrase = f"({_BLOB} ILIKE %s ESCAPE '\\')"
+    matched = f"(SELECT count(*) FROM unnest(%s::text[]) t(pattern) WHERE {expr} ILIKE t.pattern ESCAPE '\\')"
+    phrase = f"({expr} ILIKE %s ESCAPE '\\')"
     score = f"(CASE WHEN {phrase} THEN 1.0 ELSE {matched}::float / %s END)"
     score_params = [_like(query), patterns, max(1, len(terms))]
     quality = f"({phrase} OR ({matched} >= %s AND {matched}::float / %s >= 0.25))"
@@ -137,27 +137,69 @@ def _cosine_expression(literal, vector_where, vector_params):
             "1-(n.retrieval_embedding <=> %s::public.vector) END"), [*vector_params, literal]
 
 
-def _complete_page(conn, *, where, params, keyword, vector, min_similarity,
-                   limit, offset, deadline):
-    """Count and page the same complete match relation with a stable SQL order.
+def _variant_sql_expressions(query, terms, literal, contract_id, has_variants):
+    if not has_variants:
+        return "0.0::float", [], "FALSE", [], "NULL::float", []
+    if terms:
+        v_score, v_sp, v_quality, v_qp = _keyword(query.strip(), terms, expr="v.query_text")
+        v_kw_sql = (
+            f"COALESCE((SELECT MAX(CASE WHEN {v_quality} THEN {v_score} ELSE 0.0 END) "
+            "FROM experience_query_variants v "
+            f"WHERE v.owner_id=n.owner_id AND v.note_id=n.id AND v.content_sha256={_SHA}), 0.0)"
+        )
+        v_kw_params = [*v_qp, *v_sp]
+        v_qual_sql = (
+            "EXISTS (SELECT 1 FROM experience_query_variants v "
+            f"WHERE v.owner_id=n.owner_id AND v.note_id=n.id AND v.content_sha256={_SHA} AND {v_quality})"
+        )
+        v_qual_params = list(v_qp)
+    else:
+        v_kw_sql, v_kw_params = "0.0::float", []
+        v_qual_sql, v_qual_params = "FALSE", []
+    if literal is not None:
+        v_cos_sql = (
+            "(SELECT MAX(1-(v.embedding <=> %s::public.vector)) "
+            "FROM experience_query_variants v "
+            f"WHERE v.owner_id=n.owner_id AND v.note_id=n.id AND v.embedding IS NOT NULL "
+            f"AND v.embedding_contract=%s AND v.content_sha256={_SHA})"
+        )
+        v_cos_params = [literal, contract_id]
+    else:
+        v_cos_sql, v_cos_params = "NULL::float", []
+    return v_kw_sql, v_kw_params, v_qual_sql, v_qual_params, v_cos_sql, v_cos_params
 
-    ANN/lexical candidate budgets remain useful for hook previews. A paginated
-    result must not depend on those changing budgets or ANN tie traversal order.
-    """
+
+def _complete_page(conn, *, where, params, keyword, vector, variant_exprs, min_similarity,
+                   limit, offset, deadline):
+    """Count and page the same complete match relation with a stable SQL order."""
     score, score_params, quality, quality_params = keyword
     cosine, cosine_params = vector
+    v_kw_sql, v_kw_params, v_qual_sql, v_qual_params, v_cos_sql, v_cos_params = variant_exprs
     fields = ",".join(_FIELDS)
     order = "score DESC,cardinality(match_types) DESC,pinned DESC,importance DESC,owner_id,id"
     sql = f"""WITH raw AS NOT MATERIALIZED (
         SELECT {','.join('n.'+f for f in _FIELDS)},
-               {score} AS raw_keyword_score,{quality} AS keyword_eligible,
-               {cosine} AS raw_cosine
+               {score} AS note_keyword_score,{quality} AS note_kw_eligible,
+               {v_kw_sql} AS var_keyword_score,{v_qual_sql} AS var_kw_eligible,
+               {cosine} AS note_cosine,{v_cos_sql} AS var_cosine
         FROM experience_notes n WHERE {where}
+    ), merged AS NOT MATERIALIZED (
+        SELECT {fields},
+               (note_kw_eligible OR var_kw_eligible) AS keyword_eligible,
+               GREATEST(
+                   CASE WHEN note_kw_eligible THEN note_keyword_score ELSE 0.0 END,
+                   CASE WHEN var_kw_eligible THEN var_keyword_score ELSE 0.0 END
+               ) AS raw_keyword_score,
+               NULLIF(GREATEST(
+                   COALESCE(CASE WHEN note_cosine BETWEEN %s AND 1.000001 THEN note_cosine END, -1.0),
+                   COALESCE(CASE WHEN var_cosine BETWEEN %s AND 1.000001 THEN var_cosine END, -1.0)
+               ), -1.0) AS cosine
+        FROM raw
     ), eligible AS NOT MATERIALIZED (
         SELECT {fields},keyword_eligible,
                CASE WHEN keyword_eligible THEN raw_keyword_score ELSE 0.0 END AS keyword_score,
-               CASE WHEN raw_cosine BETWEEN %s AND 1.000001 THEN raw_cosine END AS cosine
-        FROM raw
+               cosine
+        FROM merged
     ), matches AS MATERIALIZED (
         SELECT {fields},keyword_score,cosine,
                GREATEST(keyword_score,COALESCE(cosine,0.0)) AS score,
@@ -171,7 +213,8 @@ def _complete_page(conn, *, where, params, keyword, vector, min_similarity,
     ORDER BY page.score DESC,cardinality(page.match_types) DESC,
              page.pinned DESC,page.importance DESC,page.owner_id,page.id"""
     rows = _dict_rows(_execute(conn, sql,
-        [*score_params,*quality_params,*cosine_params,*params,min_similarity,limit,offset], deadline))
+        [*score_params,*quality_params,*v_kw_params,*v_qual_params,*cosine_params,*v_cos_params,*params,
+         min_similarity,min_similarity,limit,offset], deadline))
     total = int(rows[0]["total"])
     items = []
     for row in rows:
@@ -188,19 +231,16 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                   kind: str | None = None, limit: int = 3, offset: int = 0,
                   include_total: bool = False, deadline: float | None = None,
                   min_similarity: float = 0.72) -> dict:
-    """Search all eligible notes in SQL, then fuse bounded relevant candidates.
-
-    owner_ids are a server-resolved authorization set, never request-supplied ACL.
-    include_total counts and pages the complete SQL match relation in one snapshot;
-    bounded ANN candidate pools never determine page membership or totals.
-    """
+    """Search all eligible notes and query variants in SQL, then fuse bounded relevant candidates."""
     constraints = {} if constraints is None else constraints
     _validate(owner_ids, query, query_vector, contract_id, constraints, status, limit,
               offset, deadline, min_similarity, project)
     where, params = _where(owner_ids, project, constraints, status, category, origin, kind)
     terms = _terms(query)
+    has_variants = bool(_execute(conn, "SELECT to_regclass('experience_query_variants') IS NOT NULL", [], deadline).fetchone()[0])
     diagnostics = {"mode": "hybrid" if query_vector is not None else "keywords_only",
                    "keyword_candidates": 0, "vector_candidates": 0,
+                   "variant_keyword_candidates": 0, "variant_vector_candidates": 0,
                    "total_complete": bool(include_total)}
     if not terms and query_vector is None:
         _budget(conn, deadline)
@@ -216,6 +256,22 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
     candidates = {(owner, nid): {"keyword_score": float(s), "cosine": None,
                                 "match_types": ["keyword"]} for nid, owner, s in lexical}
     diagnostics["keyword_candidates"] = len(lexical)
+    if has_variants and terms:
+        v_score, v_sp, v_qual, v_qp = _keyword(query.strip(), terms, expr="v.query_text")
+        lex_var = _execute(conn,
+            f"SELECT n.id,n.owner_id,MAX({v_score}) AS keyword_score "
+            "FROM experience_query_variants v "
+            "JOIN experience_notes n ON n.id=v.note_id AND n.owner_id=v.owner_id "
+            f"WHERE {where} AND v.content_sha256={_SHA} AND {v_qual} "
+            "GROUP BY n.id,n.owner_id ORDER BY keyword_score DESC,n.id ASC LIMIT %s",
+            [*v_sp, *params, *v_qp, budget], deadline).fetchall()
+        diagnostics["variant_keyword_candidates"] = len(lex_var)
+        for nid, owner, s in lex_var:
+            item = candidates.setdefault((owner, nid), {"keyword_score": 0.0, "cosine": None, "match_types": []})
+            item["keyword_score"] = max(item["keyword_score"], float(s))
+            if "keyword" not in item["match_types"]:
+                item["match_types"].append("keyword")
+
     literal = None
     vector_where, vector_params = _vector_filter(contract_id)
     if query_vector is not None:
@@ -225,9 +281,6 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
             "set_config('hnsw.max_scan_tuples','20000',true),"
             "set_config('hnsw.scan_mem_multiplier','4',true)",
             ["1000"], deadline)
-        # Explicit ANN lane: tiny owner sets otherwise choose Btree + Sort.
-        # Savepoint rollback restores flags after a SQL failure; successful work
-        # restores caller values before the lexical/count/final stages continue.
         with conn.transaction():
             flags = conn.execute("SELECT current_setting('enable_seqscan'),current_setting('enable_sort')").fetchone()
             _execute(conn, "SELECT set_config('enable_seqscan','off',true),set_config('enable_sort','off',true)", [], deadline)
@@ -236,11 +289,17 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                 f"FROM experience_notes n WHERE {where} AND {vector_where} "
                 "ORDER BY n.retrieval_embedding <=> %s::public.vector LIMIT %s",
                 [literal, *params, *vector_params, literal, budget], deadline).fetchall()
+            nearest_var = []
+            if has_variants:
+                nearest_var = _execute(conn,
+                    "SELECT v.note_id,v.owner_id,1-(v.embedding <=> %s::public.vector) AS cosine "
+                    "FROM experience_query_variants v "
+                    "JOIN experience_notes n ON n.id=v.note_id AND n.owner_id=v.owner_id "
+                    f"WHERE {where} AND v.embedding IS NOT NULL AND v.embedding_contract=%s AND v.content_sha256={_SHA} "
+                    "ORDER BY v.embedding <=> %s::public.vector LIMIT %s",
+                    [literal, *params, contract_id, literal, min(6000, budget * 4)], deadline).fetchall()
             conn.execute("SELECT set_config('enable_seqscan',%s,true),set_config('enable_sort',%s,true)", flags)
         if not include_total and sum(c is not None and math.isfinite(c) and c >= min_similarity for _, _, c in nearest) < offset + limit:
-            # ANN can underfill filtered populations (including equal-vector
-            # clusters). Complete that short page in SQL within the same budget.
-            # +0 prevents another ANN plan while retaining owner Btree filtering.
             exact = _execute(conn,
                 "SELECT n.id,n.owner_id,1-(n.retrieval_embedding <=> %s::public.vector) AS cosine "
                 f"FROM experience_notes n WHERE {where} AND {vector_where} "
@@ -249,50 +308,90 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                 [literal, *params, *vector_params, literal, min_similarity, literal, budget], deadline).fetchall()
             nearest = list({(o,i):(i,o,c) for i,o,c in [*nearest,*exact]}.values())
             diagnostics["vector_fallback"] = "filtered_exact_underfill"
+        if has_variants and not include_total and sum(c is not None and math.isfinite(c) and c >= min_similarity for _, _, c in nearest_var) < offset + limit:
+            exact_var = _execute(conn,
+                "SELECT v.note_id,v.owner_id,1-(v.embedding <=> %s::public.vector) AS cosine "
+                "FROM experience_query_variants v "
+                "JOIN experience_notes n ON n.id=v.note_id AND n.owner_id=v.owner_id "
+                f"WHERE {where} AND v.embedding IS NOT NULL AND v.embedding_contract=%s AND v.content_sha256={_SHA} "
+                "AND (1-(v.embedding <=> %s::public.vector)) >= %s "
+                "ORDER BY (v.embedding <=> %s::public.vector)+0 LIMIT %s",
+                [literal, *params, contract_id, literal, min_similarity, literal, min(6000, budget * 4)], deadline).fetchall()
+            nearest_var = [*nearest_var, *exact_var]
+
+        best_var_cos: dict[tuple[str, str], float] = {}
+        for nid, owner, cosine in nearest_var:
+            if cosine is None or not math.isfinite(cosine) or cosine < min_similarity:
+                continue
+            prev = best_var_cos.get((owner, nid))
+            if prev is None or cosine > prev:
+                best_var_cos[(owner, nid)] = float(cosine)
+        diagnostics["variant_vector_candidates"] = len(best_var_cos)
+
         for nid, owner, cosine in nearest:
             if cosine is None or not math.isfinite(cosine) or cosine < min_similarity:
                 continue
             item = candidates.setdefault((owner, nid),
                 {"keyword_score": 0.0, "cosine": None, "match_types": []})
-            item["cosine"] = float(cosine)
-            item["match_types"].append("vector")
+            item["cosine"] = max(item["cosine"] or 0.0, float(cosine))
+            if "vector" not in item["match_types"]:
+                item["match_types"].append("vector")
             diagnostics["vector_candidates"] += 1
+        for (owner, nid), vcos in best_var_cos.items():
+            item = candidates.setdefault((owner, nid),
+                {"keyword_score": 0.0, "cosine": None, "match_types": []})
+            item["cosine"] = max(item["cosine"] or 0.0, vcos)
+            if "vector" not in item["match_types"]:
+                item["match_types"].append("vector")
+
+    variant_exprs = _variant_sql_expressions(query, terms, literal, contract_id, has_variants)
     if include_total:
         complete = _complete_page(conn, where=where, params=params,
             keyword=(score,score_params,quality,quality_params),
             vector=_cosine_expression(literal,vector_where,vector_params),
+            variant_exprs=variant_exprs,
             min_similarity=min_similarity,limit=limit,offset=offset,deadline=deadline)
         diagnostics["pagination"] = "stable_exact_sql"
         return {**complete, "diagnostics": diagnostics}
     total = None
     if not candidates:
         return {"items": [], "total": total, "diagnostics": diagnostics}
-    # Fresh eligibility/projection check before any result leaves the core.
     cosine_sql, cosine_params = _cosine_expression(literal,vector_where,vector_params)
+    v_kw_sql, v_kw_params, v_qual_sql, v_qual_params, v_cos_sql, v_cos_params = variant_exprs
     rows = _dict_rows(_execute(conn,
         f"SELECT {','.join('n.'+f for f in _FIELDS)},{score} AS keyword_score,"
-        f"{quality} AS keyword_eligible,{cosine_sql} AS cosine "
+        f"{quality} AS keyword_eligible,{v_kw_sql} AS var_keyword_score,{v_qual_sql} AS var_kw_eligible,"
+        f"{cosine_sql} AS cosine,{v_cos_sql} AS var_cosine "
         f"FROM experience_notes n WHERE {where} AND n.id=ANY(%s::text[])",
-        [*score_params, *quality_params, *cosine_params, *params,
+        [*score_params, *quality_params, *v_kw_params, *v_qual_params, *cosine_params, *v_cos_params, *params,
          sorted({nid for _, nid in candidates})], deadline))
     fused = []
     for row in rows:
         key = (row["owner_id"], row["id"])
         if key not in candidates:
             continue
+        note_kw_ok = bool(row.pop("keyword_eligible"))
+        var_kw_ok = bool(row.pop("var_kw_eligible"))
+        note_kw = float(row["keyword_score"]) if note_kw_ok else 0.0
+        var_kw = float(row.pop("var_keyword_score") or 0.0) if var_kw_ok else 0.0
+        note_cos = row["cosine"]
+        var_cos = row.pop("var_cosine")
+        valid_cos = [float(c) for c in (note_cos, var_cos) if c is not None and math.isfinite(c) and c >= min_similarity]
+        best_cos = max(valid_cos) if valid_cos else None
+
         matched = []
-        if row.pop("keyword_eligible"):
+        if note_kw_ok or var_kw_ok:
             matched.append("keyword")
+            row["keyword_score"] = max(note_kw, var_kw)
         else:
             row["keyword_score"] = 0.0
-        cosine = row["cosine"]
-        if cosine is not None and math.isfinite(cosine) and cosine >= min_similarity:
+        if best_cos is not None:
             matched.append("vector")
+            row["cosine"] = best_cos
         else:
             row["cosine"] = None
         if not matched:
             continue
-        row["keyword_score"] = float(row["keyword_score"])
         row["match_types"] = matched
         row["score"] = max(row["keyword_score"], row["cosine"] or 0)
         fused.append(row)

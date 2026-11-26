@@ -493,6 +493,12 @@ class ExperienceWriter:
                 (op.owner_id, target_id),
             ).fetchone()
             after_note = _row_to_note(after_row)
+            if op.action in ('create', 'update', 'reembed') and self.embedding_client is not None:
+                try:
+                    from .query_expansion import maybe_refresh_note_variants
+                    maybe_refresh_note_variants(conn, after_note, embedding_client=self.embedding_client)
+                except Exception:
+                    pass
             status_code = 201 if op.action == 'create' else 200
             response = {'ok': True, 'experience': after_note, 'replayed': False}
 
