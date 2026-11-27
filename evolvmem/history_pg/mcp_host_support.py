@@ -125,6 +125,17 @@ class _UnifiedMcpSupportMixin:
             self._activity_thread.join(timeout=1.5)
         self._flush_activity_now()
 
+    def client_identity_meta(self, identity: RequestIdentity | None) -> tuple[str, str, str]:
+        """Return (user_id, device_id, principal_id) for an authenticated RequestIdentity."""
+        if identity is None or not isinstance(identity, RequestIdentity):
+            return ("", "", "")
+        with self._lock:
+            meta = dict(getattr(self, "_cred_meta", {}).get(identity.credential_id) or {})
+            fallback_uid = getattr(self, "_principal_to_user", {}).get(identity.principal_id, "")
+        uid = str(meta.get("user_id") or fallback_uid or "").strip()
+        dev = str(meta.get("device_id") or "").strip()
+        return (uid, dev, str(identity.principal_id or "").strip())
+
     def record_activity(
         self,
         identity: RequestIdentity,

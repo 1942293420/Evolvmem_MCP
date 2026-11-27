@@ -890,6 +890,11 @@
       if (res.status === 200 && res.data.ok) {
         s.liveControl = res.data;
         s.teamAccess = res.data.team_access || null;
+        if (res.data.current_user && res.data.current_user.is_admin && !res.data.scoped_to_owner) {
+          this.loadClientFleet({ preserveOnError: true }).then(function () {
+            if (currentRequest(requestScope) && E.state.route === "control") E.renderAll();
+          });
+        }
         if (Array.isArray(res.data.libraries)) {
           s.availableLibraries = res.data.libraries;
           if (s.libraryCtx && !s.availableLibraries.some(function (lib) { return lib.id === s.libraryCtx; })) {
@@ -926,6 +931,32 @@
           });
         }
       }
+    },
+
+    async loadClientFleet(options) {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const res = await req("GET", "/client-fleet", undefined, undefined, Object.assign({ preserveOnError: true }, options || {}));
+      if (!currentRequest(requestScope)) return null;
+      if (res.status === 200 && res.data && res.data.ok) {
+        E.state.clientFleet = res.data;
+      }
+      return res.data || null;
+    },
+
+    async postClientFleet(subpath, body, okMsg) {
+      const requestScope = requestContext();
+      const res = await req("POST", "/client-fleet" + subpath, body);
+      if (!currentRequest(requestScope)) return null;
+      if ((res.status !== 200 && res.status !== 201) || !res.data || !res.data.ok) {
+        E.toast("操作失败：" + ((res.data && (res.data.detail || res.data.error)) || res.status), "danger");
+        return null;
+      }
+      await this.loadClientFleet();
+      if (!currentRequest(requestScope)) return res.data;
+      if (okMsg) E.toast(okMsg);
+      E.renderAll();
+      return res.data;
     },
 
     async postControlAction(body) {

@@ -20,6 +20,14 @@ from evolvmem.lan_config import LanSettings
 from evolvmem.console_access import console_user_gate
 from evolvmem.library_startup import (load_server_configuration,build_library_host,
     request_backend,requires_library_backend)
+from evolvmem.client_http_handlers import (
+    AGENT_HEARTBEAT_MAX_BYTES,
+    handle_client_get,
+    handle_client_heartbeat,
+    is_allowed_library_client_path,
+    is_client_get_path,
+    is_client_post_path,
+)
 from evolvmem.library_foundation import FoundationError, RequestIdentity
 from evolvmem.library_host import LibraryHost, PROTOCOLS, _rpc_error
 
@@ -233,14 +241,14 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             if 'Origin' in self.headers:
                 self._reply(403, {'error': 'origin_forbidden'})
                 return None
-            if self._library_request and self.path not in ('/mcp', '/library/mcp', '/client/windows.zip', '/client/windows/manifest.json'):
+            if self._library_request and self.path not in ('/mcp', '/library/mcp') and not is_allowed_library_client_path(self.path):
                 self._reply(403, {'error': 'library_endpoint_forbidden'})
                 return None
             expected_owner = getattr(runtime, 'owner_user', None) if runtime is not None else None
             if self.path == '/owner/mcp' and not owner_peer_allowed(self.client_address[0], user, owner_user=expected_owner):
                 self._reply(403, {'error': 'owner_forbidden'})
                 return None
-            if self.path not in ('/mcp', '/library/mcp', '/owner/mcp', '/embedding', '/embedding/status', '/rerank', '/client/windows.zip', '/client/windows/manifest.json'):
+            if self.path not in ('/mcp', '/library/mcp', '/owner/mcp', '/embedding', '/embedding/status', '/rerank') and not is_allowed_library_client_path(self.path):
                 self._reply(404, {'error': 'not_found'})
                 return None
             version = (self.headers.get('MCP-Protocol-Version') or '').strip() or None
@@ -271,7 +279,7 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             user = self._authenticate()
             if user is None:
                 return
-            if self.path in ('/client/windows.zip', '/client/windows/manifest.json'):
+            if is_client_get_path(self.path):
                 self._reply(405, {'error': 'method_not_allowed'}, {'Allow': 'GET'})
                 return
             if self.headers.get_content_type() != 'application/json':
@@ -288,7 +296,8 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             if length < 0:
                 self._reply(400, {'error': 'invalid_body_length'})
                 return
-            if length > MAX_BODY_BYTES:
+            body_limit = AGENT_HEARTBEAT_MAX_BYTES if is_client_post_path(self.path) else MAX_BODY_BYTES
+            if length > body_limit:
                 self._reply(413, {'error': 'body_too_large'})
                 return
             guard = self._deadline_guard
@@ -317,6 +326,16 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
                 return
             except OSError:
                 self._reply(400, {'error': 'incomplete_body'})
+                return
+            if self.path == '/agent/heartbeat':
+                if not self._library_request:
+                    self._reply(403, {'error': 'explicit_postgres_backend_required'})
+                    return
+                peer_ip = self.client_address[0] if self.client_address else ''
+                st_code, st_payload = handle_client_heartbeat(
+                    library_host, user, self.headers, request, peer_ip, self._record_library_activity,
+                )
+                self._reply(st_code, st_payload)
                 return
             try:
                 if not self._library_request and requires_library_backend(request):
@@ -437,35 +456,17 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             user = self._authenticate()
             if user is None:
                 return
-            if self.command == 'GET' and self.path == '/client/windows/manifest.json':
-                try:
-                    from evolvmem.windows_client_bundle import build_windows_client_manifest
-                    manifest = build_windows_client_manifest()
-                except Exception:
-                    self._reply(503, {'error': 'windows_client_bundle_unavailable'})
-                    return
-                self._reply(200, manifest, {'Cache-Control': 'no-store'})
-                return
-            if self.command == 'GET' and self.path == '/client/windows.zip':
-                try:
-                    from evolvmem.windows_client_bundle import build_windows_client_zip
-                    blob = build_windows_client_zip()
-                except Exception:
-                    self._reply(503, {'error': 'windows_client_bundle_unavailable'})
-                    return
-                self._record_library_activity(user, event='zip_download')
-                self._write_bytes(
-                    200,
-                    'application/zip',
-                    blob,
-                    {
-                        'Cache-Control': 'no-store',
-                        'X-Content-Type-Options': 'nosniff',
-                        'Content-Disposition': 'attachment; filename="evolvmem-windows-client.zip"',
-                    },
+            if self.command == 'GET' and is_client_get_path(self.path):
+                st, kind, payload, extra_hdrs = handle_client_get(
+                    self.path, library_host, user, self.headers, self._record_library_activity,
                 )
+                if kind == 'zip':
+                    assert isinstance(payload, bytes)
+                    self._write_bytes(st, 'application/zip', payload, extra_hdrs)
+                else:
+                    self._reply(st, payload, extra_hdrs)
                 return
-            allow = 'GET' if self.path in ('/client/windows.zip', '/client/windows/manifest.json') else 'POST'
+            allow = 'GET' if is_client_get_path(self.path) else 'POST'
             self._reply(405, {'error': 'method_not_allowed'}, {'Allow': allow})
 
         do_DELETE = do_GET

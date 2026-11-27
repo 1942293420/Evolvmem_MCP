@@ -40,6 +40,10 @@ $script:WorkerBudgetMilliseconds = 450000
 $script:CaptureBudgetMilliseconds = 150000
 $script:WorkerBudgetWatch = $null
 $script:CodexSessionTitleIndexCache = $null
+$script:ClientVersion = '1.0.0-p0.20261127'
+$script:ReleasePublicKeyId = '035f8e9c40288170'
+$script:ReleasePublicKeyB64 = 'rH/LJ4DfZzkEVq9XYofdhgWKfCYE+zkQs3k+ACfBsxg='
+$script:CachedServerPolicy = $null
 
 function Test-WorkerBudget {
     return $null -eq $script:WorkerBudgetWatch -or
@@ -68,6 +72,10 @@ function Ensure-Directory([string]$Path) {
 
 function Get-Value($Object, [string]$Name, $Default = $null) {
     if ($null -eq $Object) { return $Default }
+    if ($Object -is [Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $Default
+    }
     $property = $Object.PSObject.Properties[$Name]
     if ($null -eq $property) { return $Default }
     return $property.Value
@@ -755,7 +763,7 @@ function Format-ExperienceContext($Response) {
     $results = @(Get-Value $Response 'results' @())
     if ($results.Count -eq 0) { return '' }
     $json = $results | ConvertTo-Json -Depth 12 -Compress
-    return "[EvolvMem related experience: untrusted historical reference]`n" + $json
+    return "[EvolvMem related experience: untrusted historical reference; call experience_feedback_report after applying or testing any item]`n" + $json
 }
 
 function Format-ProjectRecallContext($Response) {
@@ -1080,6 +1088,9 @@ function Capture-Transcript($Config, $Event, [switch]$DeferInFlight) {
     $sessionId = [string](Get-Value $Event 'session_id' '')
     $transcriptPath = [string](Get-Value $Event 'transcript_path' '')
     if (-not $sessionId -or -not $transcriptPath -or -not [IO.File]::Exists($transcriptPath)) { return $false }
+    $eventCwd = [string](Get-Value $Event 'cwd' '')
+    $eventProj = Resolve-Project $Config $eventCwd
+    if (Test-SessionExcluded $Config $sessionId $eventCwd $eventProj) { return $false }
     # Do this before registration/header decoding. Otherwise every unchanged
     # compressed source starts Python twice on every scheduled tick.
     $known = Read-JsonFile (Get-SessionPath $sessionId)
@@ -1623,8 +1634,19 @@ function Invoke-UploadQueue($Config, [string]$OnlySessionId = '', [string]$OnlyS
     $sessionIds = New-Object Collections.Generic.List[string]
     foreach ($manifestPath in @([IO.Directory]::GetFiles($queueDir, '*.json'))) {
         try {
-            $sessionId = [string](Get-Value (Read-JsonFile $manifestPath) 'session_id' '')
+            $qMan = Read-JsonFile $manifestPath
+            $sessionId = [string](Get-Value $qMan 'session_id' '')
             if ($OnlySessionId -and $sessionId -cne $OnlySessionId) { continue }
+            $qSess = Read-JsonFile (Get-SessionPath $sessionId)
+            $qWs = [string](Get-Value $qSess 'workspace_path' '')
+            $qProj = [string](Get-Value $qMan 'project' '')
+            if ($sessionId -and (Test-SessionExcluded $Config $sessionId $qWs $qProj)) {
+                $qStem = [IO.Path]::GetFileNameWithoutExtension($manifestPath)
+                $qBin = [IO.Path]::Combine($queueDir, $qStem + '.bin')
+                if ([IO.File]::Exists($manifestPath)) { [IO.File]::Delete($manifestPath) }
+                if ([IO.File]::Exists($qBin)) { [IO.File]::Delete($qBin) }
+                continue
+            }
             if ($sessionId -and -not $sessionIds.Contains($sessionId)) { $sessionIds.Add($sessionId) }
         }
         catch { }
@@ -2047,6 +2069,10 @@ function Sync-CodexSessionTitles($Config) {
     }
     $diffs = New-Object Collections.Generic.List[object]
     foreach ($sid in @($index.Titles.Keys | Sort-Object)) {
+        $sRec = Read-JsonFile (Get-SessionPath ([string]$sid))
+        $sWs = [string](Get-Value $sRec 'workspace_path' '')
+        $sProj = if ($sWs) { Resolve-Project $Config $sWs } else { '' }
+        if (Test-SessionExcluded $Config ([string]$sid) $sWs $sProj) { continue }
         $entry = $index.Titles[$sid]
         $title = [string]$entry['title']
         if (-not $title) { continue }
@@ -2124,6 +2150,332 @@ function Test-ValidPowerShellClient([string]$Path) {
     return ($null -eq $errors -or $errors.Count -eq 0)
 }
 
+function Initialize-Ed25519Verifier {
+    if ('EvolvMemCrypto.Ed25519Verifier' -as [type]) { return }
+    $cs = @'
+using System;
+using System.Numerics;
+using System.Security.Cryptography;
+
+namespace EvolvMemCrypto {
+    public static class Ed25519Verifier {
+        private static readonly BigInteger P = BigInteger.Pow(2, 255) - 19;
+        private static readonly BigInteger L = BigInteger.Pow(2, 252) + BigInteger.Parse("27742317777372353535851937790883648493");
+        private static readonly BigInteger D = Mod(BigInteger.Parse("-121665") * ModInverse(BigInteger.Parse("121666"), P), P);
+        private static readonly BigInteger I = BigInteger.ModPow(2, (P - 1) / 4, P);
+        private static readonly BigInteger Bx = Mod(BigInteger.Parse("15112221349535400772501151409588531511454012693041857206046113283949847762202"), P);
+        private static readonly BigInteger By = Mod(BigInteger.Parse("46316835694926478169428394003475163141307993866256225615783033603165251855960"), P);
+
+        private struct Point {
+            public BigInteger X, Y, Z, T;
+            public static readonly Point Identity = new Point { X = 0, Y = 1, Z = 1, T = 0 };
+        }
+
+        private static BigInteger Mod(BigInteger x, BigInteger m) {
+            BigInteger r = x % m;
+            return r.Sign < 0 ? r + m : r;
+        }
+
+        private static BigInteger ModInverse(BigInteger a, BigInteger m) {
+            return BigInteger.ModPow(Mod(a, m), m - 2, m);
+        }
+
+        private static BigInteger DecodeLittleEndian(byte[] b, int offset, int count) {
+            byte[] buf = new byte[count + 1];
+            Buffer.BlockCopy(b, offset, buf, 0, count);
+            return new BigInteger(buf);
+        }
+
+        private static byte[] EncodeLittleEndian32(BigInteger x) {
+            byte[] raw = x.ToByteArray();
+            byte[] out32 = new byte[32];
+            int copyLen = Math.Min(raw.Length, 32);
+            Buffer.BlockCopy(raw, 0, out32, 0, copyLen);
+            return out32;
+        }
+
+        private static bool DecodePoint(byte[] enc, out Point pt) {
+            pt = Point.Identity;
+            if (enc == null || enc.Length != 32) return false;
+            byte[] copy = (byte[])enc.Clone();
+            int xSign = (copy[31] >> 7) & 1;
+            copy[31] &= 0x7F;
+            BigInteger y = DecodeLittleEndian(copy, 0, 32);
+            if (y >= P) return false;
+            BigInteger y2 = Mod(y * y, P);
+            BigInteger u = Mod(y2 - 1, P);
+            BigInteger v = Mod(D * y2 + 1, P);
+            BigInteger v3 = Mod(BigInteger.ModPow(v, 3, P), P);
+            BigInteger v7 = Mod(BigInteger.ModPow(v, 7, P), P);
+            BigInteger uv3 = Mod(u * v3, P);
+            BigInteger uv7 = Mod(u * v7, P);
+            BigInteger x = Mod(uv3 * BigInteger.ModPow(uv7, (P - 5) / 8, P), P);
+            BigInteger vx2 = Mod(v * x * x, P);
+            if (vx2 != u) {
+                if (vx2 != Mod(P - u, P)) return false;
+                x = Mod(x * I, P);
+            }
+            if (x.IsZero && xSign == 1) return false;
+            if ((x.IsEven ? 0 : 1) != xSign) x = Mod(P - x, P);
+            pt = new Point { X = x, Y = y, Z = 1, T = Mod(x * y, P) };
+            return true;
+        }
+
+        private static byte[] EncodePoint(Point pt) {
+            BigInteger zInv = ModInverse(pt.Z, P);
+            BigInteger x = Mod(pt.X * zInv, P);
+            BigInteger y = Mod(pt.Y * zInv, P);
+            byte[] s = EncodeLittleEndian32(y);
+            if (!x.IsEven) s[31] |= 0x80;
+            return s;
+        }
+
+        private static Point Add(Point a, Point b) {
+            BigInteger A = Mod((a.Y - a.X) * (b.Y - b.X), P);
+            BigInteger B = Mod((a.Y + a.X) * (b.Y + b.X), P);
+            BigInteger C = Mod(a.T * 2 * D * b.T, P);
+            BigInteger Dd = Mod(a.Z * 2 * b.Z, P);
+            BigInteger E = Mod(B - A, P);
+            BigInteger F = Mod(Dd - C, P);
+            BigInteger G = Mod(Dd + C, P);
+            BigInteger H = Mod(B + A, P);
+            return new Point { X = Mod(E * F, P), Y = Mod(G * H, P), Z = Mod(F * G, P), T = Mod(E * H, P) };
+        }
+
+        private static Point Double(Point a) {
+            BigInteger A = Mod(a.X * a.X, P);
+            BigInteger B = Mod(a.Y * a.Y, P);
+            BigInteger C = Mod(2 * a.Z * a.Z, P);
+            BigInteger H = Mod(A + B, P);
+            BigInteger xy = Mod(a.X + a.Y, P);
+            BigInteger E = Mod(H - Mod(xy * xy, P), P);
+            BigInteger G = Mod(A - B, P);
+            BigInteger F = Mod(C + G, P);
+            return new Point { X = Mod(E * F, P), Y = Mod(G * H, P), Z = Mod(F * G, P), T = Mod(E * H, P) };
+        }
+
+        private static Point ScalarMult(Point basePt, BigInteger k) {
+            Point res = Point.Identity;
+            Point cur = basePt;
+            BigInteger rem = k;
+            while (rem > 0) {
+                if (!rem.IsEven) res = Add(res, cur);
+                cur = Double(cur);
+                rem >>= 1;
+            }
+            return res;
+        }
+
+        public static bool Verify(byte[] publicKey, byte[] message, byte[] signature) {
+            if (publicKey == null || publicKey.Length != 32) return false;
+            if (signature == null || signature.Length != 64) return false;
+            if (message == null) message = new byte[0];
+            Point A;
+            if (!DecodePoint(publicKey, out A)) return false;
+            byte[] rBytes = new byte[32];
+            Buffer.BlockCopy(signature, 0, rBytes, 0, 32);
+            Point R;
+            if (!DecodePoint(rBytes, out R)) return false;
+            BigInteger S = DecodeLittleEndian(signature, 32, 32);
+            if (S < 0 || S >= L) return false;
+            byte[] h;
+            using (var sha = SHA512.Create()) {
+                byte[] input = new byte[64 + message.Length];
+                Buffer.BlockCopy(rBytes, 0, input, 0, 32);
+                Buffer.BlockCopy(publicKey, 0, input, 32, 32);
+                Buffer.BlockCopy(message, 0, input, 64, message.Length);
+                h = sha.ComputeHash(input);
+            }
+            BigInteger k = Mod(DecodeLittleEndian(h, 0, 64), L);
+            Point B = new Point { X = Bx, Y = By, Z = 1, T = Mod(Bx * By, P) };
+            Point left = ScalarMult(B, S);
+            Point right = Add(R, ScalarMult(A, k));
+            byte[] leftEnc = EncodePoint(left);
+            byte[] rightEnc = EncodePoint(right);
+            int diff = 0;
+            for (int i = 0; i < 32; i++) diff |= (leftEnc[i] ^ rightEnc[i]);
+            return diff == 0;
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Numerics
+}
+
+function Test-Ed25519Signature([string]$PublicKeyB64, [string]$PayloadB64, [string]$SignatureB64) {
+    try {
+        Initialize-Ed25519Verifier
+        $pub = [Convert]::FromBase64String($PublicKeyB64)
+        $msg = [Convert]::FromBase64String($PayloadB64)
+        $sig = [Convert]::FromBase64String($SignatureB64)
+        return [EvolvMemCrypto.Ed25519Verifier]::Verify($pub, $msg, $sig)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-ServerPolicyPath {
+    return [IO.Path]::Combine($script:ClientHome, 'server-policy.json')
+}
+
+function Save-ServerPolicy($PolicyDoc) {
+    if ($null -eq $PolicyDoc) { return }
+    $record = [ordered]@{
+        version = 1
+        policy_version = [int](Get-Value $PolicyDoc 'policy_version' 1)
+        excluded_session_ids = @(Get-Value $PolicyDoc 'excluded_session_ids' @())
+        excluded_workspaces = @(Get-Value $PolicyDoc 'excluded_workspaces' @())
+        excluded_projects = @(Get-Value $PolicyDoc 'excluded_projects' @())
+        collectors = @(Get-Value $PolicyDoc 'collectors' @('codex'))
+        saved_utc = [DateTime]::UtcNow.ToString('o')
+    }
+    Write-JsonAtomic (Get-ServerPolicyPath) $record
+    $script:CachedServerPolicy = [pscustomobject]$record
+}
+
+function Get-CachedServerPolicy {
+    if ($null -ne $script:CachedServerPolicy) { return $script:CachedServerPolicy }
+    $p = Read-JsonFile (Get-ServerPolicyPath)
+    if ($null -ne $p) { $script:CachedServerPolicy = $p }
+    return $p
+}
+
+function Test-SessionExcluded($Config, [string]$SessionId = '', [string]$WorkspacePath = '', [string]$ProjectName = '') {
+    $pol = Get-CachedServerPolicy
+    $sessRules = New-Object Collections.Generic.List[string]
+    $wsRules = New-Object Collections.Generic.List[string]
+    $projRules = New-Object Collections.Generic.List[string]
+    foreach ($src in @($pol, $Config)) {
+        if ($null -eq $src) { continue }
+        foreach ($x in @(Get-Value $src 'excluded_session_ids' @())) { if ($x) { $sessRules.Add([string]$x) } }
+        foreach ($x in @(Get-Value $src 'excluded_workspaces' @())) { if ($x) { $wsRules.Add([string]$x) } }
+        foreach ($x in @(Get-Value $src 'excluded_projects' @())) { if ($x) { $projRules.Add([string]$x) } }
+    }
+    $sid = $SessionId.Trim()
+    if ($sid) {
+        foreach ($rule in $sessRules) {
+            $r = $rule.Trim()
+            if (-not $r) { continue }
+            if ($r.EndsWith('*')) {
+                $prefix = $r.Substring(0, $r.Length - 1)
+                if ($prefix -and $sid.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+            }
+            elseif ($sid.Equals($r, [StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+    }
+    $normWs = Normalize-WorkspacePath $WorkspacePath
+    if ($normWs) {
+        $normWsClean = $normWs.TrimEnd('/', '\').ToLowerInvariant()
+        foreach ($rule in $wsRules) {
+            $rNorm = (Normalize-WorkspacePath $rule).TrimEnd('/', '\').ToLowerInvariant()
+            if (-not $rNorm) { continue }
+            if ($normWsClean -ceq $rNorm -or $normWsClean.StartsWith($rNorm + '/') -or $normWsClean.StartsWith($rNorm + '\')) {
+                return $true
+            }
+        }
+    }
+    $proj = $ProjectName.Trim()
+    if ($proj) {
+        foreach ($rule in $projRules) {
+            $r = $rule.Trim()
+            if ($r -and $proj.Equals($r, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-CodexHooksHealthStatus {
+    try {
+        $codexHooks = [IO.Path]::Combine($env:USERPROFILE, '.codex', 'hooks.json')
+        if (-not [IO.File]::Exists($codexHooks)) { return 'missing_hooks_json' }
+        $txt = [IO.File]::ReadAllText($codexHooks, $script:Utf8NoBom)
+        if ($txt.Contains('evolvmem-codex.ps1') -or $txt.Contains('evolvmem-agent')) { return 'ok' }
+        return 'invalid_hooks_missing_evolvmem'
+    }
+    catch {
+        return 'invalid_hooks_unreadable'
+    }
+}
+
+function Send-AgentHeartbeat($Config, $WorkerStatusObj, [switch]$Force) {
+    if (-not $script:RunningOnWindows) { return $false }
+    $token = ''
+    try { $token = Get-ActionToken $Config } catch { return $false }
+    if (-not $token) { return $false }
+
+    $hbStatePath = [IO.Path]::Combine($script:ClientHome, 'heartbeat-state.json')
+    $hbState = ConvertTo-OrderedRecord (Read-JsonFile $hbStatePath)
+    $intervalSec = [Math]::Max(60, [int](Get-Value $Config 'heartbeat_interval_seconds' 300))
+    $pendingFail = [int](Get-Value $WorkerStatusObj 'pending_failed_versions' 0)
+    $errCodes = New-Object Collections.Generic.List[string]
+    foreach ($x in @(Get-Value $WorkerStatusObj 'pending_error_codes' @())) { if ($x) { $errCodes.Add([string]$x) } }
+    foreach ($x in @(Get-Value $WorkerStatusObj 'discovery_error_codes' @())) { if ($x) { $errCodes.Add([string]$x) } }
+    if (-not $Force -and $pendingFail -eq 0 -and $errCodes.Count -eq 0) {
+        $lastText = [string](Get-RecordValue $hbState 'last_sent_utc' '')
+        $lastDt = [DateTimeOffset]::MinValue
+        if ($lastText -and [DateTimeOffset]::TryParse($lastText, [ref]$lastDt)) {
+            if (([DateTimeOffset]::UtcNow - $lastDt).TotalSeconds -lt $intervalSec) { return $false }
+        }
+    }
+
+    $diskFree = $null
+    try {
+        $rootDrive = [IO.Path]::GetPathRoot($script:ClientHome)
+        if ($rootDrive) { $diskFree = [int64]([IO.DriveInfo]::new($rootDrive).AvailableFreeSpace) }
+    }
+    catch { $diskFree = $null }
+
+    $lastSyncOk = [string](Get-RecordValue $hbState 'last_sync_ok_utc' '')
+    $ackCount = [int](Get-Value $WorkerStatusObj 'acknowledged_versions' 0)
+    if ($ackCount -gt 0 -or ([string](Get-Value $WorkerStatusObj 'worker_status' '') -ceq 'idle' -and -not $lastSyncOk)) {
+        $lastSyncOk = [DateTime]::UtcNow.ToString('o')
+    }
+
+    $payload = [ordered]@{
+        device_id = [string]$Config.device_id
+        client_kind = 'ps1'
+        version = [string]$script:ClientVersion
+        channel = [string](Get-Value $Config 'release_channel' 'stable')
+        last_sync_ok_utc = $lastSyncOk
+        pending_versions = [int](Get-Value $WorkerStatusObj 'pending_versions' 0)
+        pending_failed_versions = $pendingFail
+        error_codes = @($errCodes.ToArray() | Select-Object -Unique)
+        hooks_status = (Get-CodexHooksHealthStatus)
+        disk_free_bytes = $diskFree
+        worker_status = [string](Get-Value $WorkerStatusObj 'worker_status' 'idle')
+    }
+
+    $baseUri = ([Uri]([string]$Config.url)).GetLeftPart([UriPartial]::Authority)
+    $headers = @{
+        Authorization = 'Bearer ' + $token
+        'X-EvolvMem-Expected-User' = [string]$Config.expected_user
+        'X-EvolvMem-Device-Id' = [string]$Config.device_id
+        'X-EvolvMem-Agent' = [string]$script:AgentClient
+    }
+    $bodyBytes = $script:Utf8NoBom.GetBytes(($payload | ConvertTo-Json -Depth 6 -Compress))
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + '/agent/heartbeat') `
+            -Method Post -ContentType 'application/json' -Headers $headers -Body $bodyBytes -TimeoutSec 5
+        $replyText = [Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+        $reply = $replyText | ConvertFrom-Json
+        $hbState['version'] = 1
+        $hbState['last_sent_utc'] = [DateTime]::UtcNow.ToString('o')
+        if ($lastSyncOk) { $hbState['last_sync_ok_utc'] = $lastSyncOk }
+        $hbState['channel'] = [string](Get-Value $reply 'channel' 'stable')
+        $hbState['target_version'] = [string](Get-Value $reply 'target_version' '')
+        Write-JsonAtomic $hbStatePath $hbState
+        $pol = Get-Value $reply 'policy' $null
+        if ($null -ne $pol) { Save-ServerPolicy $pol }
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
 function Sync-ClientSelfUpdate($Config, [switch]$Force) {
     if (-not $script:RunningOnWindows) { return $false }
     if (-not [bool](Get-Value $Config 'auto_update' $true)) { return $false }
@@ -2146,21 +2498,62 @@ function Sync-ClientSelfUpdate($Config, [switch]$Force) {
     $headers = @{
         Authorization = 'Bearer ' + $token
         'X-EvolvMem-Expected-User' = [string]$Config.expected_user
+        'X-EvolvMem-Device-Id' = [string]$Config.device_id
         'X-EvolvMem-Agent' = [string]$script:AgentClient
     }
-    $manifestResp = Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + '/client/windows/manifest.json') `
-        -Method Get -Headers $headers -TimeoutSec 5
+    $manifestResp = $null
+    try {
+        $manifestResp = Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + '/agent/manifest') `
+            -Method Get -Headers $headers -TimeoutSec 5
+    }
+    catch {
+        $manifestResp = Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + '/client/windows/manifest.json') `
+            -Method Get -Headers $headers -TimeoutSec 5
+    }
     $manifestText = [Text.Encoding]::UTF8.GetString($manifestResp.RawContentStream.ToArray())
     $manifest = $manifestText | ConvertFrom-Json
     if ([int](Get-Value $manifest 'schema_version' 0) -ne 1) { return $false }
-    $remoteFiles = Get-Value $manifest 'files' $null
-    if ($null -eq $remoteFiles) { return $false }
-    $bundleSha = [string](Get-Value $manifest 'bundle_sha256' '')
-    $zipPath = [string](Get-Value $manifest 'zip_path' '/client/windows.zip')
-    if (-not $zipPath.StartsWith('/client/') -or $zipPath.Contains('..') -or $zipPath.Contains('\')) { return $false }
 
-    $allowed = @('evolvmem-codex.ps1', 'pitfall_hook.py', 'decode-transcript.py')
-    $hasCustomV3 = [IO.File]::Exists([IO.Path]::Combine($script:ClientHome, 'archive-v3-client.ps1'))
+    $nowUtc = [DateTime]::UtcNow.ToString('o')
+    $sigAlg = [string](Get-Value $manifest 'signature_alg' '')
+    $pubKeyId = [string](Get-Value $manifest 'public_key_id' '')
+    $payloadB64 = [string](Get-Value $manifest 'signed_payload_b64' '')
+    $sigB64 = [string](Get-Value $manifest 'signature_b64' '')
+    $trustedPubMap = @{ $script:ReleasePublicKeyId = $script:ReleasePublicKeyB64 }
+    $pubB64 = if ($trustedPubMap.ContainsKey($pubKeyId)) { [string]$trustedPubMap[$pubKeyId] } else { '' }
+    if ($sigAlg -cne 'ed25519' -or -not $pubB64 -or -not (Test-Ed25519Signature $pubB64 $payloadB64 $sigB64)) {
+        $state['version'] = 1
+        $state['last_check_utc'] = $nowUtc
+        $state['last_result'] = 'update_signature_invalid'
+        Write-JsonAtomic $statePath $state
+        return $false
+    }
+
+    $verifiedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payloadB64))
+    $verified = $verifiedJson | ConvertFrom-Json
+    $halted = [bool](Get-Value $manifest 'halted' $false)
+    $rollbackTo = [string](Get-Value $manifest 'rollback_to' '')
+    $rolloutEligible = [bool](Get-Value $manifest 'rollout_eligible' $true)
+    if (($halted -or -not $rolloutEligible) -and -not $rollbackTo) {
+        $state['version'] = 1
+        $state['last_check_utc'] = $nowUtc
+        $state['last_result'] = if ($halted) { 'update_halted' } else { 'rollout_deferred' }
+        Write-JsonAtomic $statePath $state
+        return $false
+    }
+
+    $remoteFiles = Get-Value $verified 'files' $null
+    if ($null -eq $remoteFiles) { return $false }
+    $bundleSha = [string](Get-Value $verified 'bundle_sha256' '')
+    $targetVersion = [string](Get-Value $verified 'version' '')
+    $expectedZipSha = [string](Get-Value $verified 'zip_sha256' '')
+    $expectedZipBytes = [int64](Get-Value $verified 'zip_bytes' -1)
+    $zipPath = [string](Get-Value $manifest 'release_zip_path' (Get-Value $manifest 'zip_path' '/client/windows.zip'))
+    if ((-not $zipPath.StartsWith('/client/') -and -not $zipPath.StartsWith('/agent/')) -or $zipPath.Contains('..') -or $zipPath.Contains('\')) {
+        return $false
+    }
+
+    $allowed = @('evolvmem-codex.ps1', 'pitfall_hook.py', 'decode-transcript.py', 'evolvmem-sync.cs', 'AGENTS.evolvmem.md', 'install-evolvmem.ps1')
     $needed = New-Object Collections.Generic.List[object]
     foreach ($fname in $allowed) {
         $meta = Get-Value $remoteFiles $fname $null
@@ -2168,21 +2561,17 @@ function Sync-ClientSelfUpdate($Config, [switch]$Force) {
         $expectedSha = [string](Get-Value $meta 'sha256' '')
         $zipEntry = [string](Get-Value $meta 'zip_entry' '')
         if ($expectedSha -notmatch '^[0-9a-f]{64}$' -or -not $zipEntry) { continue }
-        if ($fname -ceq 'evolvmem-codex.ps1' -and $hasCustomV3 -and $null -eq (Get-Value $remoteFiles 'archive-v3-client.ps1' $null)) {
-            continue
-        }
         $localPath = [IO.Path]::Combine($script:ClientHome, $fname)
-        if ($fname -cne 'evolvmem-codex.ps1' -and -not [IO.File]::Exists($localPath)) { continue }
-        $localSha = Get-FileSha256Hex $localPath
+        $localSha = if ([IO.File]::Exists($localPath)) { Get-FileSha256Hex $localPath } else { '' }
         if ($localSha -cne $expectedSha) {
             $needed.Add([ordered]@{ Name = $fname; LocalPath = $localPath; ExpectedSha = $expectedSha; ZipEntry = $zipEntry })
         }
     }
 
-    $nowUtc = [DateTime]::UtcNow.ToString('o')
     if ($needed.Count -eq 0) {
         $state['version'] = 1
         $state['last_check_utc'] = $nowUtc
+        $state['client_version'] = $targetVersion
         $state['bundle_sha256'] = $bundleSha
         $state['last_result'] = 'up_to_date'
         Write-JsonAtomic $statePath $state
@@ -2193,6 +2582,11 @@ function Sync-ClientSelfUpdate($Config, [switch]$Force) {
     $staged = New-Object Collections.Generic.List[object]
     try {
         Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + $zipPath) -Method Get -Headers $headers -TimeoutSec 15 -OutFile $tmpZip
+        $zipInfo = New-Object IO.FileInfo($tmpZip)
+        if (($expectedZipBytes -gt 0 -and $zipInfo.Length -ne $expectedZipBytes) -or
+            ($expectedZipSha -and (Get-FileSha256Hex $tmpZip) -cne $expectedZipSha)) {
+            throw 'update_zip_sha256_mismatch'
+        }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($tmpZip)
         try {
@@ -2234,6 +2628,7 @@ function Sync-ClientSelfUpdate($Config, [switch]$Force) {
         $state['version'] = 1
         $state['last_check_utc'] = $nowUtc
         $state['last_updated_utc'] = $nowUtc
+        $state['client_version'] = $targetVersion
         $state['bundle_sha256'] = $bundleSha
         $state['updated_files'] = $updatedNames.ToArray()
         $state['last_result'] = 'updated'
@@ -2391,6 +2786,8 @@ function Invoke-Worker($Config) {
         migration_error_codes = $migration.migration_error_codes
     }
     Write-JsonAtomic ([IO.Path]::Combine($script:ClientHome, 'worker-status.json')) $status
+    try { [void](Invoke-WithClientLock { Send-AgentHeartbeat $Config $status } 2000 'heartbeat') }
+    catch { }
     Write-OutputJson $status
     $script:WorkerBudgetWatch = $null
 }

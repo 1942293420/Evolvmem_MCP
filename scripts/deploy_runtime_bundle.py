@@ -230,6 +230,11 @@ def activate_bundle(
         dropin_dir = Path(systemd_user_dir) / f"{svc}.service.d"
         dropin_dir.mkdir(parents=True, exist_ok=True)
         env_lines, unsets, exec_starts = _parse_existing_dropin_settings(dropin_dir)
+        if svc in ("evolvmem-web", "evolvmem-lan-mcp") and not any(
+            line.startswith("Environment=EVOLVMEM_CLIENT_RELEASES_DIR=") for line in env_lines
+        ):
+            rel_dir = Path.home() / ".local/share/evolvmem-client-releases"
+            env_lines.append(f"Environment=EVOLVMEM_CLIENT_RELEASES_DIR={rel_dir}")
 
         for conf in sorted(dropin_dir.glob("*.conf")):
             if _RUNTIME_DROPIN_RE.match(conf.name):

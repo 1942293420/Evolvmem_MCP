@@ -68,4 +68,20 @@ GRANT EXECUTE ON FUNCTION
   TO :"service_role";
 \endif
 \endif
+
+SELECT EXISTS (SELECT 1 FROM em_control.schema_migrations WHERE version >= 9) AS has_v9 \gset
+\if :has_v9
+GRANT EXECUTE ON FUNCTION
+    em_control.list_agent_heartbeats(),
+    em_control.list_agent_policies(),
+    em_control.list_agent_release_overrides()
+  TO :"service_role";
+\if :can_coordinate
+GRANT EXECUTE ON FUNCTION
+    em_control.upsert_agent_heartbeat(text, text, text, text, text, text, timestamptz, integer, integer, jsonb, text, bigint, text, jsonb),
+    em_control.upsert_agent_policy(text, text, jsonb, jsonb, jsonb, jsonb, jsonb, text),
+    em_control.upsert_agent_release_override(text, text, text, text)
+  TO :"service_role";
+\endif
+\endif
 COMMIT;

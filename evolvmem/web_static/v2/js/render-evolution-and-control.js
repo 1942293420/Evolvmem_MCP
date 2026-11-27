@@ -731,6 +731,7 @@
             : `<p class="muted" style="margin:0">暂无其他成员，点击右上角「+ 开通同事接入」添加同事后即可在此分配只读权限。</p>`}
         </div>
       </section>
+      ${typeof E.renderClientFleetSection === "function" ? E.renderClientFleetSection() : ""}
     </div>`;
   };
 
@@ -1375,6 +1376,9 @@
   E.handleTeamAccessAction = function (act, ds) {
     const s = E.state;
     const doc = root.document;
+    if (act && act.startsWith("fleet-") && typeof E.handleClientFleetAction === "function") {
+      return E.handleClientFleetAction(act, ds);
+    }
 
     if (act === "team-copy-text") {
       copyTextSafe(ds.text || "");

@@ -9,6 +9,12 @@ from urllib.parse import parse_qs, unquote
 from evolvmem.web_v2.api_handbook import handbook_request
 from evolvmem.web_v2.api_history_images import handle_history_image
 from evolvmem.web_v2.api_history_raw import serve_history_raw
+from evolvmem.web_v2.api_client_fleet import (
+    get_client_fleet,
+    post_client_fleet_channel,
+    post_client_fleet_device,
+    post_client_fleet_policy,
+)
 from evolvmem.web_v2.api_pitfall_events import binding_request
 from evolvmem.web_v2.api_team_access import build_windows_client_zip
 
@@ -155,6 +161,14 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
     if method == 'POST' and rel == '/control/action':
         out = post_control_action(console, session, params)
         return int(out.pop('http_status', 200)), out
+    if method == 'GET' and rel == '/client-fleet':
+        return 200, get_client_fleet(console, session)
+    if method == 'POST' and rel == '/client-fleet/policy':
+        return 200, post_client_fleet_policy(console, session, params)
+    if method == 'POST' and rel == '/client-fleet/device':
+        return 200, post_client_fleet_device(console, session, params)
+    if method == 'POST' and rel == '/client-fleet/channel':
+        return 200, post_client_fleet_channel(console, session, params)
     raise V2ApiError('not_found', 404)
 
 

@@ -34,7 +34,7 @@ def apply_control_migrations(
 
     Never modifies existing numbered SQL files (001..006).
     """
-    if up_to_version not in (6, 7, 8):
+    if up_to_version not in (6, 7, 8, 9):
         raise ValueError(f'unsupported target control schema version: {up_to_version}')
 
     applied: list[str] = []
@@ -68,6 +68,8 @@ def apply_control_migrations(
         _run('library_catalog/sql/007a_device_project_acl.sql', coordinator_role=coordinator_role)
     if up_to_version >= 8:
         _run('library_catalog/sql/008_agents_and_model_reputation.sql', coordinator_role=coordinator_role)
+    if up_to_version >= 9:
+        _run('library_catalog/sql/009_client_fleet_state.sql', coordinator_role=coordinator_role)
 
     if up_to_version >= 7:
         _run(
