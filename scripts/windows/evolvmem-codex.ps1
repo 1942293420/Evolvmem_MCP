@@ -39,6 +39,7 @@ $script:PreflightStatus = $null
 $script:WorkerBudgetMilliseconds = 450000
 $script:CaptureBudgetMilliseconds = 150000
 $script:WorkerBudgetWatch = $null
+$script:CodexSessionTitleIndexCache = $null
 
 function Test-WorkerBudget {
     return $null -eq $script:WorkerBudgetWatch -or
@@ -1190,11 +1191,14 @@ function Capture-Transcript($Config, $Event, [switch]$DeferInFlight) {
         # Each distinct complete snapshot receives one order computed as
         # max(previous order + 1, current UTC milliseconds).
         $order = Get-NextSourceOrder $state
-        Write-JsonAtomic $manifestPath ([ordered]@{
+        $manifestRecord = [ordered]@{
             version = 1; session_id = $sessionId; project = Resolve-Project $Config ([string](Get-Value $Event 'cwd' ''))
             sha256 = $sha; total_bytes = $combined.Length; next_offset = 0; extract = $true
             created_utc = [DateTime]::UtcNow.ToString('o'); source_order = [int64]$order
-        })
+        }
+        $sessionTitle = Get-CodexSessionTitle $Config $sessionId
+        if ($sessionTitle) { $manifestRecord['session_title'] = $sessionTitle }
+        Write-JsonAtomic $manifestPath $manifestRecord
     }
     else {
         # Retries keep their order. A real B -> A capture can reuse A's
@@ -1395,11 +1399,14 @@ function New-QueueAnchorFromCache($Config, $State, [string]$Sha = '', [byte[]]$B
     }
     else {
         $project = Resolve-Project $Config ([string](Get-RecordValue $State.Record 'workspace_path' ''))
-        Write-JsonAtomic $manifestPath ([ordered]@{
+        $manifestRecord = [ordered]@{
             version = 1; session_id = $sessionId; project = $project
             sha256 = $Sha; total_bytes = [int64]$Bytes.Length; next_offset = 0; extract = $true
             created_utc = [DateTime]::UtcNow.ToString('o'); source_order = [int64]$Order
-        })
+        }
+        $sessionTitle = Get-CodexSessionTitle $Config $sessionId
+        if ($sessionTitle) { $manifestRecord['session_title'] = $sessionTitle }
+        Write-JsonAtomic $manifestPath $manifestRecord
     }
     return [ordered]@{ Path = $manifestPath; Order = [int64]$Order; Sha256 = $Sha }
 }
@@ -1764,6 +1771,8 @@ function Invoke-UploadQueue($Config, [string]$OnlySessionId = '', [string]$OnlyS
                 }
                 if ($order -gt 0) { $arguments['source_order'] = [int64]$order }
                 if ($claimsCurrent) { $arguments['current_sha256'] = $sha }
+                $manifestTitle = [string](Get-RecordValue $manifest 'session_title' '')
+                if ($manifestTitle) { $arguments['session_title'] = $manifestTitle }
                 $failureStage = 'upload'
                 $response = $null
                 $receiptEvidence = 'upload'
@@ -1869,6 +1878,9 @@ function Invoke-UploadQueue($Config, [string]$OnlySessionId = '', [string]$OnlyS
                         return $true
                     } 5000 $sessionScope
                     if (-not $committed) { break }
+                    if ($claimsCurrent -and $manifestTitle -and $remoteStatus -eq 'archived') {
+                        try { Mark-SessionTitleSynced $sessionId $manifestTitle } catch { }
+                    }
                     $uploaded += 1
                     $acknowledged = $true
                     break
@@ -1922,6 +1934,319 @@ function Get-CodexRoot($Config) {
     if ($env:CODEX_HOME) { return [IO.Path]::GetFullPath($env:CODEX_HOME) }
     if ($env:USERPROFILE) { return [IO.Path]::Combine($env:USERPROFILE, '.codex') }
     return ''
+}
+
+function Format-SessionTitle([string]$Value) {
+    if (-not $Value) { return '' }
+    $clean = [regex]::Replace($Value, '[\x00-\x1f\x7f]+', ' ')
+    $clean = ([regex]::Replace($clean, '\s+', ' ')).Trim()
+    if (-not $clean) { return '' }
+    if ($clean.Equals('Guardian review', [StringComparison]::OrdinalIgnoreCase)) { return '' }
+    if ($clean.Length -gt 160) {
+        $clean = $clean.Substring(0, 160)
+        if ([char]::IsHighSurrogate($clean[$clean.Length - 1])) {
+            $clean = $clean.Substring(0, $clean.Length - 1)
+        }
+        $clean = $clean.Trim()
+    }
+    return $clean
+}
+
+function Get-CodexSessionTitleIndex($Config) {
+    $empty = [ordered]@{ Exists = $false; Titles = @{}; Length = [int64]0; LastWriteUtc = '' }
+    $root = Get-CodexRoot $Config
+    if (-not $root) { return $empty }
+    $indexPath = [IO.Path]::Combine($root, 'session_index.jsonl')
+    if (-not [IO.File]::Exists($indexPath)) { return $empty }
+    $info = New-Object IO.FileInfo($indexPath)
+    $cacheKey = $indexPath + '|' + $info.Length + '|' + $info.LastWriteTimeUtc.ToString('o')
+    if ($null -ne $script:CodexSessionTitleIndexCache -and
+        [string]$script:CodexSessionTitleIndexCache.Key -ceq $cacheKey) {
+        return $script:CodexSessionTitleIndexCache.Value
+    }
+    $titles = @{}
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = New-Object IO.FileStream($indexPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true)
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if (-not $line.Trim()) { continue }
+            $row = $null
+            try { $row = $line | ConvertFrom-Json } catch { continue }
+            $sid = [string](Get-Value $row 'id' '')
+            if (-not $sid) { continue }
+            $name = Format-SessionTitle ([string](Get-Value $row 'thread_name' ''))
+            if (-not $name) { continue }
+            $updated = [string](Get-Value $row 'updated_at' '')
+            if ($titles.ContainsKey($sid)) {
+                $prevUpdated = [string]$titles[$sid]['updated_at']
+                if ($updated -and $prevUpdated) {
+                    $newDt = [DateTimeOffset]::MinValue
+                    $oldDt = [DateTimeOffset]::MinValue
+                    if ([DateTimeOffset]::TryParse($updated, [ref]$newDt) -and
+                        [DateTimeOffset]::TryParse($prevUpdated, [ref]$oldDt) -and
+                        $newDt -lt $oldDt) {
+                        continue
+                    }
+                }
+            }
+            $titles[$sid] = [ordered]@{ title = $name; updated_at = $updated }
+        }
+    }
+    catch {
+        return $empty
+    }
+    finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+    $result = [ordered]@{
+        Exists = $true; Titles = $titles
+        Length = [int64]$info.Length; LastWriteUtc = $info.LastWriteTimeUtc.ToString('o')
+    }
+    $script:CodexSessionTitleIndexCache = [ordered]@{ Key = $cacheKey; Value = $result }
+    return $result
+}
+
+function Get-CodexSessionTitle($Config, [string]$SessionId) {
+    if (-not $SessionId) { return '' }
+    $index = Get-CodexSessionTitleIndex $Config
+    if (-not $index.Exists -or -not $index.Titles.ContainsKey($SessionId)) { return '' }
+    return [string]$index.Titles[$SessionId]['title']
+}
+
+function Get-SyncedSessionTitlesPath {
+    return [IO.Path]::Combine($script:ClientHome, 'session-titles-synced.json')
+}
+
+function Mark-SessionTitleSynced([string]$SessionId, [string]$Title) {
+    if (-not $SessionId -or -not $Title) { return }
+    [void](Invoke-WithClientLock {
+        $path = Get-SyncedSessionTitlesPath
+        $state = ConvertTo-OrderedRecord (Read-JsonFile $path)
+        $titles = ConvertTo-OrderedRecord (Get-RecordValue $state 'titles' $null)
+        if ([string](Get-RecordValue $titles $SessionId '') -ceq $Title) { return }
+        $titles[$SessionId] = $Title
+        $state['version'] = 1
+        $state['titles'] = $titles
+        $state['updated_utc'] = [DateTime]::UtcNow.ToString('o')
+        Write-JsonAtomic $path $state
+    } 2000 'session-titles')
+}
+
+function Sync-CodexSessionTitles($Config) {
+    $index = Get-CodexSessionTitleIndex $Config
+    if (-not $index.Exists -or $index.Titles.Count -eq 0) { return 0 }
+    $statePath = Get-SyncedSessionTitlesPath
+    $state = ConvertTo-OrderedRecord (Read-JsonFile $statePath)
+    $syncedTitles = ConvertTo-OrderedRecord (Get-RecordValue $state 'titles' $null)
+    if ([int64](Get-RecordValue $state 'source_file_bytes' -1) -eq [int64]$index.Length -and
+        [string](Get-RecordValue $state 'source_last_write_utc' '') -ceq [string]$index.LastWriteUtc) {
+        return 0
+    }
+    $diffs = New-Object Collections.Generic.List[object]
+    foreach ($sid in @($index.Titles.Keys | Sort-Object)) {
+        $entry = $index.Titles[$sid]
+        $title = [string]$entry['title']
+        if (-not $title) { continue }
+        if ([string](Get-RecordValue $syncedTitles $sid '') -ceq $title) { continue }
+        $item = [ordered]@{ session_id = [string]$sid; title = $title }
+        if ([string]$entry['updated_at']) { $item['updated_at'] = [string]$entry['updated_at'] }
+        $diffs.Add($item)
+    }
+    if ($diffs.Count -eq 0) {
+        $state['version'] = 1
+        $state['source_file_bytes'] = [int64]$index.Length
+        $state['source_last_write_utc'] = [string]$index.LastWriteUtc
+        $state['titles'] = $syncedTitles
+        $state['updated_utc'] = [DateTime]::UtcNow.ToString('o')
+        Write-JsonAtomic $statePath $state
+        return 0
+    }
+    $syncedCount = 0
+    $allSucceeded = $true
+    $batchSize = 100
+    for ($offset = 0; $offset -lt $diffs.Count; $offset += $batchSize) {
+        if (-not (Test-WorkerBudget)) { $allSucceeded = $false; break }
+        $end = [Math]::Min($diffs.Count, $offset + $batchSize)
+        $batch = New-Object Collections.Generic.List[object]
+        for ($i = $offset; $i -lt $end; $i++) { $batch.Add($diffs[$i]) }
+        $batchPayload = $batch.ToArray()
+        $reqSeed = [string]$Config.device_id + '|' + ($batchPayload | ConvertTo-Json -Depth 5 -Compress)
+        $requestId = 'titles-' + (Get-TextSha256 $reqSeed).Substring(0, 24)
+        $arguments = [ordered]@{
+            device_id = [string]$Config.device_id
+            titles = $batchPayload
+            request_id = $requestId
+        }
+        try {
+            $reply = Invoke-McpTool $Config 'session_archive_title_sync' $arguments $requestId
+            if ($null -eq $reply -or -not [bool](Get-Value $reply 'ok' $false)) {
+                $allSucceeded = $false
+                break
+            }
+            foreach ($item in $batchPayload) {
+                $syncedTitles[[string]$item['session_id']] = [string]$item['title']
+                $syncedCount += 1
+            }
+        }
+        catch {
+            $allSucceeded = $false
+            break
+        }
+    }
+    if ($syncedCount -gt 0 -or $allSucceeded) {
+        $state['version'] = 1
+        $state['titles'] = $syncedTitles
+        $state['updated_utc'] = [DateTime]::UtcNow.ToString('o')
+        if ($allSucceeded) {
+            $state['source_file_bytes'] = [int64]$index.Length
+            $state['source_last_write_utc'] = [string]$index.LastWriteUtc
+        }
+        Write-JsonAtomic $statePath $state
+    }
+    return $syncedCount
+}
+
+function Get-FileSha256Hex([string]$Path) {
+    if (-not [IO.File]::Exists($Path)) { return '' }
+    return Get-Sha256Hex ([IO.File]::ReadAllBytes($Path))
+}
+
+function Test-ValidPowerShellClient([string]$Path) {
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 1024) { return $false }
+    foreach ($b in $bytes) { if ($b -gt 127) { return $false } }
+    $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors)
+    return ($null -eq $errors -or $errors.Count -eq 0)
+}
+
+function Sync-ClientSelfUpdate($Config, [switch]$Force) {
+    if (-not $script:RunningOnWindows) { return $false }
+    if (-not [bool](Get-Value $Config 'auto_update' $true)) { return $false }
+    $token = ''
+    try { $token = Get-ActionToken $Config } catch { return $false }
+    if (-not $token) { return $false }
+
+    $statePath = [IO.Path]::Combine($script:ClientHome, 'auto-update-state.json')
+    $state = ConvertTo-OrderedRecord (Read-JsonFile $statePath)
+    $intervalSec = [Math]::Max(60, [int](Get-Value $Config 'auto_update_interval_seconds' 600))
+    if (-not $Force) {
+        $lastCheckText = [string](Get-RecordValue $state 'last_check_utc' '')
+        $lastCheck = [DateTimeOffset]::MinValue
+        if ($lastCheckText -and [DateTimeOffset]::TryParse($lastCheckText, [ref]$lastCheck)) {
+            if (([DateTimeOffset]::UtcNow - $lastCheck).TotalSeconds -lt $intervalSec) { return $false }
+        }
+    }
+
+    $baseUri = ([Uri]([string]$Config.url)).GetLeftPart([UriPartial]::Authority)
+    $headers = @{
+        Authorization = 'Bearer ' + $token
+        'X-EvolvMem-Expected-User' = [string]$Config.expected_user
+        'X-EvolvMem-Agent' = [string]$script:AgentClient
+    }
+    $manifestResp = Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + '/client/windows/manifest.json') `
+        -Method Get -Headers $headers -TimeoutSec 5
+    $manifestText = [Text.Encoding]::UTF8.GetString($manifestResp.RawContentStream.ToArray())
+    $manifest = $manifestText | ConvertFrom-Json
+    if ([int](Get-Value $manifest 'schema_version' 0) -ne 1) { return $false }
+    $remoteFiles = Get-Value $manifest 'files' $null
+    if ($null -eq $remoteFiles) { return $false }
+    $bundleSha = [string](Get-Value $manifest 'bundle_sha256' '')
+    $zipPath = [string](Get-Value $manifest 'zip_path' '/client/windows.zip')
+    if (-not $zipPath.StartsWith('/client/') -or $zipPath.Contains('..') -or $zipPath.Contains('\')) { return $false }
+
+    $allowed = @('evolvmem-codex.ps1', 'pitfall_hook.py', 'decode-transcript.py')
+    $hasCustomV3 = [IO.File]::Exists([IO.Path]::Combine($script:ClientHome, 'archive-v3-client.ps1'))
+    $needed = New-Object Collections.Generic.List[object]
+    foreach ($fname in $allowed) {
+        $meta = Get-Value $remoteFiles $fname $null
+        if ($null -eq $meta) { continue }
+        $expectedSha = [string](Get-Value $meta 'sha256' '')
+        $zipEntry = [string](Get-Value $meta 'zip_entry' '')
+        if ($expectedSha -notmatch '^[0-9a-f]{64}$' -or -not $zipEntry) { continue }
+        if ($fname -ceq 'evolvmem-codex.ps1' -and $hasCustomV3 -and $null -eq (Get-Value $remoteFiles 'archive-v3-client.ps1' $null)) {
+            continue
+        }
+        $localPath = [IO.Path]::Combine($script:ClientHome, $fname)
+        if ($fname -cne 'evolvmem-codex.ps1' -and -not [IO.File]::Exists($localPath)) { continue }
+        $localSha = Get-FileSha256Hex $localPath
+        if ($localSha -cne $expectedSha) {
+            $needed.Add([ordered]@{ Name = $fname; LocalPath = $localPath; ExpectedSha = $expectedSha; ZipEntry = $zipEntry })
+        }
+    }
+
+    $nowUtc = [DateTime]::UtcNow.ToString('o')
+    if ($needed.Count -eq 0) {
+        $state['version'] = 1
+        $state['last_check_utc'] = $nowUtc
+        $state['bundle_sha256'] = $bundleSha
+        $state['last_result'] = 'up_to_date'
+        Write-JsonAtomic $statePath $state
+        return $false
+    }
+
+    $tmpZip = [IO.Path]::Combine($script:ClientHome, 'auto-update-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    $staged = New-Object Collections.Generic.List[object]
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + $zipPath) -Method Get -Headers $headers -TimeoutSec 15 -OutFile $tmpZip
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($tmpZip)
+        try {
+            foreach ($item in $needed) {
+                $entry = $archive.GetEntry([string]$item['ZipEntry'])
+                if ($null -eq $entry) { throw 'missing_zip_entry' }
+                $tmpFile = [string]$item['LocalPath'] + '.' + [Guid]::NewGuid().ToString('N') + '.upd.tmp'
+                $staged.Add([ordered]@{ Name = [string]$item['Name']; LocalPath = [string]$item['LocalPath']; TempPath = $tmpFile })
+                $inStream = $entry.Open()
+                try {
+                    $outStream = [IO.File]::Open($tmpFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose() }
+                }
+                finally { $inStream.Dispose() }
+                if ((Get-FileSha256Hex $tmpFile) -cne [string]$item['ExpectedSha']) {
+                    throw 'update_sha256_mismatch'
+                }
+                if ([string]$item['Name'] -ceq 'evolvmem-codex.ps1' -and -not (Test-ValidPowerShellClient $tmpFile)) {
+                    throw 'update_syntax_invalid'
+                }
+            }
+        }
+        finally { $archive.Dispose() }
+
+        $updatedNames = New-Object Collections.Generic.List[string]
+        foreach ($st in $staged) {
+            $dst = [string]$st['LocalPath']
+            $tmp = [string]$st['TempPath']
+            $prev = $dst + '.prev'
+            if ([IO.File]::Exists($dst)) {
+                try { [IO.File]::Copy($dst, $prev, $true) } catch { }
+                $bak = $dst + '.' + [Guid]::NewGuid().ToString('N') + '.replace.bak'
+                try { [IO.File]::Replace($tmp, $dst, $bak) }
+                finally { if ([IO.File]::Exists($bak)) { [IO.File]::Delete($bak) } }
+            }
+            else { [IO.File]::Move($tmp, $dst) }
+            $updatedNames.Add([string]$st['Name'])
+        }
+        $state['version'] = 1
+        $state['last_check_utc'] = $nowUtc
+        $state['last_updated_utc'] = $nowUtc
+        $state['bundle_sha256'] = $bundleSha
+        $state['updated_files'] = $updatedNames.ToArray()
+        $state['last_result'] = 'updated'
+        Write-JsonAtomic $statePath $state
+        return $true
+    }
+    finally {
+        if ([IO.File]::Exists($tmpZip)) { try { [IO.File]::Delete($tmpZip) } catch { } }
+        foreach ($st in $staged) {
+            $tmp = [string]$st['TempPath']
+            if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } }
+        }
+    }
 }
 
 function Find-LocalSessions($Config, [switch]$Historical) {
@@ -2044,6 +2369,10 @@ function Invoke-Worker($Config) {
         [int](Get-Value $Config 'upload_rpc_timeout_seconds' 30)))
     try { $acknowledged = Invoke-WithClientLock { Invoke-UploadQueue $Config } 100 'upload' }
     catch { $acknowledged = 0 }
+    try { [void](Invoke-WithClientLock { Sync-CodexSessionTitles $Config } 5000 'session-titles') }
+    catch { }
+    try { [void](Invoke-WithClientLock { Sync-ClientSelfUpdate $Config } 5000 'self-update') }
+    catch { }
     $pending = @([IO.Directory]::GetFiles([IO.Path]::Combine($script:ClientHome, 'queue'), '*.json')).Count
     $queueFailures = Get-QueueFailureSummary ([IO.Path]::Combine($script:ClientHome, 'queue'))
     $migration = Get-SessionMigrationSummary $sessionDir
@@ -2288,13 +2617,14 @@ function Invoke-Status($Config) {
 
 function Invoke-SelfTest($Config) {
     $required = @(
-        'memory_search', 'memory_status', 'memory_add', 'memory_replace', 'memory_remove', 'memory_consolidate',
-        'memory_publish', 'memory_update_public', 'memory_unpublish',
-        'context_session_start', 'context_search', 'context_read', 'context_status', 'context_confirm',
-        'context_record_outcome', 'context_archive_project', 'context_sweep', 'experience_recall',
-        'experience_record', 'continuity_begin', 'continuity_resume', 'continuity_find', 'continuity_bind',
-        'continuity_checkpoint', 'continuity_list', 'project_board_sync', 'project_board_status',
-        'session_archive_upload', 'session_archive_status', 'session_archive_retry', 'session_archive_assign'
+        'memory_status',
+        'context_session_start', 'context_search', 'context_read', 'context_status',
+        'continuity_begin', 'continuity_find', 'continuity_resume', 'continuity_checkpoint', 'continuity_list',
+        'experience_delivery_list', 'experience_delivery_confirm', 'experience_recall',
+        'experience_propose', 'experience_changes_since',
+        'manual_experience_save', 'manual_experience_search', 'manual_experience_update',
+        'history_projects', 'history_search', 'history_block',
+        'session_archive_upload', 'session_archive_status', 'session_archive_assign', 'session_archive_retry'
     )
     # Newer capabilities are reported separately. A server that has not
     # deployed them yet must not turn the existing required-tool health contract

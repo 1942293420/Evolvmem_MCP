@@ -66,6 +66,10 @@ def test_activate_preserves_env_and_prune_keeps_referenced(tmp_path: Path) -> No
         "ExecStart=/usr/bin/python3 -m evolvmem.web\n",
         encoding="utf-8",
     )
+    (d_dir / "99z-winbundle-20261127.conf").write_text(
+        "[Service]\nWorkingDirectory=/tmp/evolvmem-runtime/old-2\n",
+        encoding="utf-8",
+    )
 
     res = activate_bundle(
         bundle,
@@ -74,7 +78,8 @@ def test_activate_preserves_env_and_prune_keeps_referenced(tmp_path: Path) -> No
         update_crontab=False,
         reload_systemd=False,
     )
-    assert res["removed_dropins"] == 1
+    assert res["removed_dropins"] == 2
+    assert not (d_dir / "99z-winbundle-20261127.conf").exists()
     assert (d_dir / "40-keep.conf").is_file()
     assert not (d_dir / "zzzz-old.conf").exists()
     new_conf = (d_dir / "99-evolvmem-runtime.conf").read_text(encoding="utf-8")
@@ -102,3 +107,21 @@ def test_activate_preserves_env_and_prune_keeps_referenced(tmp_path: Path) -> No
     assert "stale-0" in prune_res["kept"]
     assert "stale-3" in prune_res["kept"]
     assert set(prune_res["removed"]) == {"stale-1", "stale-2"}
+
+
+def test_build_bundle_includes_scripts_windows_and_verifies_sums(tmp_path: Path) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    rt = tmp_path / "runtime"
+    _init_git_repo(repo)
+    (repo / "scripts" / "windows").mkdir(parents=True)
+    (repo / "scripts" / "windows" / "install-evolvmem.ps1").write_text("# ps1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add win"], check=True, capture_output=True)
+
+    bundle = build_bundle(repo, rt, label="withwin")
+    assert (bundle / "scripts" / "windows" / "install-evolvmem.ps1").is_file()
+    sums_txt = (bundle / "runtime-SHA256SUMS").read_text(encoding="utf-8")
+    assert "scripts/windows/install-evolvmem.ps1" in sums_txt
+    subprocess.run(["sha256sum", "--check", "--quiet", "runtime-SHA256SUMS"], cwd=bundle, check=True)

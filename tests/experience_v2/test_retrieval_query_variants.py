@@ -72,3 +72,54 @@ def test_query_variant_paraphrase_recall_and_staleness(db):
 def test_deterministic_fallback_variants():
     variants = generate_query_variants("Ozon店铺关闭报错", "逐店ID关闭", "操作完毕后逐个关闭", scope={"platform": "Ozon"})
     assert 3 <= len(variants) <= 5
+
+
+def test_query_expansion_uses_separate_llm_track_and_budget(db):
+    from datetime import datetime, timedelta, timezone
+    import pytest
+    from evolvmem.experience_v2 import effect_metrics
+    from evolvmem.experience_v2.llm_meter import BudgetConfig, BudgetDeferred, metered_llm
+
+    cfg = BudgetConfig(backfill_daily_tokens=500, query_expansion_daily_tokens=300)
+    calls = 0
+
+    def _fake_transport(model, messages, max_output_tokens):
+        nonlocal calls
+        calls += 1
+        return {"text": '["怎么排查报错"]', "input_tokens": 200, "output_tokens": 120, "usage_reported": True}
+
+    res = metered_llm(
+        track="query_expansion",
+        stage="query_expansion",
+        model="deepseek-v4-flash",
+        messages=[{"role": "user", "content": "note"}],
+        session_id="qv:exp-1",
+        owner_id="alice",
+        max_output_tokens=220,
+        conn=db,
+        budget=cfg,
+        transport=_fake_transport,
+    )
+    assert res.track == "query_expansion" and calls == 1
+    row = db.execute("SELECT track, stage FROM llm_calls WHERE id = %s", (res.call_id,)).fetchone()
+    assert row == ("query_expansion", "query_expansion")
+
+    # Separate daily budget blocks further query_expansion calls while backfill remains untouched.
+    with pytest.raises(BudgetDeferred, match="daily"):
+        metered_llm(
+            track="query_expansion",
+            stage="query_expansion",
+            model="deepseek-v4-flash",
+            messages=[{"role": "user", "content": "note 2"}],
+            session_id="qv:exp-2",
+            owner_id="alice",
+            max_output_tokens=220,
+            conn=db,
+            budget=cfg,
+            transport=_fake_transport,
+        )
+
+    now = datetime.now(timezone.utc)
+    costs, _ = effect_metrics._cost(db, "alice", now - timedelta(days=1), now + timedelta(days=1))
+    assert costs["backfill"]["observed"] == 0
+    assert costs["live"]["observed"] == 0

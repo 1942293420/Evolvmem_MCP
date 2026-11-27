@@ -248,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             def _llm(msgs: list[dict[str, Any]]) -> str:
                 assert flash is not None and transport is not None
                 res = metered_llm(
-                    track='backfill',
+                    track='query_expansion',
                     stage='query_expansion',
                     model=flash.model,
                     messages=msgs,

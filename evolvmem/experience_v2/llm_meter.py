@@ -10,7 +10,7 @@ from typing import Any, Callable, Literal
 import urllib.error
 import urllib.request
 
-VALID_TRACKS = frozenset({'live', 'backfill'})
+VALID_TRACKS = frozenset({'live', 'backfill', 'query_expansion'})
 
 
 _PROVIDER_DEFAULTS = {
@@ -43,11 +43,16 @@ class LlmTransportError(RuntimeError):
 class BudgetConfig:
     live_daily_tokens: int = 2_000_000
     backfill_daily_tokens: int = 3_000_000
+    query_expansion_daily_tokens: int = 1_000_000
     session_max_tokens: int = 30_000
     stage_daily_limits: dict[str, int] = field(default_factory=dict)
 
     def daily_limit(self, track: str) -> int:
-        return self.live_daily_tokens if track == 'live' else self.backfill_daily_tokens
+        if track == 'live':
+            return self.live_daily_tokens
+        if track == 'query_expansion':
+            return self.query_expansion_daily_tokens
+        return self.backfill_daily_tokens
 
 
 @dataclass(frozen=True)
@@ -227,7 +232,7 @@ def _check_circuit_and_budget(
 
 def metered_llm(
     *,
-    track: Literal['live', 'backfill'],
+    track: Literal['live', 'backfill', 'query_expansion'],
     stage: str,
     model: str,
     messages: list[dict[str, Any]],

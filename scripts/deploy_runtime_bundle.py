@@ -25,7 +25,7 @@ DEFAULT_SERVICES = (
     "evolvmem-embedding",
 )
 LONG_RUNNING_SERVICES = ("evolvmem-web", "evolvmem-lan-mcp", "evolvmem-embedding")
-_RUNTIME_DROPIN_RE = re.compile(r"^(?:90-stage2-runtime|zz+.*|99-evolvmem-runtime)\.conf$")
+_RUNTIME_DROPIN_RE = re.compile(r"^(?:90-stage2-runtime|zz+.*|99-evolvmem-runtime|99z-.*)\.conf$")
 _RUNTIME_PATH_RE = re.compile(r"evolvmem-runtime/([A-Za-z0-9._-]+)")
 
 
@@ -124,7 +124,10 @@ def build_bundle(
 
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".staging-{bundle_name}-", dir=str(runtime_base)))
     try:
-        archive_bytes = _git(repo_root, "archive", "--format=tar", commit_sha, "evolvmem", text=False).stdout
+        archive_paths = ["evolvmem"]
+        if _git(repo_root, "ls-tree", "-d", "--name-only", commit_sha, "scripts/windows").stdout.strip():
+            archive_paths.append("scripts/windows")
+        archive_bytes = _git(repo_root, "archive", "--format=tar", commit_sha, *archive_paths, text=False).stdout
         with tempfile.TemporaryFile() as tf:
             tf.write(archive_bytes)
             tf.seek(0)
@@ -133,7 +136,7 @@ def build_bundle(
 
         files = sorted(
             p.relative_to(tmp_dir).as_posix()
-            for p in (tmp_dir / "evolvmem").rglob("*")
+            for p in tmp_dir.rglob("*")
             if p.is_file()
         )
         if not files:
