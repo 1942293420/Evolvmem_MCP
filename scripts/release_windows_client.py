@@ -285,33 +285,50 @@ def cmd_publish(
             separators=(",", ":"),
         ).encode("utf-8")
     ).decode("ascii")
-    remote_script = (
-        "import base64, hashlib, json, os; from pathlib import Path; "
-        "from evolvmem.client_release import update_channel, verify_release_manifest; "
-        "d = json.loads(base64.b64decode(input().strip()).decode('utf-8')); "
-        "man = base64.b64decode(d['manifest_b64']); zb = base64.b64decode(d['zip_b64']); "
-        "doc = json.loads(man.decode('utf-8')); verify_release_manifest(doc, zb); "
-        "rb = Path(d['remote_base']).expanduser().resolve(); vd = rb / 'releases' / d['version']; vd.mkdir(parents=True, exist_ok=True); "
-        "def wr(p, raw):\n"
-        "  if p.exists():\n"
-        "    if hashlib.sha256(p.read_bytes()).hexdigest()==hashlib.sha256(raw).hexdigest(): return\n"
-        "    raise FileExistsError(str(p))\n"
-        "  p.write_bytes(raw); os.chmod(p, 0o444)\n"
-        "wr(vd / 'windows.zip', zb); wr(vd / 'release-manifest.json', man); "
-        "for an, ab64 in (d.get('artifacts') or {}).items():\n"
-        "  ar = base64.b64decode(ab64); plat = an[6:].replace('.tar.gz','').replace('.zip',''); "
-        "  verify_release_manifest(doc, artifact_key=plat, artifact_bytes=ar); wr(vd / an, ar)\n"
-        "st = update_channel(rb, channel=d['channel'], version=d['version'], rollout_percent=d['rollout'], halted=d['halted'], rollback_to=d['rollback_to'], agent_migration_enabled=d.get('agent_migration')); "
-        "print(json.dumps({'version': d['version'], 'channel': d['channel'], 'channel_state': st}))"
-    )
     res = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", remote_host, f"cd /home/jiangli/.worktrees/evolvmem-evolution && .venv/bin/python -c {json.dumps(remote_script)}"],
+        [
+            "ssh", "-o", "BatchMode=yes", remote_host,
+            "cd /home/jiangli/.worktrees/evolvmem-evolution && .venv/bin/python -c 'from scripts.release_windows_client import _remote_apply_publish; _remote_apply_publish()'",
+        ],
         input=pkg_b64 + "\n",
         text=True,
         capture_output=True,
         check=True,
     )
     return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def _remote_apply_publish() -> None:
+    repo_parent = str(Path(__file__).resolve().parent.parent)
+    if repo_parent not in sys.path:
+        sys.path.insert(0, repo_parent)
+    from evolvmem.client_release import update_channel, verify_release_manifest
+
+    d = json.loads(base64.b64decode(sys.stdin.read().strip()).decode("utf-8"))
+    man = base64.b64decode(d["manifest_b64"])
+    zb = base64.b64decode(d["zip_b64"])
+    doc = json.loads(man.decode("utf-8"))
+    verify_release_manifest(doc, zb)
+    rb = Path(d["remote_base"]).expanduser().resolve()
+    vd = rb / "releases" / d["version"]
+    vd.mkdir(parents=True, exist_ok=True)
+    _write_immutable_if_new(vd / "windows.zip", zb)
+    _write_immutable_if_new(vd / "release-manifest.json", man)
+    for an, ab64 in (d.get("artifacts") or {}).items():
+        ar = base64.b64decode(ab64)
+        plat = an[len("agent-"):].replace(".tar.gz", "").replace(".zip", "")
+        verify_release_manifest(doc, artifact_key=plat, artifact_bytes=ar)
+        _write_immutable_if_new(vd / an, ar)
+    st = update_channel(
+        rb,
+        channel=d["channel"],
+        version=d["version"],
+        rollout_percent=d["rollout"],
+        halted=d["halted"],
+        rollback_to=d["rollback_to"],
+        agent_migration_enabled=d.get("agent_migration"),
+    )
+    print(json.dumps({"version": d["version"], "channel": d["channel"], "channel_state": st}))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
