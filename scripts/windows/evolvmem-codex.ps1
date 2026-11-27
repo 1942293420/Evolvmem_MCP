@@ -2568,7 +2568,12 @@ function Sync-ClientSelfUpdate($Config, [switch]$Force) {
         }
     }
 
-    if ($needed.Count -eq 0) {
+    $agentMig = Get-Value $manifest 'agent_migration' $null
+    $migEnabled = ($null -ne $agentMig) -and [bool](Get-Value $agentMig 'enabled' $false)
+    $agentFilesMeta = Get-Value $verified 'agent_files' $null
+    $canMigrateToAgent = $migEnabled -and ($null -ne $agentFilesMeta) -and ($null -ne (Get-Value $agentFilesMeta 'evolvmem-bootstrap.exe' $null)) -and ($null -ne (Get-Value $agentFilesMeta 'evolvmem-agent.exe' $null))
+
+    if ($needed.Count -eq 0 -and -not $canMigrateToAgent) {
         $state['version'] = 1
         $state['last_check_utc'] = $nowUtc
         $state['client_version'] = $targetVersion
@@ -2624,6 +2629,56 @@ function Sync-ClientSelfUpdate($Config, [switch]$Force) {
             }
             else { [IO.File]::Move($tmp, $dst) }
             $updatedNames.Add([string]$st['Name'])
+        }
+        if ($canMigrateToAgent) {
+            try {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $migArc = [IO.Compression.ZipFile]::OpenRead($tmpZip)
+                $verDir = [IO.Path]::Combine($script:ClientHome, 'versions', $targetVersion)
+                Ensure-Directory $verDir
+                $extractedAgent = ''
+                $extractedBoot = ''
+                try {
+                    foreach ($binName in @('evolvmem-bootstrap.exe', 'evolvmem-agent.exe', 'evolvmem-tray.exe')) {
+                        $bm = Get-Value $agentFilesMeta $binName $null
+                        if ($null -eq $bm) { continue }
+                        $bEntryName = [string](Get-Value $bm 'zip_entry' '')
+                        $bExpectedSha = [string](Get-Value $bm 'sha256' '')
+                        $bEntry = $migArc.GetEntry($bEntryName)
+                        if ($null -eq $bEntry -or -not $bExpectedSha) { continue }
+                        $dstBin = if ($binName -ceq 'evolvmem-agent.exe') { [IO.Path]::Combine($verDir, $binName) } else { [IO.Path]::Combine($script:ClientHome, $binName) }
+                        $tmpBin = $dstBin + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+                        $inS = $bEntry.Open()
+                        try {
+                            $outS = [IO.File]::Open($tmpBin, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                            try { $inS.CopyTo($outS) } finally { $outS.Dispose() }
+                        } finally { $inS.Dispose() }
+                        if ((Get-FileSha256Hex $tmpBin) -cne $bExpectedSha) {
+                            if ([IO.File]::Exists($tmpBin)) { [IO.File]::Delete($tmpBin) }
+                            throw 'agent_binary_sha256_mismatch'
+                        }
+                        if ([IO.File]::Exists($dstBin)) { [IO.File]::Delete($dstBin) }
+                        [IO.File]::Move($tmpBin, $dstBin)
+                        if ($binName -ceq 'evolvmem-agent.exe') { $extractedAgent = $dstBin }
+                        if ($binName -ceq 'evolvmem-bootstrap.exe') { $extractedBoot = $dstBin }
+                    }
+                } finally { $migArc.Dispose() }
+                if ($extractedAgent -and $extractedBoot -and [IO.File]::Exists($extractedAgent)) {
+                    $migProc = Start-Process -FilePath $extractedAgent -ArgumentList @('migrate-from-ps1', '--client-home', $script:ClientHome, '--version', $targetVersion) -NoNewWindow -Wait -PassThru
+                    if ($migProc.ExitCode -eq 0) {
+                        $state['version'] = 1
+                        $state['last_check_utc'] = $nowUtc
+                        $state['last_updated_utc'] = $nowUtc
+                        $state['client_version'] = $targetVersion
+                        $state['bundle_sha256'] = $bundleSha
+                        $state['last_result'] = 'migrated_to_go_agent'
+                        Write-JsonAtomic $statePath $state
+                        return $true
+                    }
+                }
+            } catch {
+                $state['migration_error'] = 'agent_migration_failed'
+            }
         }
         $state['version'] = 1
         $state['last_check_utc'] = $nowUtc

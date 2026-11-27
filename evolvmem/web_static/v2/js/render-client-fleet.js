@@ -33,7 +33,6 @@
 
   E.renderClientFleetSection = function () {
     const s = E.state || {};
-    const doc = root.document;
     const cf = s.clientFleet || null;
     if (!cf) {
       return `<section class="panel"><div class="panel-head"><h2>桌面客户端状态与灰度发布</h2><button type="button" class="btn btn-sm" data-act="fleet-refresh">↻ 加载</button></div><p class="muted" style="margin:0">正在加载客户端心跳、签名版本与排除策略…</p></section>`;
@@ -49,7 +48,7 @@
       ? devices.map(function (d) {
           const errs = Array.isArray(d.error_codes) && d.error_codes.length ? d.error_codes.join(", ") : "—";
           return `<tr>
-            <td><b>${esc(d.user_id || "—")}</b><br/><code class="mono">${esc(d.device_id)}</code></td>
+            <td><b>${esc(d.user_id || "—")}</b> <span class="badge">${esc(d.client_kind || "ps1")}</span><br/><code class="mono">${esc(d.device_id)}</code></td>
             <td>${healthBadge(d.health)}<br/><small class="muted">${esc(d.last_heartbeat_at ? relTime(d.last_heartbeat_at) : "无心跳")}</small></td>
             <td><code>${esc(d.version || "—")}</code><br/><small class="muted">目标 ${esc(d.target_version || "—")}</small></td>
             <td>
@@ -66,12 +65,13 @@
 
     const chNames = ["canary", "early", "stable"];
     const chRows = chNames.map(function (cname) {
-      const cfg = channels[cname] || { version: "", rollout_percent: 100, halted: false, rollback_to: "" };
+      const cfg = channels[cname] || { version: "", rollout_percent: 100, halted: false, rollback_to: "", agent_migration_enabled: false };
       return `<tr>
         <td><b>${esc(cname)}</b> ${cfg.halted ? `<span class="badge badge-danger">已暂停</span>` : `<span class="badge badge-ok">发布中</span>`}</td>
-        <td><input class="input" style="width:170px" id="fleet-ch-ver-${cname}" value="${esc(cfg.version || "")}" list="fleet-ver-datalist" /></td>
-        <td><input class="input" style="width:72px" type="number" min="0" max="100" id="fleet-ch-pct-${cname}" value="${esc(cfg.rollout_percent ?? 100)}" />%</td>
-        <td><input class="input" style="width:170px" id="fleet-ch-rb-${cname}" placeholder="回滚版本" value="${esc(cfg.rollback_to || "")}" list="fleet-ver-datalist" /></td>
+        <td><input class="input" style="width:160px" id="fleet-ch-ver-${cname}" value="${esc(cfg.version || "")}" list="fleet-ver-datalist" /></td>
+        <td><input class="input" style="width:68px" type="number" min="0" max="100" id="fleet-ch-pct-${cname}" value="${esc(cfg.rollout_percent ?? 100)}" />%</td>
+        <td><input class="input" style="width:155px" id="fleet-ch-rb-${cname}" placeholder="回滚版本" value="${esc(cfg.rollback_to || "")}" list="fleet-ver-datalist" /></td>
+        <td><label style="font-size:12px"><input type="checkbox" id="fleet-ch-mig-${cname}" ${cfg.agent_migration_enabled ? "checked" : ""}/> Go迁移</label></td>
         <td>
           <button type="button" class="btn btn-sm btn-primary" data-act="fleet-save-channel" data-ch="${cname}">应用</button>
           <button type="button" class="btn btn-sm ${cfg.halted ? "" : "btn-danger"}" data-act="fleet-toggle-halt" data-ch="${cname}" data-halted="${cfg.halted ? "1" : "0"}">${cfg.halted ? "恢复" : "一键暂停"}</button>
@@ -79,17 +79,24 @@
       </tr>`;
     }).join("");
 
+    const verBadges = versions.filter(v => v.signature_ok).slice(0, 4).map(function (v) {
+      const plats = Array.isArray(v.platforms) && v.platforms.length ? v.platforms.join(", ") : "windows-ps1";
+      return `<span class="badge badge-ok" title="${esc(plats)}">${esc(v.version)} (${esc(plats)})</span>`;
+    }).join(" ");
+
     const scopeSel = s._fleetPolScope || "global";
     const scopeIdVal = s._fleetPolId || "*";
     const curPol = policies.find(p => p.scope_type === scopeSel && p.scope_id === (scopeSel === "global" ? "*" : scopeIdVal)) || {
-      excluded_session_ids: [], excluded_workspaces: [], excluded_projects: [], policy_version: 0
+      excluded_session_ids: [], excluded_workspaces: [], excluded_projects: [], collectors: ["codex"], features: {}, policy_version: 0
     };
+    const cols = Array.isArray(curPol.collectors) && curPol.collectors.length ? curPol.collectors : ["codex"];
+    const feats = curPol.features || {};
 
     return `
       <datalist id="fleet-ver-datalist">${verOpts.map(v => `<option value="${esc(v)}"></option>`).join("")}</datalist>
       <section class="panel">
         <div class="panel-head">
-          <h2>客户端健康状态（P0 心跳监控）</h2>
+          <h2>客户端健康状态（P0–P3 心跳监控）</h2>
           <button type="button" class="btn btn-sm" data-act="fleet-refresh">↻ 刷新</button>
         </div>
         <div class="table-wrap">
@@ -98,17 +105,17 @@
       </section>
       <section class="panel">
         <div class="panel-head">
-          <h2>已签名客户端发布与灰度控制</h2>
-          <span class="badge ${rel.available ? "badge-ok" : "badge-warn"}">${rel.available ? ("已签名版本 " + verOpts.length + " 个") : "未配置签名发布库"}</span>
+          <h2>已签名多平台发布与灰度控制</h2>
+          <div>${verBadges || `<span class="badge badge-warn">未配置签名发布库</span>`}</div>
         </div>
         <div class="table-wrap">
-          <table><thead><tr><th>渠道</th><th>目标版本</th><th>灰度比例</th><th>暂停回滚目标</th><th>控制</th></tr></thead><tbody>${chRows}</tbody></table>
+          <table><thead><tr><th>渠道</th><th>目标版本</th><th>灰度比例</th><th>暂停回滚目标</th><th>自动升级Go</th><th>控制</th></tr></thead><tbody>${chRows}</tbody></table>
         </div>
       </section>
       <section class="panel">
         <div class="panel-head">
-          <h2>服务端排除名单（隐私强制拦截）</h2>
-          <span class="muted" style="font-size:12px">当前策略版本 v${esc(curPol.policy_version || 1)} · 在采集/上传/改名三处强制过滤</span>
+          <h2>服务端下发策略（排除名单 / 采集范围 / 限速 / 飞书告警）</h2>
+          <span class="muted" style="font-size:12px">当前策略版本 v${esc(curPol.policy_version || 1)} · 强制生效</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
           <select class="input" id="fleet-pol-scope" style="width:120px">
@@ -120,40 +127,69 @@
           <button type="button" class="btn btn-sm" data-act="fleet-switch-policy">载入该作用域</button>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
-          <div><label class="muted" style="font-size:12px">排除会话 ID（每行一个，支持前缀 *）</label><textarea class="input" id="fleet-pol-sess" rows="4" style="width:100%">${esc((curPol.excluded_session_ids || []).join("\n"))}</textarea></div>
-          <div><label class="muted" style="font-size:12px">排除工作目录（每行一个）</label><textarea class="input" id="fleet-pol-ws" rows="4" style="width:100%">${esc((curPol.excluded_workspaces || []).join("\n"))}</textarea></div>
-          <div><label class="muted" style="font-size:12px">排除项目名（每行一个）</label><textarea class="input" id="fleet-pol-proj" rows="4" style="width:100%">${esc((curPol.excluded_projects || []).join("\n"))}</textarea></div>
+          <div><label class="muted" style="font-size:12px">排除会话 ID（每行一个，支持前缀 *）</label><textarea class="input" id="fleet-pol-sess" rows="3" style="width:100%">${esc((curPol.excluded_session_ids || []).join("\n"))}</textarea></div>
+          <div><label class="muted" style="font-size:12px">排除工作目录（每行一个）</label><textarea class="input" id="fleet-pol-ws" rows="3" style="width:100%">${esc((curPol.excluded_workspaces || []).join("\n"))}</textarea></div>
+          <div><label class="muted" style="font-size:12px">排除项目名（每行一个）</label><textarea class="input" id="fleet-pol-proj" rows="3" style="width:100%">${esc((curPol.excluded_projects || []).join("\n"))}</textarea></div>
         </div>
-        <div style="margin-top:10px"><button type="button" class="btn btn-sm btn-primary" data-act="fleet-save-policy">保存排除名单到 PG</button></div>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;align-items:center;font-size:13px">
+          <span><b>采集源：</b>
+            ${["codex", "dsh", "kimi"].map(c => `<label style="margin-right:8px"><input type="checkbox" class="fleet-col-chk" value="${c}" ${cols.includes(c) ? "checked" : ""}/> ${c}</label>`).join("")}
+          </span>
+          <label>限速(KB/s) <input class="input" type="number" min="0" id="fleet-pol-rate" style="width:80px" value="${esc(feats.upload_rate_limit_kbps || 0)}"/></label>
+          <label>时间窗 <input class="input" id="fleet-pol-win-start" placeholder="09:00" style="width:72px" value="${esc(feats.upload_window_start || "")}"/>–<input class="input" id="fleet-pol-win-end" placeholder="23:59" style="width:72px" value="${esc(feats.upload_window_end || "")}"/></label>
+          <label><input type="checkbox" id="fleet-pol-idle" ${feats.large_file_idle_only ? "checked" : ""}/> 大文件仅空闲上传</label>
+          <label><input type="checkbox" id="fleet-pol-titles" ${feats.title_sync_enabled !== false ? "checked" : ""}/> 标题同步</label>
+          <label><input type="checkbox" id="fleet-pol-exp" ${feats.experience_recall_enabled !== false ? "checked" : ""}/> 经验召回</label>
+          <label><input type="checkbox" id="fleet-pol-https" ${feats.prefer_https !== false ? "checked" : ""}/> 优先 HTTPS</label>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;align-items:center;font-size:13px">
+          <label><input type="checkbox" id="fleet-pol-feishu" ${feats.feishu_alerts_enabled ? "checked" : ""}/> 开启飞书失联/恢复告警</label>
+          <input class="input" id="fleet-pol-feishu-url" style="width:320px" placeholder="${feats.feishu_alert_webhook_configured ? ("已配置：" + feats.feishu_alert_webhook_masked + "（留空保持不变）") : "飞书机器人 Webhook URL"}" value="" />
+        </div>
+        <div style="margin-top:10px"><button type="button" class="btn btn-sm btn-primary" data-act="fleet-save-policy">保存全部策略到 PG</button></div>
       </section>`;
   };
 
   E.handleClientFleetAction = function (act, ds) {
-    const doc = root.document;
     const s = E.state || {};
-    if (!act || !act.startsWith("fleet-")) return false;
-    if (act === "fleet-refresh") {
-      if (E.api && E.api.loadClientFleet) E.api.loadClientFleet().then(() => E.renderAll());
+    const doc = root.document;
+    if (act === "fleet-refresh" && E.api && E.api.loadClientFleet) {
+      E.api.loadClientFleet().then(() => E.renderAll());
       return false;
     }
     if (act === "fleet-switch-policy" && doc) {
-      s._fleetPolScope = (doc.getElementById("fleet-pol-scope")?.value || "global").trim();
-      s._fleetPolId = s._fleetPolScope === "global" ? "*" : (doc.getElementById("fleet-pol-id")?.value || "").trim();
+      s._fleetPolScope = doc.getElementById("fleet-pol-scope")?.value || "global";
+      s._fleetPolId = (doc.getElementById("fleet-pol-id")?.value || "*").trim() || "*";
       E.renderAll();
       return false;
     }
     if (act === "fleet-save-policy" && doc && E.api && E.api.postClientFleet) {
-      const sc = (doc.getElementById("fleet-pol-scope")?.value || "global").trim();
-      const sid = sc === "global" ? "*" : (doc.getElementById("fleet-pol-id")?.value || "").trim();
-      s._fleetPolScope = sc;
-      s._fleetPolId = sid;
+      const scopeType = doc.getElementById("fleet-pol-scope")?.value || "global";
+      const scopeId = scopeType === "global" ? "*" : ((doc.getElementById("fleet-pol-id")?.value || "").trim());
+      s._fleetPolScope = scopeType;
+      s._fleetPolId = scopeId || "*";
+      const cols = Array.from(doc.querySelectorAll(".fleet-col-chk:checked")).map(el => el.value);
+      const feats = {
+        upload_rate_limit_kbps: Number(doc.getElementById("fleet-pol-rate")?.value || 0),
+        upload_window_start: (doc.getElementById("fleet-pol-win-start")?.value || "").trim(),
+        upload_window_end: (doc.getElementById("fleet-pol-win-end")?.value || "").trim(),
+        large_file_idle_only: !!doc.getElementById("fleet-pol-idle")?.checked,
+        title_sync_enabled: !!doc.getElementById("fleet-pol-titles")?.checked,
+        experience_recall_enabled: !!doc.getElementById("fleet-pol-exp")?.checked,
+        prefer_https: !!doc.getElementById("fleet-pol-https")?.checked,
+        feishu_alerts_enabled: !!doc.getElementById("fleet-pol-feishu")?.checked,
+      };
+      const hookUrl = (doc.getElementById("fleet-pol-feishu-url")?.value || "").trim();
+      if (hookUrl) feats.feishu_alert_webhook_url = hookUrl;
       E.api.postClientFleet("/policy", {
-        scope_type: sc,
-        scope_id: sid,
+        scope_type: scopeType,
+        scope_id: scopeId,
         excluded_session_ids: doc.getElementById("fleet-pol-sess")?.value || "",
         excluded_workspaces: doc.getElementById("fleet-pol-ws")?.value || "",
-        excluded_projects: doc.getElementById("fleet-pol-proj")?.value || ""
-      }, "排除名单已下发");
+        excluded_projects: doc.getElementById("fleet-pol-proj")?.value || "",
+        collectors: cols.length ? cols : ["codex"],
+        features: feats
+      }, "策略与排除名单已下发");
       return false;
     }
     if (act === "fleet-save-device" && doc && E.api && E.api.postClientFleet) {
@@ -171,7 +207,8 @@
         channel: ch,
         version: (doc.getElementById("fleet-ch-ver-" + ch)?.value || "").trim() || null,
         rollout_percent: Number(doc.getElementById("fleet-ch-pct-" + ch)?.value ?? 100),
-        rollback_to: (doc.getElementById("fleet-ch-rb-" + ch)?.value || "").trim()
+        rollback_to: (doc.getElementById("fleet-ch-rb-" + ch)?.value || "").trim(),
+        agent_migration_enabled: !!doc.getElementById("fleet-ch-mig-" + ch)?.checked
       }, "渠道发布配置已更新");
       return false;
     }

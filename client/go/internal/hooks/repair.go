@@ -1,0 +1,191 @@
+package hooks
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"evolvmem/agent/internal/config"
+)
+
+const AgentsBlockMarker = "<!-- EVOLVMEM_MANAGED_START -->"
+const AgentsBlockEnd = "<!-- EVOLVMEM_MANAGED_END -->"
+
+const AgentsManagedContent = AgentsBlockMarker + `
+## EvolvMem Shared Engineering Memory
+- For complex repo exploration, debugging, or environment setup, recall shared experience first via ` + "`experience_recall`" + ` when needed.
+- Whenever you apply, verify, or disprove an experience returned by ` + "`experience_recall`" + ` or prompt/session hook injection (especially business rules or procedures without fixed shell commands), call ` + "`experience_feedback_report`" + ` with its ` + "`item_id`" + ` (and ` + "`delivery_id`" + ` when known) and outcome (` + "`success`" + `/` + "`failure`" + `/` + "`not_used`" + `) so usage counts and confidence update accurately.
+` + AgentsBlockEnd
+
+func hookCommand(bootstrapExe, action string) string {
+	if strings.ContainsAny(bootstrapExe, " \\") {
+		return fmt.Sprintf(`"%s" hook %s`, bootstrapExe, action)
+	}
+	return fmt.Sprintf("%s hook %s", bootstrapExe, action)
+}
+
+func isEvolvMemHookCmd(cmd string) bool {
+	low := strings.ToLower(cmd)
+	return strings.Contains(low, "evolvmem-codex.ps1") ||
+		strings.Contains(low, "pitfall_hook.py") ||
+		strings.Contains(low, "evolvmem-bootstrap") ||
+		strings.Contains(low, "evolvmem-agent")
+}
+
+// RepairCodexConfig self-heals ~/.codex/hooks.json and ~/.codex/AGENTS.md on agent startup.
+func RepairCodexConfig(codexRoot, bootstrapExe string) (bool, error) {
+	if err := os.MkdirAll(codexRoot, 0o755); err != nil {
+		return false, err
+	}
+	hooksChanged, err := repairHooksJSON(filepath.Join(codexRoot, "hooks.json"), bootstrapExe)
+	if err != nil {
+		return false, err
+	}
+	agentsChanged, err := repairAgentsMD(filepath.Join(codexRoot, "AGENTS.md"))
+	if err != nil {
+		return hooksChanged, err
+	}
+	return hooksChanged || agentsChanged, nil
+}
+
+func repairHooksJSON(hooksPath, bootstrapExe string) (bool, error) {
+	doc := map[string]any{
+		"description": "User lifecycle hooks, including EvolvMem.",
+		"hooks":       map[string]any{},
+	}
+	if raw, err := os.ReadFile(hooksPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		_ = json.Unmarshal(raw, &doc)
+	}
+	hooksMap, ok := doc["hooks"].(map[string]any)
+	if !ok || hooksMap == nil {
+		hooksMap = map[string]any{}
+	}
+
+	desired := []struct {
+		Event   string
+		Matcher string
+		Action  string
+		Timeout int
+		Status  string
+		Limit   int
+	}{
+		{"SessionStart", "startup|resume|clear|compact", "session-start", 12, "Loading EvolvMem context", 8000},
+		{"UserPromptSubmit", "", "prompt-submit", 12, "", 8000},
+		{"Stop", "", "snapshot", 3, "", 0},
+		{"PreCompact", "manual|auto", "snapshot", 3, "", 0},
+		{"SessionEnd", "", "snapshot", 3, "", 0},
+		{"Interrupt", "", "snapshot", 3, "", 0},
+		{"PostToolUse", "", "post-tool-use", 2, "", 8000},
+	}
+
+	newHooksMap := map[string]any{}
+	// Copy unrelated custom event keys verbatim
+	for k, v := range hooksMap {
+		newHooksMap[k] = v
+	}
+	for _, spec := range desired {
+		var preserved []any
+		if existingList, ok := hooksMap[spec.Event].([]any); ok {
+			for _, item := range existingList {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				inner, _ := m["hooks"].([]any)
+				var keptInner []any
+				for _, hi := range inner {
+					hm, ok := hi.(map[string]any)
+					if !ok {
+						continue
+					}
+					cmdStr, _ := hm["command"].(string)
+					if !isEvolvMemHookCmd(cmdStr) {
+						keptInner = append(keptInner, hm)
+					}
+				}
+				if len(keptInner) > 0 {
+					copyM := map[string]any{}
+					for mk, mv := range m {
+						copyM[mk] = mv
+					}
+					copyM["hooks"] = keptInner
+					preserved = append(preserved, copyM)
+				}
+			}
+		}
+
+		hookObj := map[string]any{
+			"type":    "command",
+			"command": hookCommand(bootstrapExe, spec.Action),
+			"timeout": spec.Timeout,
+		}
+		if spec.Status != "" {
+			hookObj["statusMessage"] = spec.Status
+		}
+		if spec.Limit > 0 {
+			hookObj["additionalContextLimit"] = spec.Limit
+		}
+		entry := map[string]any{
+			"hooks": []any{hookObj},
+		}
+		if spec.Matcher != "" {
+			entry["matcher"] = spec.Matcher
+		}
+		newHooksMap[spec.Event] = append(preserved, entry)
+	}
+	doc["hooks"] = newHooksMap
+
+	oldBytes, _ := os.ReadFile(hooksPath)
+	newBytes, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	newBytes = append(newBytes, '\n')
+	if string(oldBytes) == string(newBytes) {
+		return false, nil
+	}
+	return true, config.WriteJSONAtomic(hooksPath, doc)
+}
+
+func repairAgentsMD(agentsPath string) (bool, error) {
+	raw, err := os.ReadFile(agentsPath)
+	text := ""
+	if err == nil {
+		text = string(raw)
+	}
+	if strings.Contains(text, AgentsBlockMarker) && strings.Contains(text, "experience_feedback_report") {
+		return false, nil
+	}
+	var updated string
+	if idx := strings.Index(text, AgentsBlockMarker); idx >= 0 {
+		if endIdx := strings.Index(text[idx:], AgentsBlockEnd); endIdx >= 0 {
+			updated = text[:idx] + AgentsManagedContent + text[idx+endIdx+len(AgentsBlockEnd):]
+		}
+	}
+	if updated == "" {
+		if strings.TrimSpace(text) == "" {
+			updated = AgentsManagedContent + "\n"
+		} else {
+			updated = strings.TrimRight(text, "\r\n") + "\n\n" + AgentsManagedContent + "\n"
+		}
+	}
+	return true, os.WriteFile(agentsPath, []byte(updated), 0o644)
+}
+
+// CheckHooksHealth verifies that ~/.codex/hooks.json exists and points to EvolvMem.
+func CheckHooksHealth(codexRoot string) string {
+	raw, err := os.ReadFile(filepath.Join(codexRoot, "hooks.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "missing_hooks_json"
+		}
+		return "invalid_hooks_unreadable"
+	}
+	low := strings.ToLower(string(raw))
+	if strings.Contains(low, "evolvmem-bootstrap") || strings.Contains(low, "evolvmem-agent") || strings.Contains(low, "evolvmem-codex.ps1") {
+		return "ok"
+	}
+	return "invalid_hooks_missing_evolvmem"
+}

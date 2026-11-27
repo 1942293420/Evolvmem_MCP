@@ -428,6 +428,9 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=19378)
     ap.add_argument("--config", required=True)
+    ap.add_argument("--tls-port", type=int, default=int(os.getenv("EVOLVMEM_LAN_TLS_PORT") or "0"))
+    ap.add_argument("--tls-cert", default=os.getenv("EVOLVMEM_LAN_TLS_CERT", ""))
+    ap.add_argument("--tls-key", default=os.getenv("EVOLVMEM_LAN_TLS_KEY", ""))
     args = ap.parse_args()
     raw = json.loads(Path(args.config).read_text(encoding="utf-8"))
     if raw.get("pg_config_path"):
@@ -452,6 +455,19 @@ def main() -> int:
         pg_config_path=Path(raw["pg_config_path"]) if raw.get("pg_config_path") else None,
     )
     server = lan_server.make_http_server(None, host=args.host, port=args.port, library_host=host, allow_legacy=False)
+    tls_server = None
+    if args.tls_port > 0 and args.tls_cert and args.tls_key:
+        if Path(args.tls_cert).is_file() and Path(args.tls_key).is_file():
+            tls_server = lan_server.make_http_server(
+                None,
+                host=args.host,
+                port=args.tls_port,
+                library_host=host,
+                allow_legacy=False,
+                tls_cert_file=args.tls_cert,
+                tls_key_file=args.tls_key,
+            )
+            threading.Thread(target=tls_server.serve_forever, daemon=True).start()
     from evolvmem.experience_v2.outcome_worker import start_worker
     stop = start_worker(host._exp_settings, host.capture) if host.experience_config_path or os.getenv('EVOLVMEM_EXPERIENCE_PG_CONFIG') else None
     try:
@@ -459,6 +475,9 @@ def main() -> int:
     finally:
         if stop is not None:
             stop.set()
+        if tls_server is not None:
+            tls_server.shutdown()
+            tls_server.server_close()
         host.close()
     return 0
 

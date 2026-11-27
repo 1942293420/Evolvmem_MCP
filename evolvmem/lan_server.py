@@ -11,6 +11,7 @@ import ipaddress
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 from pathlib import Path
@@ -50,7 +51,7 @@ def _accepts_kwarg(fn, name):
     return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
-def make_http_server(runtime, host=None, port=None, *, library_host=None, deadline_guard=None, allow_legacy=True, agent_registry=None, device_resolver=None):
+def make_http_server(runtime, host=None, port=None, *, library_host=None, deadline_guard=None, allow_legacy=True, agent_registry=None, device_resolver=None, tls_cert_file=None, tls_key_file=None):
     """Share the real transport, keeping library identities out of SQLite.
 
     The optional host is trusted application code, never request configuration.
@@ -460,9 +461,10 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
                 st, kind, payload, extra_hdrs = handle_client_get(
                     self.path, library_host, user, self.headers, self._record_library_activity,
                 )
-                if kind == 'zip':
-                    assert isinstance(payload, bytes)
-                    self._write_bytes(st, 'application/zip', payload, extra_hdrs)
+                if kind == 'zip' or (isinstance(payload, (bytes, bytearray)) and '/' in str(kind)):
+                    assert isinstance(payload, (bytes, bytearray))
+                    ctype = 'application/zip' if kind == 'zip' else str(kind)
+                    self._write_bytes(st, ctype, bytes(payload), extra_hdrs)
                 else:
                     self._reply(st, payload, extra_hdrs)
                 return
@@ -487,12 +489,32 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
                 scoped_host.close()
             super().server_close()
 
+        def process_request_thread(self, request, client_address):
+            if tls_ctx is not None:
+                try:
+                    request.settimeout(10)
+                    request.do_handshake()
+                except (ssl.SSLError, OSError):
+                    self.close_request(request)
+                    return
+            super().process_request_thread(request, client_address)
+
         def handle_error(self, request, client_address):
             # Base implementation prints exception tracebacks; avoid that path.
             pass
 
-    return Server((runtime.settings.host if host is None else host,
-                   runtime.settings.port if port is None else port), Handler)
+    if bool(tls_cert_file) != bool(tls_key_file):
+        raise ValueError('both tls_cert_file and tls_key_file are required')
+    tls_ctx = None
+    if tls_cert_file and tls_key_file:
+        tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls_ctx.load_cert_chain(certfile=str(tls_cert_file), keyfile=str(tls_key_file))
+    srv = Server((runtime.settings.host if host is None else host,
+                  runtime.settings.port if port is None else port), Handler)
+    if tls_ctx is not None:
+        srv.socket = tls_ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+    return srv
 
 
 def main(argv=None):

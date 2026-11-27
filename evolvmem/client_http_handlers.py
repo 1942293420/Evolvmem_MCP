@@ -10,9 +10,10 @@ from evolvmem.client_fleet import (
     get_effective_policy,
     record_heartbeat,
 )
-from evolvmem.client_release import read_verified_release_zip, resolve_client_manifest
+from evolvmem.client_release import read_verified_platform_artifact, read_verified_release_zip, resolve_client_manifest
 
 _AGENT_RELEASE_ZIP_RE = re.compile(r"^/agent/releases/([A-Za-z0-9._-]{1,64})/windows\.zip$")
+_AGENT_PLATFORM_ART_RE = re.compile(r"^/agent/releases/([A-Za-z0-9._-]{1,64})/(agent-(?:windows|linux|darwin)-(?:amd64|arm64)\.(?:zip|tar\.gz))$")
 AGENT_HEARTBEAT_MAX_BYTES = 16384
 
 
@@ -22,7 +23,7 @@ def is_client_get_path(path: str) -> bool:
         "/client/windows/manifest.json",
         "/agent/manifest",
         "/agent/policy",
-    ) or bool(_AGENT_RELEASE_ZIP_RE.fullmatch(path))
+    ) or bool(_AGENT_RELEASE_ZIP_RE.fullmatch(path)) or bool(_AGENT_PLATFORM_ART_RE.fullmatch(path))
 
 
 def is_client_post_path(path: str) -> bool:
@@ -104,6 +105,20 @@ def handle_client_get(
         except Exception:
             return 503, "json", {"error": "signed_client_release_unavailable"}, {}
         return 200, "json", manifest, {"Cache-Control": "no-store"}
+
+    plat_match = _AGENT_PLATFORM_ART_RE.fullmatch(path)
+    if plat_match:
+        pver, pname = plat_match.group(1), plat_match.group(2)
+        try:
+            resolved_ver, ctype, blob = read_verified_platform_artifact(pver, pname, env=env)
+        except Exception:
+            return 503, "json", {"error": "signed_client_release_unavailable"}, {}
+        record_activity_fn(user, event="artifact_download", tool=f"{resolved_ver}:{pname}", client_name=client_name)
+        return 200, "zip" if ctype == "application/zip" else ctype, blob, {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="{pname}"',
+        }
 
     ver_match = _AGENT_RELEASE_ZIP_RE.fullmatch(path)
     explicit_ver = ver_match.group(1) if ver_match else None

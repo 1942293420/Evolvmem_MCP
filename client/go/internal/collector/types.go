@@ -1,0 +1,42 @@
+package collector
+
+type SourceSession struct {
+	SessionID      string
+	Tool           string // codex, dsh, kimi
+	SourceFormat   string // codex-jsonl, dsh-session-jsonl-v1
+	TranscriptPath string
+	WorkspacePath  string
+	Project        string
+	FileBytes      int64
+	ModTimeUTC     string
+}
+
+type SessionState struct {
+	Version               int    `json:"version"`
+	SessionID             string `json:"session_id"`
+	Tool                  string `json:"tool,omitempty"`
+	SourceFormat          string `json:"source_format,omitempty"`
+	TranscriptPath        string `json:"transcript_path"`
+	WorkspacePath         string `json:"workspace_path"`
+	Project               string `json:"project"`
+	SourceBytes           int64  `json:"source_bytes"`
+	SourceFileBytes       int64  `json:"source_file_bytes"`
+	SourceLastWriteUTC    string `json:"source_last_write_utc"`
+	SourceOrder           int64  `json:"source_order"`
+	MaxSourceOrder        int64  `json:"max_source_order"`
+	CurrentSHA256         string `json:"current_sha256"`
+	AnchorConfirmedSHA256 string `json:"anchor_confirmed_sha256"`
+	AnchorConfirmedBytes  int64  `json:"anchor_confirmed_bytes,omitempty"`
+	AnchorError           string `json:"anchor_error,omitempty"`
+	LastSeenUTC           string `json:"last_seen_utc"`
+}
+
+type SyncSummary struct {
+	Discovered    int
+	Uploaded      int
+	Pending       int
+	PendingFailed int
+	Errors        []string
+	LastSyncOKUTC string
+	SkippedLarge  int
+}

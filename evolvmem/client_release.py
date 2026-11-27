@@ -1,4 +1,4 @@
-"""Ed25519-verified Windows client release repository and channel/rollout selector."""
+"""Ed25519-verified multi-platform client release repository and channel/rollout selector."""
 from __future__ import annotations
 
 import base64
@@ -18,6 +18,7 @@ TRUSTED_RELEASE_PUBLIC_KEYS: dict[str, str] = {
     "035f8e9c40288170": "rH/LJ4DfZzkEVq9XYofdhgWKfCYE+zkQs3k+ACfBsxg=",
 }
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_ARTIFACT_NAME_RE = re.compile(r"^agent-(windows|linux|darwin)-(amd64|arm64)\.(zip|tar\.gz)$")
 _CHANNELS = ("canary", "early", "stable")
 
 
@@ -29,6 +30,15 @@ def resolve_release_dir(env: dict[str, Any] | None = None) -> Path:
     src = os.environ if env is None else env
     raw = str(src.get("EVOLVMEM_CLIENT_RELEASES_DIR") or "").strip()
     return Path(raw).expanduser() if raw else DEFAULT_CLIENT_RELEASES_DIR
+
+
+def _resolve_tls_url(env: dict[str, Any] | None = None) -> str:
+    src = os.environ if env is None else env
+    explicit = str(src.get("EVOLVMEM_LAN_TLS_URL") or "").strip()
+    if explicit:
+        return explicit
+    port = str(src.get("EVOLVMEM_LAN_TLS_PORT") or "9443").strip() or "9443"
+    return f"https://192.168.1.135:{port}/mcp"
 
 
 def _trusted_keys(env: dict[str, Any] | None = None) -> dict[str, str]:
@@ -62,8 +72,10 @@ def verify_release_manifest(
     zip_bytes: bytes | None = None,
     *,
     env: dict[str, Any] | None = None,
+    artifact_key: str | None = None,
+    artifact_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Verify Ed25519 signature over signed_payload_b64 and optional zip_bytes SHA-256."""
+    """Verify Ed25519 signature over signed_payload_b64 and optional zip/platform artifact SHA-256."""
     if not isinstance(manifest_doc, dict):
         raise ClientReleaseError("invalid_manifest_object")
     if str(manifest_doc.get("signature_alg") or "").lower() != "ed25519":
@@ -96,6 +108,17 @@ def verify_release_manifest(
         got_sha = hashlib.sha256(zip_bytes).hexdigest()
         if got_sha != exp_sha or len(zip_bytes) != exp_len:
             raise ClientReleaseError("zip_sha256_mismatch")
+
+    if artifact_key is not None and artifact_bytes is not None:
+        plats = payload.get("platforms") or {}
+        meta = plats.get(artifact_key) if isinstance(plats, dict) else None
+        if not isinstance(meta, dict):
+            raise ClientReleaseError(f"missing_signed_platform:{artifact_key}")
+        exp_sha = str(meta.get("sha256") or "")
+        exp_len = int(meta.get("bytes") or -1)
+        got_sha = hashlib.sha256(artifact_bytes).hexdigest()
+        if got_sha != exp_sha or len(artifact_bytes) != exp_len:
+            raise ClientReleaseError("artifact_sha256_mismatch")
     return payload
 
 
@@ -116,6 +139,8 @@ def update_channel(
     rollout_percent: int | None = None,
     halted: bool | None = None,
     rollback_to: str | None = None,
+    agent_migration_enabled: bool | None = None,
+    min_agent_version: str | None = None,
 ) -> dict[str, Any]:
     """Update a release channel config atomically after verifying target releases exist and verify."""
     ch = str(channel or "").strip().lower()
@@ -128,6 +153,8 @@ def update_channel(
         "rollout_percent": 100,
         "halted": False,
         "rollback_to": "",
+        "agent_migration_enabled": False,
+        "min_agent_version": "",
     })
     if version is not None:
         v = str(version).strip()
@@ -136,8 +163,7 @@ def update_channel(
         _load_verified_version(rel_dir, v, check_zip=True)
         cur["version"] = v
     if rollout_percent is not None:
-        pct = max(0, min(100, int(rollout_percent)))
-        cur["rollout_percent"] = pct
+        cur["rollout_percent"] = max(0, min(100, int(rollout_percent)))
     if halted is not None:
         cur["halted"] = bool(halted)
     if rollback_to is not None:
@@ -147,6 +173,10 @@ def update_channel(
                 raise ClientReleaseError("invalid_rollback_version")
             _load_verified_version(rel_dir, rb, check_zip=True)
         cur["rollback_to"] = rb
+    if agent_migration_enabled is not None:
+        cur["agent_migration_enabled"] = bool(agent_migration_enabled)
+    if min_agent_version is not None:
+        cur["min_agent_version"] = str(min_agent_version).strip()[:64]
     cur["updated_at"] = datetime.now(timezone.utc).isoformat()
     doc["channels"][ch] = cur
     _atomic_write_json(rel_dir / "channels.json", doc)
@@ -187,12 +217,18 @@ def _pick_target(
     pinned_version: str,
 ) -> tuple[str, dict[str, Any]]:
     pin = str(pinned_version or "").strip()
-    if pin:
-        return pin, {"channel": channel or "stable", "pinned_version": pin, "halted": False, "rollback_to": "", "rollout_percent": 100, "rollout_eligible": True}
-
     channels = load_channels(release_dir).get("channels") or {}
     ch_name = channel if channel in _CHANNELS else "stable"
     ch = dict(channels.get(ch_name) or channels.get("stable") or {})
+    mig_enabled = bool(ch.get("agent_migration_enabled", False))
+    min_agent_ver = str(ch.get("min_agent_version") or "")
+    if pin:
+        return pin, {
+            "channel": ch_name, "pinned_version": pin, "halted": False, "rollback_to": "",
+            "rollout_percent": 100, "rollout_eligible": True,
+            "agent_migration_enabled": mig_enabled, "min_agent_version": min_agent_ver,
+        }
+
     ver = str(ch.get("version") or "").strip()
     if not ver:
         raise FileNotFoundError("signed_client_release_unavailable")
@@ -203,14 +239,19 @@ def _pick_target(
 
     if halted:
         chosen = rollback_to or ver
-        return chosen, {"channel": ch_name, "pinned_version": "", "halted": True, "rollback_to": rollback_to, "rollout_percent": pct, "rollout_eligible": bool(rollback_to)}
+        return chosen, {
+            "channel": ch_name, "pinned_version": "", "halted": True, "rollback_to": rollback_to,
+            "rollout_percent": pct, "rollout_eligible": bool(rollback_to),
+            "agent_migration_enabled": False, "min_agent_version": min_agent_ver,
+        }
 
     eligible = pct >= 100 or _bucket_percent(device_id or user_id or "anon", ver) < pct
-    if not eligible and rollback_to:
-        chosen = rollback_to
-    else:
-        chosen = ver
-    return chosen, {"channel": ch_name, "pinned_version": "", "halted": False, "rollback_to": rollback_to, "rollout_percent": pct, "rollout_eligible": eligible}
+    chosen = rollback_to if (not eligible and rollback_to) else ver
+    return chosen, {
+        "channel": ch_name, "pinned_version": "", "halted": False, "rollback_to": rollback_to,
+        "rollout_percent": pct, "rollout_eligible": eligible,
+        "agent_migration_enabled": mig_enabled and eligible, "min_agent_version": min_agent_ver,
+    }
 
 
 def resolve_client_manifest(
@@ -221,22 +262,21 @@ def resolve_client_manifest(
     pinned_version: str = "",
     env: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return signed client manifest compatible with both legacy 149KB PS1 and Ed25519 agents."""
+    """Return signed client manifest compatible with PS1 and Go Agent/Bootstrap."""
     rel_dir = resolve_release_dir(env)
     if not rel_dir.is_dir():
         raise FileNotFoundError("signed_client_release_unavailable")
     target_ver, meta = _pick_target(
-        rel_dir,
-        user_id=user_id,
-        device_id=device_id,
-        channel=channel,
-        pinned_version=pinned_version,
+        rel_dir, user_id=user_id, device_id=device_id, channel=channel, pinned_version=pinned_version
     )
     try:
         doc, payload, _ = _load_verified_version(rel_dir, target_ver, check_zip=True, env=env)
     except ClientReleaseError as exc:
         raise FileNotFoundError("signed_client_release_unavailable") from exc
 
+    platforms = payload.get("platforms") if isinstance(payload.get("platforms"), dict) else {}
+    has_win_agent = isinstance(payload.get("agent_files"), dict) and "evolvmem-agent.exe" in payload["agent_files"]
+    mig_enabled = bool(meta.get("agent_migration_enabled")) and has_win_agent
     return {
         "schema_version": 1,
         "version": str(payload["version"]),
@@ -246,12 +286,19 @@ def resolve_client_manifest(
         "rollback_to": meta["rollback_to"],
         "rollout_percent": meta["rollout_percent"],
         "rollout_eligible": meta["rollout_eligible"],
+        "tls_url": _resolve_tls_url(env),
         "bundle_sha256": str(payload.get("bundle_sha256") or ""),
         "zip_sha256": str(payload.get("zip_sha256") or ""),
         "zip_bytes": int(payload.get("zip_bytes") or 0),
         "zip_path": "/client/windows.zip",
         "release_zip_path": f"/agent/releases/{payload['version']}/windows.zip",
         "files": payload["files"],
+        "agent_files": payload.get("agent_files") or {},
+        "platforms": platforms,
+        "agent_migration": {
+            "enabled": mig_enabled,
+            "min_version": meta.get("min_agent_version") or str(payload["version"]),
+        },
         "signature_alg": doc["signature_alg"],
         "public_key_id": doc["public_key_id"],
         "signed_payload_b64": doc["signed_payload_b64"],
@@ -268,7 +315,6 @@ def read_verified_release_zip(
     pinned_version: str = "",
     env: dict[str, Any] | None = None,
 ) -> tuple[str, bytes]:
-    """Read and Ed25519-verify the release zip bytes; never fall back to git worktree."""
     rel_dir = resolve_release_dir(env)
     if not rel_dir.is_dir():
         raise FileNotFoundError("signed_client_release_unavailable")
@@ -286,8 +332,36 @@ def read_verified_release_zip(
     return str(payload["version"]), zbytes
 
 
+def read_verified_platform_artifact(
+    version: str,
+    filename: str,
+    *,
+    env: dict[str, Any] | None = None,
+) -> tuple[str, str, bytes]:
+    """Read and Ed25519+SHA256 verify a cross-platform Go Agent archive (`agent-<os>-<arch>.(zip|tar.gz)`)."""
+    rel_dir = resolve_release_dir(env)
+    if not rel_dir.is_dir() or not _VERSION_RE.fullmatch(version):
+        raise FileNotFoundError("signed_client_release_unavailable")
+    m = _ARTIFACT_NAME_RE.fullmatch(filename)
+    if not m:
+        raise FileNotFoundError("signed_client_release_unavailable")
+    plat_key = f"{m.group(1)}-{m.group(2)}"
+    ctype = "application/zip" if m.group(3) == "zip" else "application/gzip"
+    ver_dir = rel_dir / "releases" / version
+    man_path = ver_dir / "release-manifest.json"
+    art_path = ver_dir / filename
+    if not man_path.is_file() or not art_path.is_file():
+        raise FileNotFoundError("signed_client_release_unavailable")
+    try:
+        doc = json.loads(man_path.read_text(encoding="utf-8"))
+        art_bytes = art_path.read_bytes()
+        payload = verify_release_manifest(doc, env=env, artifact_key=plat_key, artifact_bytes=art_bytes)
+    except (ClientReleaseError, ValueError, OSError) as exc:
+        raise FileNotFoundError("signed_client_release_unavailable") from exc
+    return str(payload["version"]), ctype, art_bytes
+
+
 def list_releases_snapshot(env: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return signed versions inventory and channel states for the Web control console."""
     rel_dir = resolve_release_dir(env)
     if not rel_dir.is_dir():
         return {"configured_dir": str(rel_dir), "available": False, "channels": {}, "versions": []}
@@ -298,13 +372,19 @@ def list_releases_snapshot(env: dict[str, Any] | None = None) -> dict[str, Any]:
         for entry in sorted(releases_root.iterdir(), reverse=True):
             if not entry.is_dir():
                 continue
-            item = {"version": entry.name, "signature_ok": False, "created_utc": "", "git_commit": "", "zip_bytes": 0}
+            item: dict[str, Any] = {
+                "version": entry.name, "signature_ok": False, "created_utc": "",
+                "git_commit": "", "zip_bytes": 0, "platforms": [],
+            }
             try:
                 _doc, payload, _ = _load_verified_version(rel_dir, entry.name, check_zip=True, env=env)
                 item["signature_ok"] = True
                 item["created_utc"] = str(payload.get("created_utc") or "")
                 item["git_commit"] = str(payload.get("git_commit") or "")
                 item["zip_bytes"] = int(payload.get("zip_bytes") or 0)
+                plats = payload.get("platforms")
+                if isinstance(plats, dict):
+                    item["platforms"] = sorted(plats.keys())
             except (FileNotFoundError, ClientReleaseError, ValueError, OSError):
                 item["signature_ok"] = False
             versions.append(item)

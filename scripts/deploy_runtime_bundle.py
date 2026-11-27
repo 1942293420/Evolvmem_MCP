@@ -209,6 +209,34 @@ def _parse_existing_dropin_settings(dropin_dir: Path) -> tuple[list[str], list[s
     return [f"Environment={envs[k]}" for k in env_order], unsets, exec_starts
 
 
+
+def ensure_client_watchdog_units(bundle_dir: Path, systemd_user_dir: Path = DEFAULT_SYSTEMD_USER_DIR) -> None:
+    """Install and enable the 5-minute client fleet watchdog timer for Feishu status alerts."""
+    sd = Path(systemd_user_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    py_bin = Path.home() / ".worktrees/evolvmem-evolution/.venv/bin/python"
+    rel_dir = Path.home() / ".local/share/evolvmem-client-releases"
+    ctrl_cfg = Path.home() / ".config/evolvmem-pg/control.json"
+    team_cfg = Path.home() / ".config/evolvmem-pg/unified-mcp.json"
+    svc = (
+        "[Unit]\nDescription=EvolvMem Client Fleet Watchdog\n\n"
+        "[Service]\nType=oneshot\n"
+        f"WorkingDirectory={bundle_dir}\n"
+        f"Environment=PYTHONPATH={bundle_dir}\n"
+        f"Environment=EVOLVMEM_CONSOLE_PG_CONFIG={ctrl_cfg}\n"
+        f"Environment=EVOLVMEM_CLIENT_RELEASES_DIR={rel_dir}\n"
+        f"Environment=EVOLVMEM_LAN_MCP_CONFIG={team_cfg}\n"
+        f"ExecStart={py_bin} -m evolvmem.client_alerts\n"
+    )
+    timer = (
+        "[Unit]\nDescription=Run EvolvMem Client Fleet Watchdog every 5 minutes\n\n"
+        "[Timer]\nOnBootSec=2min\nOnUnitActiveSec=5min\nUnit=evolvmem-client-watchdog.service\n\n"
+        "[Install]\nWantedBy=timers.target\n"
+    )
+    (sd / "evolvmem-client-watchdog.service").write_text(svc, encoding="utf-8")
+    (sd / "evolvmem-client-watchdog.timer").write_text(timer, encoding="utf-8")
+
+
 def activate_bundle(
     bundle_dir: Path,
     *,
@@ -235,6 +263,17 @@ def activate_bundle(
         ):
             rel_dir = Path.home() / ".local/share/evolvmem-client-releases"
             env_lines.append(f"Environment=EVOLVMEM_CLIENT_RELEASES_DIR={rel_dir}")
+        if svc == "evolvmem-lan-mcp":
+            tls_crt = Path.home() / ".config/evolvmem-lan-tls/evolvmem-lan-server.crt"
+            tls_key = Path.home() / ".config/evolvmem-lan-tls/evolvmem-lan-server.key"
+            if tls_crt.is_file() and tls_key.is_file():
+                for ek, ev in (
+                    ("EVOLVMEM_LAN_TLS_PORT", "9443"),
+                    ("EVOLVMEM_LAN_TLS_CERT", str(tls_crt)),
+                    ("EVOLVMEM_LAN_TLS_KEY", str(tls_key)),
+                ):
+                    if not any(line.startswith(f"Environment={ek}=") for line in env_lines):
+                        env_lines.append(f"Environment={ek}={ev}")
 
         for conf in sorted(dropin_dir.glob("*.conf")):
             if _RUNTIME_DROPIN_RE.match(conf.name):
@@ -264,7 +303,9 @@ def activate_bundle(
         cron_updated = _update_crontab_bundle(bundle_dir)
 
     if reload_systemd:
+        ensure_client_watchdog_units(bundle_dir, systemd_user_dir=systemd_user_dir)
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", "evolvmem-client-watchdog.timer"], check=True)
         if restart_services:
             for svc in services:
                 if svc in LONG_RUNNING_SERVICES:

@@ -7,6 +7,7 @@ from typing import Any
 
 from evolvmem.client_fleet import (
     ClientFleetError,
+    get_effective_policy,
     get_fleet_snapshot,
     set_device_override,
     upsert_policy,
@@ -55,31 +56,61 @@ def _registered_credentials(env: dict[str, Any] | None = None) -> list[dict[str,
     return out
 
 
+def _mask_policy_secrets(pol: dict[str, Any]) -> dict[str, Any]:
+    feats = dict(pol.get("features") or {})
+    raw_hook = str(feats.pop("feishu_alert_webhook_url", "") or "").strip()
+    feats["feishu_alert_webhook_configured"] = bool(raw_hook)
+    if raw_hook:
+        feats["feishu_alert_webhook_masked"] = (raw_hook[:28] + "...") if len(raw_hook) > 32 else "***"
+    else:
+        feats["feishu_alert_webhook_masked"] = ""
+    out = dict(pol)
+    out["features"] = feats
+    return out
+
+
 def get_client_fleet(console: Any, session: Any, *, env: dict[str, Any] | None = None) -> dict[str, Any]:
     _actor, store = _require_admin_store(console, session)
     rel_snap = list_releases_snapshot(env)
     creds = _registered_credentials(env)
     snap = get_fleet_snapshot(store, release_snapshot=rel_snap, registered_credentials=creds)
+    snap["policies"] = [_mask_policy_secrets(p) for p in snap.get("policies") or []]
     return {"ok": True, **snap}
 
 
 def post_client_fleet_policy(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     actor, store = _require_admin_store(console, session)
+    scope_type = str(params.get("scope_type") or "")
+    scope_id = "*" if scope_type.strip().lower() == "global" else str(params.get("scope_id") or "")
+    features = dict(params.get("features") or {}) if isinstance(params.get("features"), dict) else {}
+    if "feishu_alert_webhook_url" in features:
+        new_hook = str(features.get("feishu_alert_webhook_url") or "").strip()
+        if not new_hook or new_hook.endswith("...") or new_hook == "***":
+            existing = get_effective_policy(
+                store,
+                user_id=scope_id if scope_type == "user" else "",
+                device_id=scope_id if scope_type == "device" else "",
+            )
+            old_hook = str((existing.get("features") or {}).get("feishu_alert_webhook_url") or "")
+            if old_hook:
+                features["feishu_alert_webhook_url"] = old_hook
+            else:
+                features.pop("feishu_alert_webhook_url", None)
     try:
         saved = upsert_policy(
             store,
-            scope_type=str(params.get("scope_type") or ""),
-            scope_id=str(params.get("scope_id") or ""),
+            scope_type=scope_type,
+            scope_id=scope_id,
             excluded_session_ids=params.get("excluded_session_ids"),
             excluded_workspaces=params.get("excluded_workspaces"),
             excluded_projects=params.get("excluded_projects"),
             collectors=params.get("collectors"),
-            features=params.get("features"),
+            features=features,
             actor_id=str(actor.get("id") or ""),
         )
     except ClientFleetError as exc:
         raise V2ApiError(str(exc), 400) from None
-    return {"ok": True, "policy": saved}
+    return {"ok": True, "policy": _mask_policy_secrets(saved)}
 
 
 def post_client_fleet_device(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
@@ -114,6 +145,8 @@ def post_client_fleet_channel(
             rollout_percent=int(params["rollout_percent"]) if "rollout_percent" in params and params["rollout_percent"] is not None else None,
             halted=bool(params["halted"]) if "halted" in params and params["halted"] is not None else None,
             rollback_to=str(params["rollback_to"]) if "rollback_to" in params and params["rollback_to"] is not None else None,
+            agent_migration_enabled=bool(params["agent_migration_enabled"]) if "agent_migration_enabled" in params and params["agent_migration_enabled"] is not None else None,
+            min_agent_version=str(params["min_agent_version"]) if "min_agent_version" in params and params["min_agent_version"] is not None else None,
         )
     except (ClientReleaseError, FileNotFoundError, ValueError, TypeError) as exc:
         raise V2ApiError(str(exc) or "invalid_channel_update", 400) from None
