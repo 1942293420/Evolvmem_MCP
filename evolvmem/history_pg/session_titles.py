@@ -51,6 +51,17 @@ def _parse_iso_dt(value: Any) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def _meta_value(row: Any) -> str:
+    """Read the single ``value`` column from a tuple row or a psycopg ``dict_row``."""
+    if not row:
+        return ''
+    if isinstance(row, Mapping):
+        val = row.get('value')
+    else:
+        val = row[0]
+    return '' if val is None else str(val)
+
+
 def load_client_session_title(conn: Any, session_id: str) -> str:
     """Return the persisted client session title for ``session_id`` if present."""
     sid = str(session_id or '').strip()
@@ -60,9 +71,9 @@ def load_client_session_title(conn: Any, session_id: str) -> str:
         'SELECT value FROM em_history.candidate_meta WHERE key = %s',
         (f'{CLIENT_TITLE_META_PREFIX}{sid}',),
     ).fetchone()
-    if not row or not row[0]:
+    raw_val = _meta_value(row)
+    if not raw_val:
         return ''
-    raw_val = row[0] if not isinstance(row, Mapping) else row['value']
     try:
         parsed = json.loads(str(raw_val))
     except (ValueError, TypeError):
@@ -93,8 +104,8 @@ def save_client_session_title(
         (meta_key,),
     ).fetchone()
     incoming_dt = _parse_iso_dt(updated_at)
-    if existing_row and existing_row[0]:
-        raw_val = existing_row[0] if not isinstance(existing_row, Mapping) else existing_row['value']
+    raw_val = _meta_value(existing_row)
+    if raw_val:
         try:
             existing_data = json.loads(str(raw_val))
         except (ValueError, TypeError):
