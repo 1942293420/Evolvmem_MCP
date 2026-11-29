@@ -267,3 +267,75 @@ def test_feishu_alerts_dedup_and_sec5_policy_masking(tmp_path: Path, pg_v9):
     record_heartbeat(store, user_id="xuan", principal_id="px", device_id="dev-x", payload={"version": "2.0.0", "hooks_status": "ok", "pending_failed_versions": 0})
     r3 = evaluate_fleet_alerts(store, release_snapshot={}, registered_credentials=[], state_path=state_file, now=now + timedelta(minutes=6), sender=lambda u, m: sent.append((u, m["content"]["text"])))
     assert r3["sent"] == 1 and "恢复正常" in sent[-1][1]
+
+
+def test_feishu_dm_alerts_sustained_threshold_and_recovery(pg_v9, tmp_path: Path) -> None:
+    _env, store = pg_v9
+    upsert_policy(
+        store,
+        scope_type="global",
+        scope_id="*",
+        features={
+            "feishu_alerts_enabled": True,
+            "feishu_alert_mode": "dm",
+            "feishu_alert_open_id": "ou_test_owner",
+            "feishu_alert_min_unhealthy_seconds": 1800,
+            "feishu_alert_cooldown_seconds": 7200,
+        }
+    )
+    real_now = datetime.now(timezone.utc)
+    t0 = real_now - timedelta(minutes=45)
+    record_heartbeat(
+        store,
+        user_id="jiangli",
+        principal_id="pj",
+        device_id="dev-dm-1",
+        payload={"version": "2.0.3", "hooks_status": "ok", "pending_failed_versions": 2},
+    )
+    dms: list[tuple[str, str]] = []
+    state_file = tmp_path / "dm-alert-state.json"
+
+    # t0: first observation of error -> starts timer, does not alert yet
+    r0 = evaluate_fleet_alerts(
+        store, release_snapshot={}, registered_credentials=[], state_path=state_file,
+        now=t0, dm_sender=lambda oid, txt: dms.append((oid, txt)),
+    )
+    assert r0["sent"] == 0 and r0["mode"] == "dm"
+
+    # t0 + 15 min: still < 30 min -> no alert
+    r15 = evaluate_fleet_alerts(
+        store, release_snapshot={}, registered_credentials=[], state_path=state_file,
+        now=t0 + timedelta(minutes=15), dm_sender=lambda oid, txt: dms.append((oid, txt)),
+    )
+    assert r15["sent"] == 0
+
+    # t0 + 31 min: sustained >= 30 min -> sends DM to ou_test_owner
+    r31 = evaluate_fleet_alerts(
+        store, release_snapshot={}, registered_credentials=[], state_path=state_file,
+        now=t0 + timedelta(minutes=31), dm_sender=lambda oid, txt: dms.append((oid, txt)),
+    )
+    assert r31["sent"] == 1
+    assert dms[-1][0] == "ou_test_owner"
+    assert "异常告警" in dms[-1][1] and "持续异常：31 分钟" in dms[-1][1]
+
+    # t0 + 40 min: still within 2h cooldown -> no duplicate DM
+    r40 = evaluate_fleet_alerts(
+        store, release_snapshot={}, registered_credentials=[], state_path=state_file,
+        now=t0 + timedelta(minutes=40), dm_sender=lambda oid, txt: dms.append((oid, txt)),
+    )
+    assert r40["sent"] == 0
+
+    # real_now + 1s: fresh healthy heartbeat -> sends recovery DM
+    record_heartbeat(
+        store,
+        user_id="jiangli",
+        principal_id="pj",
+        device_id="dev-dm-1",
+        payload={"version": "2.0.3", "hooks_status": "ok", "pending_failed_versions": 0},
+    )
+    r45 = evaluate_fleet_alerts(
+        store, release_snapshot={}, registered_credentials=[], state_path=state_file,
+        now=datetime.now(timezone.utc) + timedelta(seconds=1), dm_sender=lambda oid, txt: dms.append((oid, txt)),
+    )
+    assert r45["sent"] == 1
+    assert dms[-1][0] == "ou_test_owner" and "恢复正常" in dms[-1][1]
