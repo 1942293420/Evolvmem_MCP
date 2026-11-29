@@ -379,7 +379,7 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 					st.InFlightOffset = 0
 					continue
 				}
-			} else if strings.Contains(errMsg, "upload_metadata_conflict") && offset == 0 && baseBytes == 0 && fbProjIdx < len(fbProjects) {
+			} else if strings.Contains(errMsg, "upload_metadata_conflict") && offset == baseBytes && fbProjIdx < len(fbProjects) {
 				activeProject = fbProjects[fbProjIdx]
 				fbProjIdx++
 				continue

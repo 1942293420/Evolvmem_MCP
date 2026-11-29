@@ -517,3 +517,85 @@ func TestUploadMetadataConflictReconcilesHistoricalProject(t *testing.T) {
 		t.Fatalf("expected fallback from automation_control to empty project, got %v", seenProjects)
 	}
 }
+
+func TestUploadMetadataConflictWithBaseBytes(t *testing.T) {
+	clientHome := t.TempDir()
+	codexRoot := t.TempDir()
+	sessDir := filepath.Join(codexRoot, "sessions", "2026", "11")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sid := "01a1afd3-base-conflict-000000000001"
+	ws := filepath.Join(t.TempDir(), "integrated")
+	prefix := `{"type":"session_meta","payload":{"id":"` + sid + `","cwd":` + func() string { b, _ := json.Marshal(ws); return string(b) }() + `}}` + "\n" + strings.Repeat("a", 50000)
+	full := prefix + strings.Repeat("b", 50000)
+	sessPath := filepath.Join(sessDir, "rollout-"+sid+".jsonl")
+	if err := os.WriteFile(sessPath, []byte(full), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pSum := sha256.Sum256([]byte(prefix))
+	pSHA := hex.EncodeToString(pSum[:])
+	seed := SessionState{
+		Version:               1,
+		SessionID:             sid,
+		TranscriptPath:        sessPath,
+		AnchorConfirmedSHA256: pSHA,
+		AnchorConfirmedBytes:  int64(len(prefix)),
+		SourceOrder:           minUnixMilliOrder + 10,
+		MaxSourceOrder:        minUnixMilliOrder + 10,
+	}
+	if err := config.WriteJSONAtomic(SessionStatePath(clientHome, sid), &seed); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenProjects []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		args := rpc.Params.Arguments
+		var res map[string]any
+		isErr := false
+		if rpc.Params.Name == "session_archive_upload" {
+			proj, _ := args["project"].(string)
+			seenProjects = append(seenProjects, proj)
+			if proj == "automation_control" {
+				res = map[string]any{"authenticated_user": "user-1", "error": "upload_metadata_conflict"}
+				isErr = true
+			} else {
+				res = map[string]any{"authenticated_user": "user-1", "status": "archived", "next_offset": args["total_bytes"]}
+			}
+		} else {
+			res = map[string]any{"authenticated_user": "user-1", "ok": true}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"isError": isErr, "content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		URL:          srv.URL,
+		ExpectedUser: "user-1",
+		DeviceID:     "dev-1",
+		CodexRoot:    codexRoot,
+		Projects:     map[string]string{ws: "automation_control"},
+	}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{Collectors: []string{"codex"}}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	sum := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum.Uploaded != 1 || sum.PendingFailed != 0 {
+		t.Fatalf("expected reconciled archive with baseBytes>0, got %+v (seenProjects=%v)", sum, seenProjects)
+	}
+	if len(seenProjects) != 2 || seenProjects[0] != "automation_control" || seenProjects[1] != "" {
+		t.Fatalf("expected fallback from automation_control to empty project, got %v", seenProjects)
+	}
+}
