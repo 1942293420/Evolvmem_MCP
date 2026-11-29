@@ -172,6 +172,28 @@ func loadOrInitState(clientHome string, s SourceSession) *SessionState {
 	return &st
 }
 
+func collectFallbackProjects(clientHome, sessionID, activeProject string) []string {
+	seen := map[string]bool{activeProject: true}
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	var prior SessionState
+	if err := config.ReadJSONFile(SessionStatePath(clientHome, sessionID), &prior); err == nil && prior.Project != "" {
+		add(prior.Project)
+	}
+	var legacy SessionState
+	if err := config.ReadJSONFile(LegacySessionStatePath(clientHome, sessionID), &legacy); err == nil && legacy.Project != "" {
+		add(legacy.Project)
+	}
+	add("")
+	return out
+}
+
 func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, client *mcp.Client, s SourceSession) (bool, error) {
 	lockDir := filepath.Join(clientHome, "locks")
 	unlock, err := platform.AcquireFileLock(lockDir, "session-"+s.SessionID)
@@ -273,6 +295,9 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 	buf := make([]byte, ChunkBytes)
 	resetOffsetOnce := false
 	omitEvm3 := false
+	activeProject := s.Project
+	fbProjects := collectFallbackProjects(clientHome, s.SessionID, activeProject)
+	fbProjIdx := 0
 
 	for offset < totalBytes && chunksSent < maxChunks {
 		if ctx.Err() != nil {
@@ -293,10 +318,13 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 		}
 		chunk := buf[:n]
 		reqID := fmt.Sprintf("go-%s-%d-%d-%d", s.SessionID[:minInt(8, len(s.SessionID))], st.SourceOrder, offset, n)
+		if fbProjIdx > 0 {
+			reqID = fmt.Sprintf("%s-p%d", reqID, fbProjIdx)
+		}
 		args := map[string]any{
 			"device_id":      cfg.DeviceID,
 			"session_id":     s.SessionID,
-			"project":        s.Project,
+			"project":        activeProject,
 			"sha256":         fullSHA,
 			"total_bytes":    totalBytes,
 			"offset":         offset,
@@ -351,6 +379,10 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 					st.InFlightOffset = 0
 					continue
 				}
+			} else if strings.Contains(errMsg, "upload_metadata_conflict") && offset == 0 && baseBytes == 0 && fbProjIdx < len(fbProjects) {
+				activeProject = fbProjects[fbProjIdx]
+				fbProjIdx++
+				continue
 			}
 			if err != nil {
 				st.AnchorError = err.Error()

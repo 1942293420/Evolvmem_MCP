@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -55,5 +57,33 @@ func TestExclusionsAndPolicyFeatures(t *testing.T) {
 	outWin := time.Date(2026, 11, 28, 22, 0, 0, 0, time.Local)
 	if !WithinUploadWindow(loaded, inWin) || WithinUploadWindow(loaded, outWin) {
 		t.Fatal("upload window check failed")
+	}
+}
+
+func TestResolveProjectFromAnchor(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "wb-俄罗斯API")
+	childDir := filepath.Join(projDir, "sub", "deep")
+	if err := os.MkdirAll(childDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, ".evolvmem.json"), []byte(`{"project":"wb-俄罗斯API"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Projects: map[string]string{}}
+	if got := cfg.ResolveProject(childDir); got != "wb-俄罗斯API" {
+		t.Fatalf("ResolveProject=%q want %q", got, "wb-俄罗斯API")
+	}
+
+	// Reject unsafe project names containing path traversal or slashes.
+	badDir := filepath.Join(root, "bad")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, ".evolvmem.json"), []byte(`{"project":"../escape"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.ResolveProject(badDir); got != "" {
+		t.Fatalf("expected empty project for invalid anchor, got %q", got)
 	}
 }

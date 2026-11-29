@@ -15,32 +15,32 @@ import (
 const ClientKind = "go-agent"
 
 type Config struct {
-	Version                    int               `json:"version"`
-	URL                        string            `json:"url"`
-	TLSURL                     string            `json:"tls_url,omitempty"`
-	ExpectedUser               string            `json:"expected_user"`
-	DeviceID                   string            `json:"device_id"`
-	Projects                   map[string]string `json:"projects"`
-	StrictInjection            bool              `json:"strict_injection"`
-	DecoderPython              string            `json:"decoder_python,omitempty"`
-	PitfallPython              string            `json:"pitfall_python,omitempty"`
-	CodexRoot                  string            `json:"codex_root,omitempty"`
-	DSHRoot                    string            `json:"dsh_root,omitempty"`
-	KimiRoot                   string            `json:"kimi_root,omitempty"`
-	CaptureSinceUTC            string            `json:"capture_since_utc,omitempty"`
-	UploadChunksPerSession     int               `json:"upload_chunks_per_session,omitempty"`
-	UploadRPCTimeoutSeconds    int               `json:"upload_rpc_timeout_seconds,omitempty"`
-	ArchiveExtractEnabled      *bool             `json:"archive_extract_enabled,omitempty"`
-	ReleaseChannel             string            `json:"release_channel,omitempty"`
-	AutoUpdate                 *bool             `json:"auto_update,omitempty"`
-	AutoUpdateIntervalSeconds  int               `json:"auto_update_interval_seconds,omitempty"`
-	HeartbeatIntervalSeconds   int               `json:"heartbeat_interval_seconds,omitempty"`
-	ExcludedSessionIDs         []string          `json:"excluded_session_ids,omitempty"`
-	ExcludedWorkspaces         []string          `json:"excluded_workspaces,omitempty"`
-	ExcludedProjects           []string          `json:"excluded_projects,omitempty"`
-	TokenEnvVar                string            `json:"token_env_var,omitempty"`
-	TokenFile                  string            `json:"token_file,omitempty"`
-	PreferHTTPS                *bool             `json:"prefer_https,omitempty"`
+	Version                   int               `json:"version"`
+	URL                       string            `json:"url"`
+	TLSURL                    string            `json:"tls_url,omitempty"`
+	ExpectedUser              string            `json:"expected_user"`
+	DeviceID                  string            `json:"device_id"`
+	Projects                  map[string]string `json:"projects"`
+	StrictInjection           bool              `json:"strict_injection"`
+	DecoderPython             string            `json:"decoder_python,omitempty"`
+	PitfallPython             string            `json:"pitfall_python,omitempty"`
+	CodexRoot                 string            `json:"codex_root,omitempty"`
+	DSHRoot                   string            `json:"dsh_root,omitempty"`
+	KimiRoot                  string            `json:"kimi_root,omitempty"`
+	CaptureSinceUTC           string            `json:"capture_since_utc,omitempty"`
+	UploadChunksPerSession    int               `json:"upload_chunks_per_session,omitempty"`
+	UploadRPCTimeoutSeconds   int               `json:"upload_rpc_timeout_seconds,omitempty"`
+	ArchiveExtractEnabled     *bool             `json:"archive_extract_enabled,omitempty"`
+	ReleaseChannel            string            `json:"release_channel,omitempty"`
+	AutoUpdate                *bool             `json:"auto_update,omitempty"`
+	AutoUpdateIntervalSeconds int               `json:"auto_update_interval_seconds,omitempty"`
+	HeartbeatIntervalSeconds  int               `json:"heartbeat_interval_seconds,omitempty"`
+	ExcludedSessionIDs        []string          `json:"excluded_session_ids,omitempty"`
+	ExcludedWorkspaces        []string          `json:"excluded_workspaces,omitempty"`
+	ExcludedProjects          []string          `json:"excluded_projects,omitempty"`
+	TokenEnvVar               string            `json:"token_env_var,omitempty"`
+	TokenFile                 string            `json:"token_file,omitempty"`
+	PreferHTTPS               *bool             `json:"prefer_https,omitempty"`
 }
 
 // ClientHome returns the per-user agent data directory (matching PS1 %LOCALAPPDATA%\EvolvMem\Codex).
@@ -183,10 +183,50 @@ func NormalizePath(p string) string {
 	return s
 }
 
-// ResolveProject returns the longest-prefix project binding from Config.Projects.
+// ResolveProjectFromAnchor walks up parent directories looking for .evolvmem.json project bindings,
+// matching legacy PS1 Resolve-ProjectFromAnchor behavior.
+func ResolveProjectFromAnchor(workspace string) string {
+	cur := NormalizePath(workspace)
+	if cur == "" {
+		return ""
+	}
+	home, _ := os.UserHomeDir()
+	homeNorm := NormalizePath(home)
+	for depth := 0; depth < 10 && cur != ""; depth++ {
+		if homeNorm != "" && strings.EqualFold(cur, homeNorm) {
+			break
+		}
+		anchor := filepath.Join(cur, ".evolvmem.json")
+		if fi, err := os.Stat(anchor); err == nil && !fi.IsDir() && fi.Size() > 0 && fi.Size() <= 16384 {
+			var doc struct {
+				Project string `json:"project"`
+			}
+			if err := ReadJSONFile(anchor, &doc); err == nil {
+				proj := strings.TrimSpace(doc.Project)
+				if proj != "" && len(proj) <= 128 && !strings.ContainsAny(proj, `/\`) && !strings.Contains(proj, "..") {
+					return proj
+				}
+			}
+		}
+		parent := NormalizePath(filepath.Dir(cur))
+		if parent == "" || strings.EqualFold(parent, cur) {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
+// ResolveProject resolves .evolvmem.json anchors first, then longest-prefix bindings from Config.Projects.
 func (c *Config) ResolveProject(workspace string) string {
 	ws := NormalizePath(workspace)
-	if ws == "" || len(c.Projects) == 0 {
+	if ws == "" {
+		return ""
+	}
+	if anchored := ResolveProjectFromAnchor(ws); anchored != "" {
+		return anchored
+	}
+	if len(c.Projects) == 0 {
 		return ""
 	}
 	wsLow := strings.ToLower(strings.ReplaceAll(ws, `\`, `/`))
