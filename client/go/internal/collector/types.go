@@ -27,6 +27,8 @@ type SessionState struct {
 	CurrentSHA256         string `json:"current_sha256"`
 	AnchorConfirmedSHA256 string `json:"anchor_confirmed_sha256"`
 	AnchorConfirmedBytes  int64  `json:"anchor_confirmed_bytes,omitempty"`
+	InFlightSHA256        string `json:"in_flight_sha256,omitempty"`
+	InFlightOffset        int64  `json:"in_flight_offset,omitempty"`
 	AnchorError           string `json:"anchor_error,omitempty"`
 	LastSeenUTC           string `json:"last_seen_utc"`
 }

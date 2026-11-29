@@ -18,12 +18,19 @@ import (
 )
 
 const (
-	ChunkBytes         = 262144
-	LargeFileThreshold = 50 * 1024 * 1024 // 50 MB
+	ChunkBytes               = 262144
+	LargeFileThreshold       = 50 * 1024 * 1024 // 50 MB
+	minUnixMilliOrder  int64 = 1_000_000_000_000
 )
 
 func SessionStatePath(clientHome, sessionID string) string {
 	return filepath.Join(clientHome, "sessions", sessionID+".json")
+}
+
+// LegacySessionStatePath matches legacy PS1 Get-SessionPath (<sha256(session_id)>.json).
+func LegacySessionStatePath(clientHome, sessionID string) string {
+	sum := sha256.Sum256([]byte(sessionID))
+	return filepath.Join(clientHome, "sessions", hex.EncodeToString(sum[:])+".json")
 }
 
 func PauseFlagPath(clientHome string) string {
@@ -105,6 +112,17 @@ func SyncAll(ctx context.Context, clientHome string, cfg *config.Config, pol *co
 	return summary
 }
 
+func nextMonotonicOrder(currentMax int64) int64 {
+	next := time.Now().UnixMilli()
+	if next < minUnixMilliOrder {
+		next = minUnixMilliOrder
+	}
+	if currentMax >= next {
+		next = currentMax + 1
+	}
+	return next
+}
+
 func loadOrInitState(clientHome string, s SourceSession) *SessionState {
 	var st SessionState
 	if err := config.ReadJSONFile(SessionStatePath(clientHome, s.SessionID), &st); err != nil {
@@ -113,6 +131,36 @@ func loadOrInitState(clientHome string, s SourceSession) *SessionState {
 			SessionID: s.SessionID,
 		}
 	}
+	var legacy SessionState
+	if err := config.ReadJSONFile(LegacySessionStatePath(clientHome, s.SessionID), &legacy); err == nil {
+		legacyOrder := legacy.MaxSourceOrder
+		if legacy.SourceOrder > legacyOrder {
+			legacyOrder = legacy.SourceOrder
+		}
+		// Recover from Go 2.0.0 mistakenly confirming a partial upload on server "stale" reply.
+		if legacyOrder >= minUnixMilliOrder && st.SourceOrder > 0 && st.SourceOrder < minUnixMilliOrder &&
+			st.AnchorConfirmedSHA256 != "" && !strings.EqualFold(st.AnchorConfirmedSHA256, legacy.AnchorConfirmedSHA256) {
+			st.AnchorConfirmedSHA256 = legacy.AnchorConfirmedSHA256
+			st.AnchorConfirmedBytes = 0
+			st.SourceFileBytes = 0
+			st.SourceLastWriteUTC = ""
+			st.InFlightSHA256 = ""
+			st.InFlightOffset = 0
+			st.AnchorError = ""
+		}
+		if legacyOrder > st.MaxSourceOrder {
+			st.MaxSourceOrder = legacyOrder
+		}
+		if st.AnchorConfirmedSHA256 == "" && legacy.AnchorConfirmedSHA256 != "" {
+			st.AnchorConfirmedSHA256 = legacy.AnchorConfirmedSHA256
+			if st.AnchorConfirmedBytes == 0 && legacy.SourceBytes > 0 &&
+				strings.EqualFold(legacy.CurrentSHA256, legacy.AnchorConfirmedSHA256) {
+				st.AnchorConfirmedBytes = legacy.SourceBytes
+			}
+			st.AnchorError = ""
+		}
+	}
+
 	st.Version = 1
 	st.SessionID = s.SessionID
 	st.Tool = s.Tool
@@ -139,7 +187,13 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 	}
 	modUTC := fi.ModTime().UTC().Format(time.RFC3339Nano)
 	if st.SourceFileBytes == fi.Size() && st.SourceLastWriteUTC == modUTC &&
-		st.CurrentSHA256 != "" && st.AnchorConfirmedSHA256 == st.CurrentSHA256 {
+		st.CurrentSHA256 != "" && strings.EqualFold(st.AnchorConfirmedSHA256, st.CurrentSHA256) {
+		if st.AnchorError != "" || st.InFlightSHA256 != "" || st.InFlightOffset != 0 {
+			st.AnchorError = ""
+			st.InFlightSHA256 = ""
+			st.InFlightOffset = 0
+			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
+		}
 		return false, nil
 	}
 
@@ -150,10 +204,13 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 	if totalBytes == 0 {
 		return false, nil
 	}
-	if st.AnchorConfirmedSHA256 == fullSHA && st.AnchorConfirmedBytes == totalBytes {
+	if strings.EqualFold(st.AnchorConfirmedSHA256, fullSHA) && st.AnchorConfirmedBytes == totalBytes {
 		st.SourceFileBytes = fi.Size()
 		st.SourceLastWriteUTC = modUTC
 		st.CurrentSHA256 = fullSHA
+		st.AnchorError = ""
+		st.InFlightSHA256 = ""
+		st.InFlightOffset = 0
 		_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 		return false, nil
 	}
@@ -168,20 +225,34 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 		}
 	} else if st.AnchorConfirmedSHA256 != "" && st.AnchorConfirmedBytes == 0 {
 		// Migrated from PS1 where anchor_confirmed_bytes wasn't stored: check if current_sha256 already matches fullSHA.
-		if st.AnchorConfirmedSHA256 == fullSHA {
+		if strings.EqualFold(st.AnchorConfirmedSHA256, fullSHA) {
 			st.AnchorConfirmedBytes = totalBytes
 			st.SourceBytes = totalBytes
 			st.SourceFileBytes = fi.Size()
 			st.SourceLastWriteUTC = modUTC
+			st.CurrentSHA256 = fullSHA
+			st.AnchorError = ""
+			st.InFlightSHA256 = ""
+			st.InFlightOffset = 0
 			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 			return false, nil
 		}
 	}
 
-	st.MaxSourceOrder++
-	st.SourceOrder = st.MaxSourceOrder
-	st.CurrentSHA256 = fullSHA
-	st.SourceBytes = totalBytes
+	needNewOrder := !strings.EqualFold(st.CurrentSHA256, fullSHA) ||
+		st.SourceOrder < minUnixMilliOrder ||
+		st.SourceOrder < st.MaxSourceOrder
+	if needNewOrder {
+		nextOrder := nextMonotonicOrder(st.MaxSourceOrder)
+		st.MaxSourceOrder = nextOrder
+		st.SourceOrder = nextOrder
+		st.CurrentSHA256 = fullSHA
+		st.SourceBytes = totalBytes
+		st.InFlightSHA256 = ""
+		st.InFlightOffset = 0
+	} else {
+		st.SourceBytes = totalBytes
+	}
 	_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 
 	f, err := os.Open(s.TranscriptPath)
@@ -191,15 +262,23 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 	defer f.Close()
 
 	offset := baseBytes
+	if strings.EqualFold(st.InFlightSHA256, fullSHA) && st.InFlightOffset > offset && st.InFlightOffset < totalBytes {
+		offset = st.InFlightOffset
+	}
 	chunksSent := 0
 	maxChunks := cfg.UploadChunksPerSession
 	if maxChunks <= 0 {
 		maxChunks = 256
 	}
 	buf := make([]byte, ChunkBytes)
+	resetOffsetOnce := false
+	omitEvm3 := false
 
 	for offset < totalBytes && chunksSent < maxChunks {
 		if ctx.Err() != nil {
+			if st.InFlightOffset > 0 {
+				_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
+			}
 			return false, ctx.Err()
 		}
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
@@ -227,32 +306,52 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 			"source_order":   st.SourceOrder,
 			"current_sha256": fullSHA,
 			"source_format":  s.SourceFormat,
-			"archive_format": "evm3",
-			"base_sha256":    baseSHA,
-			"base_bytes":     baseBytes,
+		}
+		if !omitEvm3 {
+			args["archive_format"] = "evm3"
+			args["base_sha256"] = baseSHA
+			args["base_bytes"] = baseBytes
 		}
 		resp, err := client.CallTool(ctx, "session_archive_upload", args, reqID, 0)
 		if err != nil {
-			var re *mcp.RPCError
-			if strings.Contains(err.Error(), "archive_format_not_enabled") || strings.Contains(err.Error(), "invalid_archive_base") {
+			errMsg := err.Error()
+			if strings.Contains(errMsg, "archive_format_not_enabled") ||
+				strings.Contains(errMsg, "invalid_archive_base") ||
+				strings.Contains(errMsg, "archive_base_unavailable") {
 				// Clean fallback without evm3 delta when server disallows base or base missing.
 				delete(args, "archive_format")
 				delete(args, "base_sha256")
 				delete(args, "base_bytes")
+				if strings.Contains(errMsg, "archive_format_not_enabled") {
+					omitEvm3 = true
+				}
 				if baseBytes > 0 {
 					baseSHA = ""
 					baseBytes = 0
 					offset = 0
+					st.InFlightSHA256 = ""
+					st.InFlightOffset = 0
 					continue
 				}
+				omitEvm3 = true
 				resp, err = client.CallTool(ctx, "session_archive_upload", args, reqID+"r", 0)
-			} else if strings.Contains(err.Error(), "invalid_chunk") && baseBytes > 0 {
-				baseSHA = ""
-				baseBytes = 0
-				offset = 0
-				continue
+			} else if strings.Contains(errMsg, "invalid_chunk") {
+				if baseBytes > 0 {
+					baseSHA = ""
+					baseBytes = 0
+					offset = 0
+					st.InFlightSHA256 = ""
+					st.InFlightOffset = 0
+					continue
+				}
+				if offset > 0 && !resetOffsetOnce {
+					resetOffsetOnce = true
+					offset = 0
+					st.InFlightSHA256 = ""
+					st.InFlightOffset = 0
+					continue
+				}
 			}
-			_ = re
 			if err != nil {
 				st.AnchorError = err.Error()
 				_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
@@ -263,23 +362,55 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 		chunksSent++
 		status, _ := resp["status"].(string)
 		switch status {
-		case "archived", "stale":
+		case "archived":
 			st.AnchorConfirmedSHA256 = fullSHA
 			st.AnchorConfirmedBytes = totalBytes
 			st.SourceFileBytes = fi.Size()
 			st.SourceLastWriteUTC = modUTC
 			st.AnchorError = ""
+			st.InFlightSHA256 = ""
+			st.InFlightOffset = 0
 			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 			return true, nil
+		case "stale":
+			archID, hasArch := asInt64(resp["archive_id"])
+			if hasArch && archID > 0 && offset+int64(n) >= totalBytes {
+				st.AnchorConfirmedSHA256 = fullSHA
+				st.AnchorConfirmedBytes = totalBytes
+				st.SourceFileBytes = fi.Size()
+				st.SourceLastWriteUTC = modUTC
+				st.AnchorError = ""
+				st.InFlightSHA256 = ""
+				st.InFlightOffset = 0
+				_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
+				return true, nil
+			}
+			st.MaxSourceOrder = nextMonotonicOrder(st.MaxSourceOrder)
+			st.InFlightSHA256 = ""
+			st.InFlightOffset = 0
+			st.AnchorError = "stale_upload_not_archived"
+			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
+			return false, fmt.Errorf("stale_upload_not_archived")
 		case "receiving":
-			if nextOff, ok := asInt64(resp["next_offset"]); ok && nextOff > offset {
+			if nextOff, ok := asInt64(resp["next_offset"]); ok && nextOff > offset && nextOff <= totalBytes {
 				offset = nextOff
 			} else {
 				offset += int64(n)
 			}
+			st.InFlightSHA256 = fullSHA
+			st.InFlightOffset = offset
 		default:
 			offset += int64(n)
+			st.InFlightSHA256 = fullSHA
+			st.InFlightOffset = offset
 		}
+	}
+
+	if offset > 0 && offset < totalBytes {
+		st.InFlightSHA256 = fullSHA
+		st.InFlightOffset = offset
+		st.AnchorError = ""
+		_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 	}
 	return false, nil
 }

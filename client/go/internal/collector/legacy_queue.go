@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"evolvmem/agent/internal/config"
 	"evolvmem/agent/internal/mcp"
@@ -31,6 +32,28 @@ func DrainLegacyQueue(ctx context.Context, clientHome string, cfg *config.Config
 	entries, err := os.ReadDir(qDir)
 	if err != nil {
 		return 0
+	}
+	hasJSON := make(map[string]bool)
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".json") {
+			hasJSON[strings.TrimSuffix(ent.Name(), ".json")] = true
+		}
+	}
+	now := time.Now()
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		info, ierr := ent.Info()
+		if ierr != nil {
+			continue
+		}
+		if strings.HasSuffix(name, ".tmp") && now.Sub(info.ModTime()) > time.Hour {
+			_ = os.Remove(filepath.Join(qDir, name))
+		} else if strings.HasSuffix(name, ".bin") && !hasJSON[strings.TrimSuffix(name, ".bin")] && now.Sub(info.ModTime()) > 24*time.Hour {
+			_ = os.Remove(filepath.Join(qDir, name))
+		}
 	}
 	uploaded := 0
 	for _, ent := range entries {

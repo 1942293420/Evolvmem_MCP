@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,20 +23,20 @@ import (
 var Version = "2.0.0-agent.dev"
 
 type agentStatusSnapshot struct {
-	SchemaVersion  int      `json:"schema_version"`
-	ClientKind     string   `json:"client_kind"`
-	Version        string   `json:"version"`
-	Channel        string   `json:"channel"`
-	Health         string   `json:"health"`
-	Paused         bool     `json:"paused"`
-	HooksStatus    string   `json:"hooks_status"`
-	LastSyncOKUTC  string   `json:"last_sync_ok_utc"`
-	LastHeartbeat  string   `json:"last_heartbeat_utc"`
-	Discovered     int      `json:"discovered_sessions"`
-	PendingFailed  int      `json:"pending_failed_versions"`
-	Errors         []string `json:"error_codes"`
-	WebURL         string   `json:"web_url"`
-	UpdatedUTC     string   `json:"updated_utc"`
+	SchemaVersion int      `json:"schema_version"`
+	ClientKind    string   `json:"client_kind"`
+	Version       string   `json:"version"`
+	Channel       string   `json:"channel"`
+	Health        string   `json:"health"`
+	Paused        bool     `json:"paused"`
+	HooksStatus   string   `json:"hooks_status"`
+	LastSyncOKUTC string   `json:"last_sync_ok_utc"`
+	LastHeartbeat string   `json:"last_heartbeat_utc"`
+	Discovered    int      `json:"discovered_sessions"`
+	PendingFailed int      `json:"pending_failed_versions"`
+	Errors        []string `json:"error_codes"`
+	WebURL        string   `json:"web_url"`
+	UpdatedUTC    string   `json:"updated_utc"`
 }
 
 func main() {
@@ -114,7 +115,7 @@ func runSelfTest(clientHome string) error {
 	if _, err := client.CallTool(ctx, "memory_status", map[string]any{"detail": "revision"}, "", 0); err != nil {
 		return fmt.Errorf("memory_status_failed:%w", err)
 	}
-	if _, err := sendHeartbeatNow(ctx, clientHome, cfg, pol, client, collector.SyncSummary{}); err != nil {
+	if _, err := sendHeartbeatNow(ctx, clientHome, cfg, pol, client, cfg.ReleaseChannel, "", collector.SyncSummary{}); err != nil {
 		return fmt.Errorf("heartbeat_failed:%w", err)
 	}
 	return nil
@@ -134,7 +135,7 @@ func runSyncOnce(clientHome string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	sum := collector.SyncAll(ctx, clientHome, cfg, pol, client, true)
-	_, _ = sendHeartbeatNow(ctx, clientHome, cfg, pol, client, sum)
+	_, _ = sendHeartbeatNow(ctx, clientHome, cfg, pol, client, cfg.ReleaseChannel, sum.LastSyncOKUTC, sum)
 	raw, _ := json.Marshal(sum)
 	fmt.Println(string(raw))
 	return 0
@@ -217,7 +218,59 @@ func runMigrateFromPS1(clientHome string, argv []string) int {
 	return 0
 }
 
-func sendHeartbeatNow(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, sum collector.SyncSummary) (*mcp.HeartbeatReply, error) {
+func compactErrorCodes(errs []string, maxEntries int) []string {
+	if maxEntries <= 0 {
+		maxEntries = 20
+	}
+	counts := make(map[string]int)
+	for _, raw := range errs {
+		msg := strings.TrimSpace(raw)
+		if msg == "" {
+			continue
+		}
+		runes := []rune(msg)
+		if len(runes) > 120 {
+			msg = string(runes[:120])
+		}
+		counts[msg]++
+	}
+	if len(counts) == 0 {
+		return []string{}
+	}
+	type item struct {
+		msg   string
+		count int
+	}
+	items := make([]item, 0, len(counts))
+	for m, c := range counts {
+		items = append(items, item{msg: m, count: c})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].count != items[j].count {
+			return items[i].count > items[j].count
+		}
+		return items[i].msg < items[j].msg
+	})
+	limit := maxEntries
+	truncated := len(items) > maxEntries
+	if truncated {
+		limit = maxEntries
+	}
+	out := make([]string, 0, limit+1)
+	for i := 0; i < len(items) && i < limit; i++ {
+		if items[i].count > 1 {
+			out = append(out, fmt.Sprintf("%s (x%d)", items[i].msg, items[i].count))
+		} else {
+			out = append(out, items[i].msg)
+		}
+	}
+	if truncated {
+		out = append(out, fmt.Sprintf("... (+%d more)", len(items)-limit))
+	}
+	return out
+}
+
+func sendHeartbeatNow(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, activeChannel, lastSyncOKUTC string, sum collector.SyncSummary) (*mcp.HeartbeatReply, error) {
 	freeBytes, _ := platform.DiskFreeBytes(clientHome)
 	hkStatus := hooks.CheckHooksHealth(cfg.ResolveCodexRoot())
 	workerStatus := "idle"
@@ -226,21 +279,22 @@ func sendHeartbeatNow(ctx context.Context, clientHome string, cfg *config.Config
 	} else if sum.PendingFailed > 0 || len(sum.Errors) > 0 {
 		workerStatus = "retry_pending"
 	}
+	ch := strings.TrimSpace(activeChannel)
+	if ch == "" {
+		ch = cfg.ReleaseChannel
+	}
 	hb := &mcp.HeartbeatPayload{
 		DeviceID:              cfg.DeviceID,
 		ClientKind:            config.ClientKind,
 		Version:               Version,
-		Channel:               cfg.ReleaseChannel,
-		LastSyncOKUTC:         sum.LastSyncOKUTC,
+		Channel:               ch,
+		LastSyncOKUTC:         lastSyncOKUTC,
 		PendingVersions:       sum.Pending,
 		PendingFailedVersions: sum.PendingFailed,
-		ErrorCodes:            sum.Errors,
+		ErrorCodes:            compactErrorCodes(sum.Errors, 20),
 		HooksStatus:           hkStatus,
 		DiskFreeBytes:         freeBytes,
 		WorkerStatus:          workerStatus,
-	}
-	if hb.ErrorCodes == nil {
-		hb.ErrorCodes = []string{}
 	}
 	reply, err := client.SendHeartbeat(ctx, hb)
 	if err != nil {
@@ -282,19 +336,27 @@ func runDaemon(clientHome string) int {
 	}
 
 	var lastSum collector.SyncSummary
+	activeChannel := cfg.ReleaseChannel
+	lastSyncOKUTC := ""
+	lastHeartbeatOKUTC := ""
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	reply, hErr := sendHeartbeatNow(ctx, clientHome, cfg, pol, client, lastSum)
+	reply, hErr := sendHeartbeatNow(ctx, clientHome, cfg, pol, client, activeChannel, lastSyncOKUTC, lastSum)
 	cancel()
-	if hErr == nil {
+	if hErr == nil && reply != nil {
+		if strings.TrimSpace(reply.Channel) != "" {
+			activeChannel = strings.TrimSpace(reply.Channel)
+		}
+		lastHeartbeatOKUTC = time.Now().UTC().Format(time.RFC3339Nano)
 		if reply.Policy != nil {
 			pol = reply.Policy
 		}
 		_ = config.WriteJSONAtomic(updater.HealthOKPath(clientHome, Version), map[string]any{
 			"version": Version,
-			"ok_utc":  time.Now().UTC().Format(time.RFC3339Nano),
+			"ok_utc":  lastHeartbeatOKUTC,
 		})
 	}
-	writeAgentStatus(clientHome, cfg, lastSum, hErr)
+	writeAgentStatus(clientHome, cfg, activeChannel, lastHeartbeatOKUTC, lastSum, hErr)
 
 	syncTick := time.NewTicker(60 * time.Second)
 	hbDur := time.Duration(cfg.HeartbeatIntervalSeconds) * time.Second
@@ -321,24 +383,34 @@ func runDaemon(clientHome string) int {
 			_, _ = hooks.RepairCodexConfig(cfg.ResolveCodexRoot(), bootExe)
 			client = mcp.NewClient(cfg, pol, tok, time.Duration(cfg.UploadRPCTimeoutSeconds)*time.Second)
 			sctx, scancel := context.WithTimeout(context.Background(), 4*time.Minute)
-			lastSum = collector.SyncAll(sctx, clientHome, cfg, pol, client, true)
+			sum := collector.SyncAll(sctx, clientHome, cfg, pol, client, true)
 			scancel()
-			writeAgentStatus(clientHome, cfg, lastSum, nil)
+			if sum.LastSyncOKUTC != "" {
+				lastSyncOKUTC = sum.LastSyncOKUTC
+			} else {
+				sum.LastSyncOKUTC = lastSyncOKUTC
+			}
+			lastSum = sum
+			writeAgentStatus(clientHome, cfg, activeChannel, lastHeartbeatOKUTC, lastSum, nil)
 
 		case <-hbTick.C:
 			hctx, hcancel := context.WithTimeout(context.Background(), 15*time.Second)
-			r, herr := sendHeartbeatNow(hctx, clientHome, cfg, pol, client, lastSum)
+			r, herr := sendHeartbeatNow(hctx, clientHome, cfg, pol, client, activeChannel, lastSyncOKUTC, lastSum)
 			hcancel()
 			if herr == nil && r != nil {
+				if strings.TrimSpace(r.Channel) != "" {
+					activeChannel = strings.TrimSpace(r.Channel)
+				}
+				lastHeartbeatOKUTC = time.Now().UTC().Format(time.RFC3339Nano)
 				if r.Policy != nil {
 					pol = r.Policy
 				}
 				_ = config.WriteJSONAtomic(updater.HealthOKPath(clientHome, Version), map[string]any{
 					"version": Version,
-					"ok_utc":  time.Now().UTC().Format(time.RFC3339Nano),
+					"ok_utc":  lastHeartbeatOKUTC,
 				})
 			}
-			writeAgentStatus(clientHome, cfg, lastSum, herr)
+			writeAgentStatus(clientHome, cfg, activeChannel, lastHeartbeatOKUTC, lastSum, herr)
 
 		case <-updTick.C:
 			if !cfg.AutoUpdateEnabled() {
@@ -354,27 +426,31 @@ func runDaemon(clientHome string) int {
 	}
 }
 
-func writeAgentStatus(clientHome string, cfg *config.Config, sum collector.SyncSummary, hbErr error) {
+func writeAgentStatus(clientHome string, cfg *config.Config, activeChannel, lastHeartbeatOKUTC string, sum collector.SyncSummary, hbErr error) {
 	health := "healthy"
-	errs := append([]string(nil), sum.Errors...)
+	errs := compactErrorCodes(sum.Errors, 20)
 	if collector.IsPaused(clientHome) {
 		health = "paused"
 	} else if hbErr != nil {
 		health = "error"
-		errs = append(errs, hbErr.Error())
+		errs = compactErrorCodes(append(errs, hbErr.Error()), 20)
 	} else if sum.PendingFailed > 0 || len(errs) > 0 {
 		health = "warning"
+	}
+	ch := strings.TrimSpace(activeChannel)
+	if ch == "" {
+		ch = cfg.ReleaseChannel
 	}
 	st := agentStatusSnapshot{
 		SchemaVersion: 1,
 		ClientKind:    config.ClientKind,
 		Version:       Version,
-		Channel:       cfg.ReleaseChannel,
+		Channel:       ch,
 		Health:        health,
 		Paused:        collector.IsPaused(clientHome),
 		HooksStatus:   hooks.CheckHooksHealth(cfg.ResolveCodexRoot()),
 		LastSyncOKUTC: sum.LastSyncOKUTC,
-		LastHeartbeat: time.Now().UTC().Format(time.RFC3339Nano),
+		LastHeartbeat: lastHeartbeatOKUTC,
 		Discovered:    sum.Discovered,
 		PendingFailed: sum.PendingFailed,
 		Errors:        errs,
