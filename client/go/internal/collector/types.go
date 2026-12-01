@@ -29,6 +29,11 @@ type SessionState struct {
 	AnchorConfirmedBytes  int64  `json:"anchor_confirmed_bytes,omitempty"`
 	InFlightSHA256        string `json:"in_flight_sha256,omitempty"`
 	InFlightOffset        int64  `json:"in_flight_offset,omitempty"`
+	InFlightFull          bool   `json:"in_flight_full,omitempty"`
+	InFlightOmitEvm3      bool   `json:"in_flight_omit_evm3,omitempty"`
+	InFlightBaseSHA256    string `json:"in_flight_base_sha256,omitempty"`
+	InFlightBaseBytes     int64  `json:"in_flight_base_bytes,omitempty"`
+	InFlightProject       string `json:"in_flight_project,omitempty"`
 	AnchorError           string `json:"anchor_error,omitempty"`
 	LastSeenUTC           string `json:"last_seen_utc"`
 }

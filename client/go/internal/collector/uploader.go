@@ -144,8 +144,7 @@ func loadOrInitState(clientHome string, s SourceSession) *SessionState {
 			st.AnchorConfirmedBytes = 0
 			st.SourceFileBytes = 0
 			st.SourceLastWriteUTC = ""
-			st.InFlightSHA256 = ""
-			st.InFlightOffset = 0
+			clearInFlight(&st)
 			st.AnchorError = ""
 		}
 		if legacyOrder > st.MaxSourceOrder {
@@ -212,8 +211,7 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 		st.CurrentSHA256 != "" && strings.EqualFold(st.AnchorConfirmedSHA256, st.CurrentSHA256) {
 		if st.AnchorError != "" || st.InFlightSHA256 != "" || st.InFlightOffset != 0 {
 			st.AnchorError = ""
-			st.InFlightSHA256 = ""
-			st.InFlightOffset = 0
+			clearInFlight(st)
 			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 		}
 		return false, nil
@@ -231,8 +229,7 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 		st.SourceLastWriteUTC = modUTC
 		st.CurrentSHA256 = fullSHA
 		st.AnchorError = ""
-		st.InFlightSHA256 = ""
-		st.InFlightOffset = 0
+		clearInFlight(st)
 		_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 		return false, nil
 	}
@@ -254,8 +251,7 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 			st.SourceLastWriteUTC = modUTC
 			st.CurrentSHA256 = fullSHA
 			st.AnchorError = ""
-			st.InFlightSHA256 = ""
-			st.InFlightOffset = 0
+			clearInFlight(st)
 			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 			return false, nil
 		}
@@ -270,8 +266,7 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 		st.SourceOrder = nextOrder
 		st.CurrentSHA256 = fullSHA
 		st.SourceBytes = totalBytes
-		st.InFlightSHA256 = ""
-		st.InFlightOffset = 0
+		clearInFlight(st)
 	} else {
 		st.SourceBytes = totalBytes
 	}
@@ -284,8 +279,31 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 	defer f.Close()
 
 	offset := baseBytes
-	if strings.EqualFold(st.InFlightSHA256, fullSHA) && st.InFlightOffset > offset && st.InFlightOffset < totalBytes {
-		offset = st.InFlightOffset
+	omitEvm3 := false
+	activeProject := s.Project
+	fbProjects := collectFallbackProjects(clientHome, s.SessionID, activeProject)
+	fbProjIdx := 0
+	conflictRetry := 0
+	if strings.EqualFold(st.InFlightSHA256, fullSHA) && st.InFlightOffset > 0 && st.InFlightOffset < totalBytes {
+		inferredFull := baseBytes > 0 && st.InFlightOffset > baseBytes && st.InFlightBaseBytes == 0 &&
+			st.InFlightOffset%ChunkBytes == 0 && (st.InFlightOffset-baseBytes)%ChunkBytes != 0
+		if st.InFlightFull || inferredFull {
+			baseSHA = ""
+			baseBytes = 0
+			omitEvm3 = st.InFlightOmitEvm3
+			offset = st.InFlightOffset
+		} else if st.InFlightOmitEvm3 {
+			baseSHA = ""
+			baseBytes = 0
+			omitEvm3 = true
+			offset = st.InFlightOffset
+		} else if st.InFlightOffset > offset {
+			offset = st.InFlightOffset
+		}
+		if st.InFlightProject != "" && st.InFlightProject != activeProject {
+			activeProject = st.InFlightProject
+			fbProjects = collectFallbackProjects(clientHome, s.SessionID, activeProject)
+		}
 	}
 	chunksSent := 0
 	maxChunks := cfg.UploadChunksPerSession
@@ -294,10 +312,6 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 	}
 	buf := make([]byte, ChunkBytes)
 	resetOffsetOnce := false
-	omitEvm3 := false
-	activeProject := s.Project
-	fbProjects := collectFallbackProjects(clientHome, s.SessionID, activeProject)
-	fbProjIdx := 0
 
 	for offset < totalBytes && chunksSent < maxChunks {
 		if ctx.Err() != nil {
@@ -318,8 +332,16 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 		}
 		chunk := buf[:n]
 		reqID := fmt.Sprintf("go-%s-%d-%d-%d", s.SessionID[:minInt(8, len(s.SessionID))], st.SourceOrder, offset, n)
+		if omitEvm3 {
+			reqID += "-leg"
+		} else if baseBytes > 0 {
+			reqID = fmt.Sprintf("%s-b%d", reqID, baseBytes)
+		}
 		if fbProjIdx > 0 {
 			reqID = fmt.Sprintf("%s-p%d", reqID, fbProjIdx)
+		}
+		if conflictRetry > 0 {
+			reqID = fmt.Sprintf("%s-c%d", reqID, conflictRetry)
 		}
 		args := map[string]any{
 			"device_id":      cfg.DeviceID,
@@ -347,9 +369,7 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 				strings.Contains(errMsg, "invalid_archive_base") ||
 				strings.Contains(errMsg, "archive_base_unavailable") {
 				// Clean fallback without evm3 delta when server disallows base or base missing.
-				delete(args, "archive_format")
-				delete(args, "base_sha256")
-				delete(args, "base_bytes")
+				wasOmit := omitEvm3
 				if strings.Contains(errMsg, "archive_format_not_enabled") {
 					omitEvm3 = true
 				}
@@ -357,41 +377,98 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 					baseSHA = ""
 					baseBytes = 0
 					offset = 0
-					st.InFlightSHA256 = ""
-					st.InFlightOffset = 0
+					clearInFlight(st)
+					st.InFlightFull = true
+					st.InFlightOmitEvm3 = omitEvm3
+					conflictRetry = 0
+					continue
+				} else if !wasOmit {
+					omitEvm3 = true
+					clearInFlight(st)
+					st.InFlightFull = true
+					st.InFlightOmitEvm3 = true
+					conflictRetry = 0
 					continue
 				}
-				omitEvm3 = true
-				resp, err = client.CallTool(ctx, "session_archive_upload", args, reqID+"r", 0)
 			} else if strings.Contains(errMsg, "invalid_chunk") {
 				if baseBytes > 0 {
 					baseSHA = ""
 					baseBytes = 0
 					offset = 0
-					st.InFlightSHA256 = ""
-					st.InFlightOffset = 0
+					clearInFlight(st)
+					st.InFlightFull = true
+					st.InFlightOmitEvm3 = omitEvm3
+					conflictRetry = 0
 					continue
 				}
 				if offset > 0 && !resetOffsetOnce {
 					resetOffsetOnce = true
 					offset = 0
-					st.InFlightSHA256 = ""
-					st.InFlightOffset = 0
+					clearInFlight(st)
+					st.InFlightFull = (baseBytes == 0)
+					st.InFlightOmitEvm3 = omitEvm3
+					conflictRetry = 0
 					continue
 				}
 			} else if strings.Contains(errMsg, "upload_metadata_conflict") && offset == baseBytes && fbProjIdx < len(fbProjects) {
 				activeProject = fbProjects[fbProjIdx]
 				fbProjIdx++
 				continue
+			} else if strings.Contains(errMsg, "request_id_conflict") || strings.Contains(errMsg, "request_indeterminate") {
+				if confirmed, _ := confirmArchivedViaStatus(ctx, cfg, client, s, fullSHA, totalBytes, st.SourceOrder); confirmed {
+					st.AnchorConfirmedSHA256 = fullSHA
+					st.AnchorConfirmedBytes = totalBytes
+					st.SourceFileBytes = fi.Size()
+					st.SourceLastWriteUTC = modUTC
+					st.AnchorError = ""
+					clearInFlight(st)
+					_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
+					return true, nil
+				}
+				if strings.Contains(errMsg, "request_id_conflict") {
+					if baseBytes > 0 {
+						baseSHA = ""
+						baseBytes = 0
+						if offset%ChunkBytes != 0 {
+							offset = 0
+						}
+						clearInFlight(st)
+						st.InFlightFull = true
+						st.InFlightOmitEvm3 = omitEvm3
+						conflictRetry = 0
+						continue
+					}
+					if conflictRetry < 2 {
+						conflictRetry++
+						continue
+					}
+				}
 			}
-			if err != nil {
-				st.AnchorError = err.Error()
-				_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
-				return false, err
+			if offset+int64(n) >= totalBytes && ctx.Err() == nil {
+				statusCtx, statusCancel := context.WithTimeout(ctx, 10*time.Second)
+				confirmed, _ := confirmArchivedViaStatus(statusCtx, cfg, client, s, fullSHA, totalBytes, st.SourceOrder)
+				statusCancel()
+				if confirmed {
+					st.AnchorConfirmedSHA256 = fullSHA
+					st.AnchorConfirmedBytes = totalBytes
+					st.SourceFileBytes = fi.Size()
+					st.SourceLastWriteUTC = modUTC
+					st.AnchorError = ""
+					clearInFlight(st)
+					_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
+					return true, nil
+				}
 			}
+			if offset > 0 {
+				recordInFlight(st, fullSHA, offset, baseSHA, baseBytes, omitEvm3, activeProject)
+			}
+			st.AnchorError = err.Error()
+			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
+			return false, err
 		}
 
 		chunksSent++
+		conflictRetry = 0
 		status, _ := resp["status"].(string)
 		switch status {
 		case "archived":
@@ -400,8 +477,7 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 			st.SourceFileBytes = fi.Size()
 			st.SourceLastWriteUTC = modUTC
 			st.AnchorError = ""
-			st.InFlightSHA256 = ""
-			st.InFlightOffset = 0
+			clearInFlight(st)
 			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 			return true, nil
 		case "stale":
@@ -412,35 +488,38 @@ func syncOneSession(ctx context.Context, clientHome string, cfg *config.Config, 
 				st.SourceFileBytes = fi.Size()
 				st.SourceLastWriteUTC = modUTC
 				st.AnchorError = ""
-				st.InFlightSHA256 = ""
-				st.InFlightOffset = 0
+				clearInFlight(st)
 				_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 				return true, nil
 			}
 			st.MaxSourceOrder = nextMonotonicOrder(st.MaxSourceOrder)
-			st.InFlightSHA256 = ""
-			st.InFlightOffset = 0
+			clearInFlight(st)
 			st.AnchorError = "stale_upload_not_archived"
 			_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 			return false, fmt.Errorf("stale_upload_not_archived")
 		case "receiving":
-			if nextOff, ok := asInt64(resp["next_offset"]); ok && nextOff > offset && nextOff <= totalBytes {
+			if reqResume, _ := resp["resume_required"].(bool); reqResume {
+				resumeOff := baseBytes
+				if ro, ok := asInt64(resp["resume_offset"]); ok && ro >= 0 && ro < totalBytes {
+					resumeOff = ro
+				} else if no, ok := asInt64(resp["next_offset"]); ok && no >= 0 && no < totalBytes {
+					resumeOff = no
+				}
+				offset = resumeOff
+			} else if nextOff, ok := asInt64(resp["next_offset"]); ok && nextOff > offset && nextOff <= totalBytes {
 				offset = nextOff
 			} else {
 				offset += int64(n)
 			}
-			st.InFlightSHA256 = fullSHA
-			st.InFlightOffset = offset
+			recordInFlight(st, fullSHA, offset, baseSHA, baseBytes, omitEvm3, activeProject)
 		default:
 			offset += int64(n)
-			st.InFlightSHA256 = fullSHA
-			st.InFlightOffset = offset
+			recordInFlight(st, fullSHA, offset, baseSHA, baseBytes, omitEvm3, activeProject)
 		}
 	}
 
 	if offset > 0 && offset < totalBytes {
-		st.InFlightSHA256 = fullSHA
-		st.InFlightOffset = offset
+		recordInFlight(st, fullSHA, offset, baseSHA, baseBytes, omitEvm3, activeProject)
 		st.AnchorError = ""
 		_ = config.WriteJSONAtomic(SessionStatePath(clientHome, s.SessionID), st)
 	}
@@ -478,4 +557,56 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func clearInFlight(st *SessionState) {
+	st.InFlightSHA256 = ""
+	st.InFlightOffset = 0
+	st.InFlightFull = false
+	st.InFlightOmitEvm3 = false
+	st.InFlightBaseSHA256 = ""
+	st.InFlightBaseBytes = 0
+	st.InFlightProject = ""
+}
+
+func recordInFlight(st *SessionState, fullSHA string, offset int64, baseSHA string, baseBytes int64, omitEvm3 bool, project string) {
+	st.InFlightSHA256 = fullSHA
+	st.InFlightOffset = offset
+	st.InFlightFull = (baseBytes == 0)
+	st.InFlightOmitEvm3 = omitEvm3
+	st.InFlightBaseSHA256 = baseSHA
+	st.InFlightBaseBytes = baseBytes
+	st.InFlightProject = project
+}
+
+func confirmArchivedViaStatus(ctx context.Context, cfg *config.Config, client *mcp.Client, s SourceSession, fullSHA string, totalBytes int64, minOrder int64) (bool, error) {
+	resp, err := client.CallTool(ctx, "session_archive_status", map[string]any{
+		"device_id":  cfg.DeviceID,
+		"session_id": s.SessionID,
+	}, "", 0)
+	if err != nil {
+		return false, err
+	}
+	status, _ := resp["status"].(string)
+	if status != "archived" {
+		return false, nil
+	}
+	srcSHA, _ := resp["source_sha256"].(string)
+	if !strings.EqualFold(srcSHA, fullSHA) {
+		return false, nil
+	}
+	respTotal, okTotal := asInt64(resp["total_bytes"])
+	if !okTotal || respTotal != totalBytes {
+		return false, nil
+	}
+	archID, okArch := asInt64(resp["archive_id"])
+	if !okArch || archID <= 0 {
+		return false, nil
+	}
+	current, _ := resp["current"].(bool)
+	respOrder, _ := asInt64(resp["source_order"])
+	if !current && respOrder < minOrder {
+		return false, nil
+	}
+	return true, nil
 }

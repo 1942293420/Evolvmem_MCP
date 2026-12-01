@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -597,5 +598,572 @@ func TestUploadMetadataConflictWithBaseBytes(t *testing.T) {
 	}
 	if len(seenProjects) != 2 || seenProjects[0] != "automation_control" || seenProjects[1] != "" {
 		t.Fatalf("expected fallback from automation_control to empty project, got %v", seenProjects)
+	}
+}
+
+func writeCollectorTestSession(t *testing.T, codexRoot, sid, ws string, prefix, suffix []byte) (string, string, string) {
+	t.Helper()
+	sessDir := filepath.Join(codexRoot, "sessions", "2026", "11")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	full := append(append([]byte{}, prefix...), suffix...)
+	sessPath := filepath.Join(sessDir, "rollout-"+sid+".jsonl")
+	if err := os.WriteFile(sessPath, full, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pSum := sha256.Sum256(prefix)
+	fSum := sha256.Sum256(full)
+	return sessPath, hex.EncodeToString(pSum[:]), hex.EncodeToString(fSum[:])
+}
+
+func payloadSignatureForTest(args map[string]any) string {
+	raw, _ := json.Marshal(args)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestResumeLegacy203FullInFlightPastBaseBytesNoConflict(t *testing.T) {
+	clientHome := t.TempDir()
+	codexRoot := t.TempDir()
+	sid := "01a13da9-legacy-203-0000-000000000001"
+	ws := filepath.Join(t.TempDir(), "proj")
+	wsJSON, _ := json.Marshal(ws)
+	header := `{"type":"session_meta","payload":{"id":"` + sid + `","cwd":` + string(wsJSON) + `}}` + "\n"
+	prefix := append([]byte(header), []byte(strings.Repeat("a", 300000-len(header)))...)
+	suffix := []byte(strings.Repeat("b", 300000)) // total 600000 (> 2 * 262144), InFlightOffset=524288 > 300000
+	sessPath, pSHA, fSHA := writeCollectorTestSession(t, codexRoot, sid, ws, prefix, suffix)
+	totalBytes := int64(len(prefix) + len(suffix))
+	inFlightOff := int64(2 * ChunkBytes) // 524288, exact 2.0.3 stuck shape
+
+	order := minUnixMilliOrder + 500
+	seed := SessionState{
+		Version:               1,
+		SessionID:             sid,
+		TranscriptPath:        sessPath,
+		WorkspacePath:         ws,
+		Project:               "proj",
+		SourceBytes:           totalBytes,
+		SourceOrder:           order,
+		MaxSourceOrder:        order,
+		CurrentSHA256:         fSHA,
+		AnchorConfirmedSHA256: pSHA,
+		AnchorConfirmedBytes:  int64(len(prefix)),
+		InFlightSHA256:        fSHA,
+		InFlightOffset:        inFlightOff,
+		AnchorError:           "request_id_conflict: request_id_conflict",
+	}
+	if err := config.WriteJSONAtomic(SessionStatePath(clientHome, sid), &seed); err != nil {
+		t.Fatal(err)
+	}
+
+	rem := totalBytes - inFlightOff
+	priorReqID := fmt.Sprintf("go-%s-%d-%d-%d", sid[:8], order, inFlightOff, rem)
+	seenReqIDs := map[string]string{}
+	var seenOffsets []int64
+	var seenBaseBytes []int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		args := rpc.Params.Arguments
+		var res map[string]any
+		isErr := false
+		if rpc.Params.Name == "session_archive_upload" {
+			rid, _ := args["request_id"].(string)
+			sig := payloadSignatureForTest(args)
+			if prev, exists := seenReqIDs[rid]; exists && prev != sig {
+				res = map[string]any{"authenticated_user": "user-1", "error": "request_id_conflict"}
+				isErr = true
+			} else {
+				seenReqIDs[rid] = sig
+				off := int64(args["offset"].(float64))
+				bb := int64(args["base_bytes"].(float64))
+				seenOffsets = append(seenOffsets, off)
+				seenBaseBytes = append(seenBaseBytes, bb)
+				if bb != 0 {
+					res = map[string]any{"authenticated_user": "user-1", "error": "request_id_conflict"}
+					isErr = true
+				} else if rid != priorReqID {
+					t.Errorf("expected preserved full reqID %q, got %q", priorReqID, rid)
+					res = map[string]any{"authenticated_user": "user-1", "error": "unexpected_reqid"}
+					isErr = true
+				} else {
+					res = map[string]any{"authenticated_user": "user-1", "status": "archived", "next_offset": totalBytes, "archive_id": 99}
+				}
+			}
+		} else {
+			res = map[string]any{"authenticated_user": "user-1", "ok": true}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"isError": isErr, "content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		URL:          srv.URL,
+		ExpectedUser: "user-1",
+		DeviceID:     "dev-1",
+		CodexRoot:    codexRoot,
+		Projects:     map[string]string{ws: "proj"},
+	}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{Collectors: []string{"codex"}}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	sum := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum.Uploaded != 1 || sum.PendingFailed != 0 {
+		t.Fatalf("expected clean resume & heal, got %+v", sum)
+	}
+	if len(seenOffsets) != 1 || seenOffsets[0] != inFlightOff || seenBaseBytes[0] != 0 {
+		t.Fatalf("expected single final-chunk resume in full mode, got offsets=%v baseBytes=%v", seenOffsets, seenBaseBytes)
+	}
+	var after SessionState
+	if err := config.ReadJSONFile(SessionStatePath(clientHome, sid), &after); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(after.AnchorConfirmedSHA256, fSHA) || after.AnchorError != "" || after.InFlightOffset != 0 {
+		t.Fatalf("unexpected post-heal state: %+v", after)
+	}
+}
+
+func TestFullFallbackPersistsInFlightModeAcrossTicks(t *testing.T) {
+	clientHome := t.TempDir()
+	codexRoot := t.TempDir()
+	sid := "01a13da9-fallback-mode-000000000002"
+	ws := filepath.Join(t.TempDir(), "proj")
+	wsJSON, _ := json.Marshal(ws)
+	header := `{"type":"session_meta","payload":{"id":"` + sid + `","cwd":` + string(wsJSON) + `}}` + "\n"
+	prefix := append([]byte(header), []byte(strings.Repeat("a", 400000-len(header)))...)
+	suffix := []byte(strings.Repeat("b", 200000)) // total 600000 -> 3 chunks in full mode (0, 262144, 524288)
+	sessPath, pSHA, fSHA := writeCollectorTestSession(t, codexRoot, sid, ws, prefix, suffix)
+	totalBytes := int64(len(prefix) + len(suffix))
+
+	order := minUnixMilliOrder + 600
+	seed := SessionState{
+		Version:               1,
+		SessionID:             sid,
+		TranscriptPath:        sessPath,
+		AnchorConfirmedSHA256: pSHA,
+		AnchorConfirmedBytes:  int64(len(prefix)),
+		SourceOrder:           order,
+		MaxSourceOrder:        order,
+	}
+	if err := config.WriteJSONAtomic(SessionStatePath(clientHome, sid), &seed); err != nil {
+		t.Fatal(err)
+	}
+
+	type callRecord struct {
+		offset    int64
+		baseBytes int64
+		reqID     string
+	}
+	var calls []callRecord
+	reqPayloads := map[string]string{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		args := rpc.Params.Arguments
+		var res map[string]any
+		isErr := false
+		if rpc.Params.Name == "session_archive_upload" {
+			rid, _ := args["request_id"].(string)
+			sig := payloadSignatureForTest(args)
+			if prev, ok := reqPayloads[rid]; ok && prev != sig {
+				res = map[string]any{"authenticated_user": "user-1", "error": "request_id_conflict"}
+				isErr = true
+			} else {
+				reqPayloads[rid] = sig
+				off := int64(args["offset"].(float64))
+				bb := int64(args["base_bytes"].(float64))
+				b64, _ := args["content_b64"].(string)
+				raw, _ := base64.StdEncoding.DecodeString(b64)
+				calls = append(calls, callRecord{offset: off, baseBytes: bb, reqID: rid})
+				if bb > 0 {
+					res = map[string]any{"authenticated_user": "user-1", "error": "archive_base_unavailable"}
+					isErr = true
+				} else if off+int64(len(raw)) >= totalBytes {
+					res = map[string]any{"authenticated_user": "user-1", "status": "archived", "next_offset": totalBytes, "archive_id": 101}
+				} else {
+					res = map[string]any{"authenticated_user": "user-1", "status": "receiving", "next_offset": off + int64(len(raw))}
+				}
+			}
+		} else {
+			res = map[string]any{"authenticated_user": "user-1", "ok": true}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"isError": isErr, "content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		URL:                    srv.URL,
+		ExpectedUser:           "user-1",
+		DeviceID:               "dev-1",
+		CodexRoot:              codexRoot,
+		Projects:               map[string]string{ws: "proj"},
+		UploadChunksPerSession: 1,
+	}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{Collectors: []string{"codex"}}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	sum1 := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum1.PendingFailed != 0 || sum1.Uploaded != 0 {
+		t.Fatalf("tick 1 unexpected summary: %+v", sum1)
+	}
+	var mid SessionState
+	if err := config.ReadJSONFile(SessionStatePath(clientHome, sid), &mid); err != nil {
+		t.Fatal(err)
+	}
+	if !mid.InFlightFull || mid.InFlightOffset != ChunkBytes || mid.InFlightSHA256 != fSHA {
+		t.Fatalf("expected InFlightFull=true at 262144, got %+v", mid)
+	}
+
+	sum2 := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum2.PendingFailed != 0 || sum2.Uploaded != 0 {
+		t.Fatalf("tick 2 unexpected summary: %+v", sum2)
+	}
+	sum3 := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum3.PendingFailed != 0 || sum3.Uploaded != 1 {
+		t.Fatalf("tick 3 expected archived, got %+v", sum3)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 upload calls (1 failed delta + 3 full chunks), got %d: %+v", len(calls), calls)
+	}
+	if calls[0].baseBytes != 400000 || calls[1].baseBytes != 0 || calls[2].baseBytes != 0 || calls[3].baseBytes != 0 {
+		t.Fatalf("unexpected baseBytes sequence: %+v", calls)
+	}
+	if calls[2].offset != ChunkBytes || calls[3].offset != 2*ChunkBytes {
+		t.Fatalf("unexpected offset progression: %+v", calls)
+	}
+}
+
+func TestRequestIDConflictReconcilesViaStatusReadback(t *testing.T) {
+	clientHome := t.TempDir()
+	codexRoot := t.TempDir()
+	sid := "01a1584c-status-reconcile-00000003"
+	ws := filepath.Join(t.TempDir(), "proj")
+	wsJSON, _ := json.Marshal(ws)
+	content := `{"type":"session_meta","payload":{"id":"` + sid + `","cwd":` + string(wsJSON) + `}}` + "\nhello\n"
+	sessPath, _, fSHA := writeCollectorTestSession(t, codexRoot, sid, ws, nil, []byte(content))
+	totalBytes := int64(len(content))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		var res map[string]any
+		isErr := false
+		switch rpc.Params.Name {
+		case "session_archive_upload":
+			res = map[string]any{"authenticated_user": "user-1", "error": "request_id_conflict"}
+			isErr = true
+		case "session_archive_status":
+			res = map[string]any{
+				"authenticated_user": "user-1",
+				"status":             "archived",
+				"source_sha256":      fSHA,
+				"total_bytes":        totalBytes,
+				"archive_id":         777,
+				"current":            true,
+			}
+		default:
+			res = map[string]any{"authenticated_user": "user-1", "ok": true}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"isError": isErr, "content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		URL:          srv.URL,
+		ExpectedUser: "user-1",
+		DeviceID:     "dev-1",
+		CodexRoot:    codexRoot,
+		Projects:     map[string]string{ws: "proj"},
+	}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{Collectors: []string{"codex"}}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	sum := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum.Uploaded != 1 || sum.PendingFailed != 0 {
+		t.Fatalf("expected status readback reconciliation to succeed, got %+v", sum)
+	}
+	var st SessionState
+	if err := config.ReadJSONFile(SessionStatePath(clientHome, sid), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(st.AnchorConfirmedSHA256, fSHA) || st.AnchorError != "" {
+		t.Fatalf("expected confirmed anchor after status readback, got %+v", st)
+	}
+	_ = sessPath
+}
+
+func TestRequestIDConflictRetriesWithFreshSuffixWhenNotArchived(t *testing.T) {
+	clientHome := t.TempDir()
+	codexRoot := t.TempDir()
+	sid := "01a1e001-conflict-retry-0000000004"
+	ws := filepath.Join(t.TempDir(), "proj")
+	wsJSON, _ := json.Marshal(ws)
+	content := `{"type":"session_meta","payload":{"id":"` + sid + `","cwd":` + string(wsJSON) + `}}` + "\nhello\n"
+	_, _, fSHA := writeCollectorTestSession(t, codexRoot, sid, ws, nil, []byte(content))
+	totalBytes := int64(len(content))
+
+	var seenReqIDs []string
+	var seenOrders []int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		args := rpc.Params.Arguments
+		var res map[string]any
+		isErr := false
+		switch rpc.Params.Name {
+		case "session_archive_upload":
+			rid, _ := args["request_id"].(string)
+			ord := int64(args["source_order"].(float64))
+			seenReqIDs = append(seenReqIDs, rid)
+			seenOrders = append(seenOrders, ord)
+			if len(seenReqIDs) == 1 {
+				res = map[string]any{"authenticated_user": "user-1", "error": "request_id_conflict"}
+				isErr = true
+			} else {
+				res = map[string]any{"authenticated_user": "user-1", "status": "archived", "next_offset": totalBytes, "archive_id": 888}
+			}
+		case "session_archive_status":
+			res = map[string]any{"authenticated_user": "user-1", "status": "receiving", "next_offset": 0}
+		default:
+			res = map[string]any{"authenticated_user": "user-1", "ok": true}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"isError": isErr, "content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		URL:          srv.URL,
+		ExpectedUser: "user-1",
+		DeviceID:     "dev-1",
+		CodexRoot:    codexRoot,
+		Projects:     map[string]string{ws: "proj"},
+	}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{Collectors: []string{"codex"}}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	sum := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum.Uploaded != 1 || sum.PendingFailed != 0 {
+		t.Fatalf("expected conflict retry to succeed, got %+v", sum)
+	}
+	if len(seenReqIDs) != 2 || seenReqIDs[0] == seenReqIDs[1] || !strings.HasSuffix(seenReqIDs[1], "-c1") {
+		t.Fatalf("expected fresh -c1 request_id on retry, got %v", seenReqIDs)
+	}
+	if seenOrders[0] != seenOrders[1] {
+		t.Fatalf("expected source_order preserved across conflict retry, got %v", seenOrders)
+	}
+	var st SessionState
+	if err := config.ReadJSONFile(SessionStatePath(clientHome, sid), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(st.AnchorConfirmedSHA256, fSHA) {
+		t.Fatalf("expected confirmed sha %s, got %s", fSHA, st.AnchorConfirmedSHA256)
+	}
+}
+
+func TestArchiveFormatNotEnabledRetryUpdatesArgsRequestID(t *testing.T) {
+	clientHome := t.TempDir()
+	codexRoot := t.TempDir()
+	sid := "01a1e001-legacy-reqid-0000000005"
+	ws := filepath.Join(t.TempDir(), "proj")
+	wsJSON, _ := json.Marshal(ws)
+	content := `{"type":"session_meta","payload":{"id":"` + sid + `","cwd":` + string(wsJSON) + `}}` + "\nhello\n"
+	writeCollectorTestSession(t, codexRoot, sid, ws, nil, []byte(content))
+	totalBytes := int64(len(content))
+
+	seenPayloads := map[string]string{}
+	var seenReqIDs []string
+	var sawArchiveFormat []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		args := rpc.Params.Arguments
+		var res map[string]any
+		isErr := false
+		if rpc.Params.Name == "session_archive_upload" {
+			rid, _ := args["request_id"].(string)
+			sig := payloadSignatureForTest(args)
+			if prev, ok := seenPayloads[rid]; ok && prev != sig {
+				res = map[string]any{"authenticated_user": "user-1", "error": "request_id_conflict"}
+				isErr = true
+			} else {
+				seenPayloads[rid] = sig
+				seenReqIDs = append(seenReqIDs, rid)
+				_, hasFmt := args["archive_format"]
+				sawArchiveFormat = append(sawArchiveFormat, hasFmt)
+				if hasFmt {
+					res = map[string]any{"authenticated_user": "user-1", "error": "archive_format_not_enabled"}
+					isErr = true
+				} else {
+					res = map[string]any{"authenticated_user": "user-1", "status": "archived", "next_offset": totalBytes, "archive_id": 999}
+				}
+			}
+		} else {
+			res = map[string]any{"authenticated_user": "user-1", "ok": true}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"isError": isErr, "content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		URL:          srv.URL,
+		ExpectedUser: "user-1",
+		DeviceID:     "dev-1",
+		CodexRoot:    codexRoot,
+		Projects:     map[string]string{ws: "proj"},
+	}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{Collectors: []string{"codex"}}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	sum := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum.Uploaded != 1 || sum.PendingFailed != 0 {
+		t.Fatalf("expected legacy retry to succeed without request_id_conflict, got %+v", sum)
+	}
+	if len(seenReqIDs) != 2 || seenReqIDs[0] == seenReqIDs[1] || !strings.HasSuffix(seenReqIDs[1], "-leg") {
+		t.Fatalf("expected distinct -leg args[request_id], got %v", seenReqIDs)
+	}
+	if !sawArchiveFormat[0] || sawArchiveFormat[1] {
+		t.Fatalf("expected archive_format present on first call and omitted on second, got %v", sawArchiveFormat)
+	}
+}
+
+func TestResumeRequiredRewindsOffset(t *testing.T) {
+	clientHome := t.TempDir()
+	codexRoot := t.TempDir()
+	sid := "01a1e001-resume-req-000000000006"
+	ws := filepath.Join(t.TempDir(), "proj")
+	wsJSON, _ := json.Marshal(ws)
+	header := `{"type":"session_meta","payload":{"id":"` + sid + `","cwd":` + string(wsJSON) + `}}` + "\n"
+	full := append([]byte(header), []byte(strings.Repeat("x", 350000))...)
+	sessPath, _, fSHA := writeCollectorTestSession(t, codexRoot, sid, ws, nil, full)
+	totalBytes := int64(len(full))
+
+	order := minUnixMilliOrder + 700
+	seed := SessionState{
+		Version:        1,
+		SessionID:      sid,
+		TranscriptPath: sessPath,
+		SourceOrder:    order,
+		MaxSourceOrder: order,
+		CurrentSHA256:  fSHA,
+		InFlightSHA256: fSHA,
+		InFlightOffset: ChunkBytes,
+		InFlightFull:   true,
+	}
+	if err := config.WriteJSONAtomic(SessionStatePath(clientHome, sid), &seed); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenOffsets []int64
+	rewoundOnce := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		args := rpc.Params.Arguments
+		var res map[string]any
+		if rpc.Params.Name == "session_archive_upload" {
+			off := int64(args["offset"].(float64))
+			b64, _ := args["content_b64"].(string)
+			raw, _ := base64.StdEncoding.DecodeString(b64)
+			seenOffsets = append(seenOffsets, off)
+			if off == ChunkBytes && !rewoundOnce {
+				rewoundOnce = true
+				res = map[string]any{
+					"authenticated_user": "user-1",
+					"status":             "receiving",
+					"resume_required":    true,
+					"resume_offset":      0,
+					"next_offset":        0,
+				}
+			} else if off+int64(len(raw)) >= totalBytes {
+				res = map[string]any{"authenticated_user": "user-1", "status": "archived", "next_offset": totalBytes, "archive_id": 555}
+			} else {
+				res = map[string]any{"authenticated_user": "user-1", "status": "receiving", "next_offset": off + int64(len(raw))}
+			}
+		} else {
+			res = map[string]any{"authenticated_user": "user-1", "ok": true}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{
+		URL:          srv.URL,
+		ExpectedUser: "user-1",
+		DeviceID:     "dev-1",
+		CodexRoot:    codexRoot,
+		Projects:     map[string]string{ws: "proj"},
+	}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{Collectors: []string{"codex"}}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	sum := SyncAll(context.Background(), clientHome, cfg, pol, client, true)
+	if sum.Uploaded != 1 || sum.PendingFailed != 0 {
+		t.Fatalf("expected resume_required rewind and upload success, got %+v", sum)
+	}
+	if len(seenOffsets) != 3 || seenOffsets[0] != ChunkBytes || seenOffsets[1] != 0 || seenOffsets[2] != ChunkBytes {
+		t.Fatalf("expected offset sequence [262144, 0, 262144], got %v", seenOffsets)
 	}
 }
