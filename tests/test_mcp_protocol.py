@@ -52,7 +52,9 @@ _LEGACY_TOOLS = {
     "memory_replace", "memory_remove", "memory_consolidate",
 }
 _CONTEXT_TOOLS = {
-    "context_session_start", "context_search", "context_read", "context_status",
+    'knowledge_recall', 'conversation_read',
+    'collaboration_recall', 'context_decision_window',
+    "context_session_start", "context_project_recall", "context_search", "capability_search", "project_archive_get", "context_read", "context_status",
     "context_confirm", "context_record_outcome",
     "context_archive_project", "context_sweep",
     "experience_recall", "experience_record",
@@ -67,6 +69,10 @@ _CONTENT_TYPE_VALUES = [member.value for member in ContextContentType]
 
 # 每个协议工具的的最小合法/非法调用参数（registry 对称性测试用）
 _PROBE_ARGS = {
+    'knowledge_recall': {'project':'demo','query':'历史'},
+    'conversation_read': {'project':'demo','archive_id':1},
+    'collaboration_recall': {'project':'demo'},
+    'context_decision_window': {'project':'demo','query':'探针'},
     "memory_search": {"query": "探针"},
     "memory_status": {},
     "memory_add": {},
@@ -74,6 +80,7 @@ _PROBE_ARGS = {
     "memory_remove": {},
     "memory_consolidate": {},
     "context_session_start": {},
+    "context_project_recall": {"query": "demo"},
     "context_search": {},
     "context_read": {},
     "context_status": {},
@@ -100,7 +107,7 @@ class _FakeVectorIndex:
         self.path = path.resolve()
         self.initialized = initialized
         self.dirty = False
-        self.ids = set()
+        self._ids = set()
 
     def is_dirty(self):
         return self.dirty
@@ -108,7 +115,12 @@ class _FakeVectorIndex:
     def count(self):
         if not self.initialized:
             raise RuntimeError("index is not initialized")
-        return len(self.ids)
+        return len(self._ids)
+
+    def ids(self):
+        if not self.initialized:
+            raise RuntimeError("index is not initialized")
+        return sorted(self._ids)
 
     def mark_dirty(self):
         self.dirty = True
@@ -123,10 +135,10 @@ class _FakeVectorIndex:
         self.initialized = True
 
     def add(self, mem_id, embedding):
-        self.ids.add(mem_id)
+        self._ids.add(mem_id)
 
     def remove(self, mem_id):
-        self.ids.discard(mem_id)
+        self._ids.discard(mem_id)
         return False
 
     def save(self):
@@ -448,7 +460,7 @@ class TestModeAdapterHealthMatrix:
                 confidence=0.9,
             )
         )
-        service._test_context_index.ids.add(orphan.id)  # 保持向量计数不变量
+        service._test_context_index._ids.add(orphan.id)  # 保持向量集合不变量
         assert service.status().ready is True
 
         # context_search 能看到两个 Core 条目

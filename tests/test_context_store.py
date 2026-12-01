@@ -19,6 +19,7 @@ from evolvmem.context_models import (
     ContextValidationError,
 )
 from evolvmem.context_store import ContextStore
+from evolvmem.cutover_checks import check_projection_lag
 from evolvmem.legacy_projection import (
     LegacyProjectionInsert,
     LegacyProjectionUpdate,
@@ -64,11 +65,13 @@ def draft_factory():
 
 EXPECTED_COLUMNS = {
     "context_items": {
-        "id", "identity_key", "content_type", "project", "scope", "status",
+        "id", "identity_key", "content_type", "project", "scope", "status", "projects", "personal_general",
         "tier", "tags", "importance", "confidence", "source_state",
         "source_count", "success_count", "failure_count", "access_count",
         "last_accessed", "last_verified_at", "expires_at", "supersedes",
         "superseded_by", "created_at", "updated_at", "experience_payload",
+        # 2026-10-02 additive temporal validity columns; UNKNOWN stays NULL.
+        "effective_from", "effective_until", "occurred_at", "mentioned_at",
     },
     "context_layers": {
         "id", "item_id", "layer", "content", "content_hash", "generator",
@@ -973,11 +976,13 @@ def test_supersede_item_uses_the_exact_mapped_predecessor(store, draft_factory):
     )
 
     with store.transaction():
-        successor = store.supersede_item(
+        outcome = store.supersede_item(
             predecessor.id,
             draft_factory("project:test:fact:new-identity"),
         )
 
+    successor = outcome.successor
+    assert outcome.absorbed == ()
     old = store.get_item(predecessor.id)
     assert old.status is ContextStatus.SUPERSEDED
     assert old.superseded_by == successor.id
@@ -987,6 +992,131 @@ def test_supersede_item_uses_the_exact_mapped_predecessor(store, draft_factory):
     assert untouched.status is ContextStatus.CANDIDATE
     assert untouched.supersedes is None
     assert untouched.superseded_by is None
+
+
+def test_supersede_item_absorbs_the_active_occupant_of_the_successor_identity(
+    store, draft_factory
+):
+    """A superseded predecessor must not block its own identity's successor.
+
+    Reproduces the archive-1412 shape: the legacy projection replaced a row
+    whose mapped Context item was already superseded, while a *different*
+    active item held the successor's identity triple. The old behaviour let
+    the partial unique index reject the whole batch; the occupant now joins
+    the predecessor's supersession branch instead of being dropped or left
+    active next to the successor.
+    """
+    occupant = store.create_item(
+        draft_factory("project:test:fact:shared", status=ContextStatus.ACTIVE)
+    )
+    predecessor = store.create_item(
+        draft_factory("project:test:fact:shared", status=ContextStatus.CANDIDATE)
+    )
+    # The realistic shape: the active slot belongs to another row and the row
+    # the caller is replacing has already left active status.
+    with store.transaction():
+        store.set_item_status(predecessor.id, ContextStatus.SUPERSEDED)
+
+    with store.transaction():
+        outcome = store.supersede_item(
+            predecessor.id, draft_factory("project:test:fact:shared")
+        )
+
+    successor = outcome.successor
+    assert outcome.absorbed == (occupant.id,)
+    assert successor.status is ContextStatus.ACTIVE
+    assert successor.supersedes == predecessor.id
+    assert successor.identity_key == "project:test:fact:shared"
+    folded = store.get_item(occupant.id)
+    assert folded.status is ContextStatus.SUPERSEDED
+    assert folded.superseded_by == predecessor.id
+    old = store.get_item(predecessor.id)
+    assert old.status is ContextStatus.SUPERSEDED
+    assert old.superseded_by == successor.id
+    active = store._connection().execute(
+        "SELECT id FROM context_items WHERE identity_key=? AND project=? "
+        "AND scope=? AND status='active'",
+        ("project:test:fact:shared", "test", ContextScope.PROJECT.value),
+    ).fetchall()
+    assert [int(row["id"]) for row in active] == [successor.id]
+
+
+def test_supersede_item_absorb_defers_the_projection_to_the_legacy_replace(
+    store, draft_factory
+):
+    """A mapped absorb is only half a chain until the legacy side mirrors it.
+
+    The store primitive never rewrites the projection: the legacy row behind
+    the absorbed holder keeps its status until ``_replace_dual_in_transaction``
+    mirrors it, which is what keeps the Core↔legacy supersession chains equal
+    through the mapping instead of silently forking the projection.
+    """
+    config = store.config
+    with MemoryStore(config):
+        pass  # legacy projection schema, mirroring a pre-cutover database
+    with store.transaction():
+        legacy_id = store.legacy_projection().insert(
+            LegacyProjectionInsert(key="dup:shared", value="Legacy holder value.")
+        )
+    holder = store.create_item(
+        draft_factory(
+            "dup:shared",
+            status=ContextStatus.ACTIVE,
+            project="",
+            scope=ContextScope.GLOBAL,
+        )
+    )
+    with store.transaction():
+        store.record_legacy_mapping(legacy_id, holder.id)
+    predecessor = store.create_item(
+        draft_factory(
+            "dup:shared",
+            status=ContextStatus.CANDIDATE,
+            project="",
+            scope=ContextScope.GLOBAL,
+        )
+    )
+
+    baseline = check_projection_lag(config, store)
+    with store.transaction():
+        outcome = store.supersede_item(
+            predecessor.id,
+            draft_factory(
+                "dup:shared", project="", scope=ContextScope.GLOBAL
+            ),
+        )
+
+    assert outcome.absorbed == (holder.id,)
+    assert (
+        store.legacy_projection().get_by_id(legacy_id)["status"] == "active"
+    )
+    after = check_projection_lag(config, store)
+    # Two divergences, not one: the holder left active status and gained a
+    # successor link, both of which the still-active legacy row contradicts
+    # until the replace transaction mirrors it.
+    assert after.projection_lag == baseline.projection_lag + 2
+    assert after.status_mismatch == baseline.status_mismatch + 1
+    assert after.supersession_mismatch == baseline.supersession_mismatch + 1
+
+
+def test_supersede_item_keeps_the_single_link_when_the_predecessor_was_active(
+    store, draft_factory
+):
+    """An active predecessor with a free identity keeps one successor link."""
+    predecessor = store.create_item(
+        draft_factory("project:test:fact:chain", status=ContextStatus.ACTIVE)
+    )
+
+    with store.transaction():
+        outcome = store.supersede_item(
+            predecessor.id, draft_factory("project:test:fact:chain")
+        )
+
+    assert outcome.absorbed == ()
+    old = store.get_item(predecessor.id)
+    assert old.status is ContextStatus.SUPERSEDED
+    assert old.superseded_by == outcome.successor.id
+    assert outcome.successor.supersedes == predecessor.id
 
 
 def test_supersede_item_requires_a_transaction_and_an_existing_predecessor(

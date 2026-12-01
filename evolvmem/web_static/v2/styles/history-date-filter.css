@@ -1,0 +1,46 @@
+.history-dates { position:relative; flex:0 1 auto; min-width:0; }
+.history-dates > summary {
+  height:40px; min-height:40px; display:flex; align-items:center;
+  font-size:13px; cursor:pointer; overflow-wrap:anywhere;
+}
+.history-dates > summary::-webkit-details-marker { display:none; }
+.history-dates-panel {
+  position:absolute; top:calc(100% + 6px); right:0; z-index:55;
+  width:min(410px,calc(100vw - 32px)); padding:16px;
+  border:1px solid var(--line-strong); border-radius:12px;
+  background:var(--surface-solid); box-shadow:var(--shadow-lg);
+}
+.history-dates-panel p { margin:8px 0; font-size:12px; color:var(--ink-muted); line-height:1.6; }
+.history-date-inputs { display:flex; flex-wrap:wrap; gap:10px; }
+.history-date-inputs label { flex:1 1 155px; min-width:0; font-size:13px; display:grid; gap:5px; }
+.history-date-inputs input { width:100%; min-width:0; min-height:40px; height:40px; }
+.history-date-buttons { display:flex; flex-wrap:wrap; gap:6px; }
+.history-date-buttons .btn { flex:1; white-space:nowrap; min-height:36px; padding:7px; }
+#hist-date-error { color:var(--danger); }
+#hist-date-error:empty { display:none; }
+@media(max-width:900px){
+  .history-dates-panel { position:fixed; left:16px; right:16px; top:20dvh; width:auto; max-height:70dvh; overflow:auto; }
+  .history-dates { max-width:100%; }
+}
+
+
+/* Phase 1: Business-project unification & attribution UI */
+.hist-group-switch { display:inline-flex; padding:2px; border-radius:8px; border:1px solid var(--line); background:var(--bg-subtle); gap:2px; flex:none; }
+.hist-group-btn { border:0; background:transparent; color:var(--ink-muted); font:inherit; font-size:12.6px; font-weight:600; padding:5px 10px; border-radius:6px; cursor:pointer; white-space:nowrap; }
+.hist-group-btn:hover { color:var(--ink); }
+.hist-group-btn.active { background:var(--surface-solid); color:var(--brand); box-shadow:var(--shadow-xs); }
+.hist-proj-origin { margin-top:3px; font-size:11.4px; color:var(--ink-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.hist-list-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.hist-provenance-bar { display:flex; flex-wrap:wrap; gap:5px; padding:7px 10px; border-bottom:1px solid var(--line); background:var(--bg-subtle); }
+.hist-prov-chip { display:inline-block; font-size:11.4px; line-height:1.35; padding:2px 7px; border-radius:5px; background:var(--surface-solid); border:1px solid var(--line); color:var(--ink-secondary); max-width:100%; overflow-wrap:anywhere; }
+.hist-entry-tags { display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }
+.hist-origin-pill, .hist-child-pill { display:inline-block; font-size:11px; padding:1px 6px; border-radius:4px; border:1px solid var(--line); background:var(--bg-subtle); color:var(--ink-muted); }
+.hist-child-pill { background:var(--brand-soft); border-color:var(--brand-border); color:var(--brand); }
+.attr-drawer { display:grid; gap:14px; }
+.attr-section { padding:12px; border:1px solid var(--line); border-radius:10px; background:var(--surface-solid); display:grid; gap:8px; }
+.attr-section h3 { margin:0; font-size:14px; font-weight:700; color:var(--ink); }
+.attr-section p.muted { margin:0; font-size:12.2px; }
+.attr-form-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; }
+.attr-form-grid label { display:grid; gap:4px; font-size:12.4px; font-weight:600; color:var(--ink-secondary); }
+.attr-form-grid select, .attr-form-grid input { width:100%; min-width:0; }
+.attr-form-actions { display:flex; justify-content:flex-end; gap:8px; }

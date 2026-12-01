@@ -23,6 +23,7 @@ class Config:
     # LAN runtime passes explicit namespace settings and must not inherit a
     # process-wide client override intended for standalone usage.
     apply_environment: bool = field(default=True, repr=False, compare=False)
+    database_path: Path | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Honour EVOLVMEM_DATA_DIR for all construction paths.
@@ -39,7 +40,7 @@ class Config:
     # SQLite 数据库路径
     @property
     def db_path(self) -> Path:
-        return self.data_dir / "memory.db"
+        return self.database_path or self.data_dir / "memory.db"
 
     # USearch 向量索引路径
     @property
@@ -49,6 +50,10 @@ class Config:
     @property
     def context_vector_path(self) -> Path:
         return self.data_dir / "context_vectors.usearch"
+
+    @property
+    def capability_vector_path(self) -> Path:
+        return self.data_dir / "capability_vectors.usearch"
 
     # GGUF 模型路径
     @property
@@ -86,6 +91,9 @@ class Config:
     # nomic-embed-text-v1.5 任务前缀；置空字符串可关闭
     embedding_query_prefix: str = DEFAULT_EMBEDDING_CONTRACT.query_prefix
     embedding_doc_prefix: str = DEFAULT_EMBEDDING_CONTRACT.document_prefix
+    # Optional local cross-encoder. Embedding vectors and their contract stay unchanged.
+    context_reranker_model_dir: str = ""
+    context_reranker_min_score: float = 0.1
 
     # --- Context Core（尚未接入现有检索层）---
     context_l0_max_chars: int = 240
@@ -94,6 +102,7 @@ class Config:
 
     # --- Context Core 读取与注入（独立于旧 fts_*/vector_*/inject_* 参数）---
     context_mode: str = "legacy"   # legacy|compat|shadow|primary；未知值 fail-closed
+    knowledge_structure_mode: str = "legacy"  # legacy|dual|primary；默认不改变旧读写
     adapter: str = ""              # 当前适配器标识（codex/claude/kimi/dsh/web），空=未指定
     context_inject_max_chars: int = 6000         # Context 注入总字符预算
     context_inject_max_items: int = 12           # Context 注入最大条目数
@@ -120,6 +129,7 @@ class Config:
     context_frequency_cap: int = 20         # 访问次数归一化上限
     context_project_aliases: dict = field(default_factory=dict)  # 工作区名 → 项目名
     context_archive_ttl_days: int = 30      # 原始会话加密归档的保留天数
+    context_archive_min_free_mb: int = 1024  # 留给数据库和系统的最低可写余量
     context_session_summary_ttl_days: int = 30  # 会话摘要条目的 TTL（到期且被滚动摘要覆盖后才归档）
     context_session_summary_keep: int = 10  # 每项目保留的最近会话摘要条数（超出且被覆盖才归档）
 
@@ -279,6 +289,7 @@ class Config:
             "context_inject_related_max_chars",
             "context_frequency_cap",
             "context_archive_ttl_days",
+            "context_archive_min_free_mb",
             "context_session_summary_ttl_days",
             "context_session_summary_keep",
             "context_promotion_min_successes",
@@ -289,6 +300,7 @@ class Config:
         for name in (
             "context_min_confidence",
             "context_vector_min_similarity",
+            "context_reranker_min_score",
             "context_promotion_similarity_threshold",
         ):
             if not self._is_unit_interval(getattr(self, name)):
@@ -388,10 +400,13 @@ class Config:
             "embedding_dim": self.embedding_dim,
             "embedding_query_prefix": self.embedding_query_prefix,
             "embedding_doc_prefix": self.embedding_doc_prefix,
+            "context_reranker_model_dir": self.context_reranker_model_dir,
+            "context_reranker_min_score": self.context_reranker_min_score,
             "context_l0_max_chars": self.context_l0_max_chars,
             "context_l1_max_chars": self.context_l1_max_chars,
             "context_l2_max_chars": self.context_l2_max_chars,
             "context_mode": self.context_mode,
+            "knowledge_structure_mode": self.knowledge_structure_mode,
             "adapter": self.adapter,
             "context_inject_max_chars": self.context_inject_max_chars,
             "context_inject_max_items": self.context_inject_max_items,
@@ -415,6 +430,7 @@ class Config:
             "context_frequency_cap": self.context_frequency_cap,
             "context_project_aliases": self.context_project_aliases,
             "context_archive_ttl_days": self.context_archive_ttl_days,
+            "context_archive_min_free_mb": self.context_archive_min_free_mb,
             "context_session_summary_ttl_days": self.context_session_summary_ttl_days,
             "context_session_summary_keep": self.context_session_summary_keep,
             "context_promotion_min_successes": self.context_promotion_min_successes,

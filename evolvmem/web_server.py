@@ -22,24 +22,107 @@ Run:
 
 import argparse
 import json
+import logging
+import os
 import re
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import time
+from functools import wraps
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 from evolvmem.config import Config
-from evolvmem.context_models import ContextMode, ContextServiceError, parse_context_mode
+from evolvmem.context_models import (
+    ContextMode,
+    ContextServiceError,
+    ContextValidationError,
+    parse_context_mode,
+)
 from evolvmem.context_service import ContextService
 from evolvmem.context_store import ContextStore
 from evolvmem.legacy_compat import LegacyCompatibilityFacade
 from evolvmem.project_store import ProjectStore, ProjectStoreError
+from evolvmem.trust_views import TrustViews
 from evolvmem.web_auth import AuthSettings, WebAuth
+
+_BUSINESS_WAIT_SECONDS = 5
+_LOG = logging.getLogger(__name__)
+
+# --- 只读接口短缓存：首页三个聚合接口原来每次 15-25s，命中缓存后毫秒级 ---
+import threading as _threading
+import time as _time
+
+_READ_CACHE: dict = {}
+_READ_CACHE_LOCK = _threading.Lock()
+_READ_CACHE_TTL = 60.0
+_READ_CACHE_MAX = 96
+
+
+def _read_cache_get(key):
+    now = _time.time()
+    with _READ_CACHE_LOCK:
+        item = _READ_CACHE.get(key)
+        if item is None:
+            return None
+        stamp, value, ttl = item
+        if now - stamp > ttl:
+            _READ_CACHE.pop(key, None)
+            return None
+        return value
+
+
+def _read_cache_put(key, value, ttl=None):
+    with _READ_CACHE_LOCK:
+        if len(_READ_CACHE) >= _READ_CACHE_MAX:
+            for stale in list(_READ_CACHE)[: max(1, _READ_CACHE_MAX // 3)]:
+                _READ_CACHE.pop(stale, None)
+        _READ_CACHE[key] = (_time.time(), value, _READ_CACHE_TTL if ttl is None else ttl)
+
+
+def _read_cache_clear():
+    with _READ_CACHE_LOCK:
+        _READ_CACHE.clear()
+
+_READ_REFRESHING = set()
+
+
+def _read_cache_swr(key, compute, ttl):
+    """先返回旧值，再在后台刷新：命中过期数据时请求不被 20s 的聚合拖住。"""
+    now = _time.time()
+    with _READ_CACHE_LOCK:
+        item = _READ_CACHE.get(key)
+        if item is not None:
+            stamp, value, item_ttl = item
+            if now - stamp <= item_ttl:
+                return value
+            if key not in _READ_REFRESHING:
+                _READ_REFRESHING.add(key)
+
+                def _refresh():
+                    try:
+                        _read_cache_put(key, compute(), ttl)
+                    except Exception:
+                        pass
+                    finally:
+                        with _READ_CACHE_LOCK:
+                            _READ_REFRESHING.discard(key)
+
+                _threading.Thread(target=_refresh, daemon=True).start()
+            return value
+    value = compute()
+    _read_cache_put(key, value, ttl)
+    return value
+
+
 
 _STATIC_INDEX = Path(__file__).parent / "web_static" / "index.html"
 _STATIC_SIGNAL = _STATIC_INDEX.parent / "designs" / "signal.html"
 _STATIC_ARCH = Path(__file__).parent / "web_static" / "architecture.html"
+_STATIC_TRUST = _STATIC_INDEX.parent / "designs" / "trust.html"
 _INSIGHT_ASSETS = {'/insights.js': 'text/javascript', '/insights.css': 'text/css',
-                   '/auth.js': 'text/javascript'}
+                   '/auth.js': 'text/javascript', '/trust.js': 'text/javascript',
+                   '/trust.css': 'text/css'}
 _DESIGN_NAMES = ('orbit', 'atlas', 'halo', 'signal', 'nocturne')
 _DESIGN_ASSETS = {
     'index.html': 'text/html', 'common.css': 'text/css',
@@ -313,11 +396,15 @@ def api_resolutions(
 ) -> list[dict]:
     """List resolution review rows with a content preview for human triage.
 
-    params: state (pending|accepted|rejected|not_required|all; default
-    pending), limit (default 500, capped at 1000). Key/value come from the
-    mapped legacy projection row — the shape the console user recognises —
+    params: state (pending|accepted|rejected|not_required|all|unreviewed;
+    default pending), limit (default 500, capped at 1000). Key/value come from
+    the mapped legacy projection row — the shape the console user recognises —
     with the Context identity key and l0 layer as fallback for unmapped rows.
     Evidence is the resolver's bounded public projection only.
+
+    ``state=unreviewed`` lists workstream rows that have no resolution row at
+    all: without it those rows could never be reached by the review API the
+    ownership gate trusts.
     """
     state = params.get("state", "pending")
     try:
@@ -325,6 +412,9 @@ def api_resolutions(
     except (TypeError, ValueError):
         limit = 500
     limit = max(1, min(limit, 1000))
+
+    if state == "unreviewed":
+        return _unreviewed_resolution_payload(store, limit)
 
     where = "WHERE r.review_state=?" if state in _REVIEW_STATES else ""
     args: tuple = (state,) if state in _REVIEW_STATES else ()
@@ -394,47 +484,185 @@ def api_resolutions(
     return out
 
 
-def _parse_expected_revision(body: dict) -> int | None:
+def _unreviewed_resolution_payload(store: ContextStore, limit: int) -> list[dict]:
+    """Non-deleted project claims with no resolution row, shaped as review entries.
+
+    These are exactly the rows the ownership gate must treat as unverified until
+    a human reviews them, and the gate does not care about content type: every
+    project-owned row without a resolution is held. The standalone review API
+    therefore lists them all (not only workstream checkpoints) so it agrees with
+    the knowledge page's queue; the same payload shape keeps the console's
+    accept/reject controls usable. Nothing here writes or reclassifies a row.
+    """
+    rows = store._connection().execute(
+        "SELECT i.id AS item_id, i.identity_key, i.content_type, i.project,"
+        " i.status, i.created_at "
+        "FROM context_items i "
+        "LEFT JOIN context_project_resolutions r ON r.item_id = i.id "
+        "WHERE r.item_id IS NULL AND i.project != '' AND i.status != 'deleted' "
+        "ORDER BY i.id LIMIT ?",
+        (limit,),
+    ).fetchall()
+    if not rows:
+        return []
+    ids = [int(row["item_id"]) for row in rows]
+    marks = ",".join("?" for _ in ids)
+    l0_by_item: dict[int, str] = {}
+    for layer_row in store._connection().execute(
+        "SELECT item_id, content FROM context_layers "
+        f"WHERE layer='l0' AND item_id IN ({marks})",
+        tuple(ids),
+    ).fetchall():
+        l0_by_item[int(layer_row["item_id"])] = layer_row["content"]
+    return [
+        {
+            "item_id": int(row["item_id"]),
+            "legacy_id": None,
+            "legacy_available": False,
+            "key": row["identity_key"],
+            "value": l0_by_item.get(int(row["item_id"]), ""),
+            "item_status": row["status"],
+            "current_project": row["project"],
+            "content_type": row["content_type"],
+            "resolution_state": "none",
+            "review_state": "none",
+            "proposed_project": "",
+            "resolved_project": "",
+            "confidence": "none",
+            "method": "",
+            "evidence": [],
+            "revision": 0,
+            "reviewed_at": None,
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+def _parse_expected_revision(body: dict, *, allow_zero: bool = False) -> int | None:
     expected = body.get("expected_revision")
-    if isinstance(expected, bool) or not isinstance(expected, int) or expected < 1:
+    if isinstance(expected, bool) or not isinstance(expected, int):
         return None
-    return expected
+    if expected == 0:
+        return 0 if allow_zero else None
+    return expected if expected >= 1 else None
 
 
 def api_resolution_accept(
     service: ContextService, item_id: int, body: dict
 ) -> dict:
-    """Human-accept one pending resolution into a registered project (CAS)."""
+    """Human-accept one resolution into a registered project (exact CAS).
+
+    ``expected_revision`` is always honoured: ``0`` means "the unreviewed queue
+    says there is no resolution row yet" and creates exactly one row (a
+    concurrent review loses with ``revision_conflict``); a positive value is the
+    ordinary CAS against the existing row, so a duplicate or stale acceptance
+    fails closed instead of overwriting the first reviewer's decision.
+    """
     project = str(body.get("project", "")).strip()
-    expected = _parse_expected_revision(body)
+    expected = _parse_expected_revision(body, allow_zero=True)
     if not project:
         return {"ok": False, "error": "invalid_project"}
     if expected is None:
         return {"ok": False, "error": "invalid_revision"}
     try:
         with service.store.transaction():
-            _project_store(service).accept_resolution(
-                item_id, project, expected_revision=expected
-            )
+            store = _project_store(service)
+            if expected == 0:
+                store.review_item_project(
+                    item_id, project, expected_revision=0
+                )
+            else:
+                store.accept_resolution(
+                    item_id, project, expected_revision=expected
+                )
     except ProjectStoreError as exc:
-        return {"ok": False, "error": exc.code}
+        # Preserve the legacy error contract: a missing item was always
+        # reported as a missing resolution row.
+        code = "resolution_not_found" if exc.code == "item_not_found" else exc.code
+        return {"ok": False, "error": code}
     return {"ok": True, "item_id": item_id, "resolved_project": project}
+
+
+def api_decision_window_get(service: ContextService, item_id: int) -> dict:
+    """Read-only temporal window for one exact item; never writes.
+
+    The GET route must not accept window fields at all: a read that could
+    mutate data is a defect, so writes only exist on the POST helper below.
+    """
+    if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
+        return {"ok": False, "error": "invalid_id"}
+    try:
+        payload = service.decision_window(item_id)
+    except ContextValidationError as exc:
+        return {"ok": False, "error": str(exc)}
+    except ContextServiceError as exc:
+        return {"ok": False, "error": exc.code}
+    if payload is None:
+        return {"ok": False, "error": "item_not_found"}
+    return {"ok": True, **payload}
+
+
+def api_decision_window(service: ContextService, body: dict) -> dict:
+    """Write (and read back) one item's temporal validity; partial updates.
+
+    Only the window fields actually present in ``body`` are touched, so a POST
+    that carries just ``effective_from`` preserves the stored ``effective_until``
+    and ``occurred_at``. Passing a field as ``null`` clears it. Values are
+    normalized to UTC by the service; project, status, and content are never
+    touched.
+    """
+    item_id = body.get("id")
+    if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id < 1:
+        return {"ok": False, "error": "invalid_id"}
+    field_names = ("effective_from", "effective_until", "occurred_at", "mentioned_at")
+    writes = {name: body[name] for name in field_names if name in body}
+    if not writes:
+        try:
+            payload = service.decision_window(item_id)
+        except ContextValidationError as exc:
+            return {"ok": False, "error": str(exc)}
+        except ContextServiceError as exc:
+            return {"ok": False, "error": exc.code}
+    else:
+        try:
+            payload = service.set_decision_window(item_id, **writes)
+        except ContextValidationError as exc:
+            return {"ok": False, "error": str(exc)}
+        except ContextServiceError as exc:
+            return {"ok": False, "error": exc.code}
+    if payload is None:
+        return {"ok": False, "error": "item_not_found"}
+    return {"ok": True, **payload}
 
 
 def api_resolution_reject(
     service: ContextService, item_id: int, body: dict
 ) -> dict:
-    """Human-reject one pending resolution; the item's project stays put."""
-    expected = _parse_expected_revision(body)
+    """Human-reject one resolution; the item's project stays put.
+
+    ``expected_revision`` is always honoured: ``0`` means the unreviewed queue
+    reports no resolution row yet, so exactly one rejected row is created (a
+    concurrent confirm/reject loses with ``revision_conflict``); a positive
+    value is the ordinary CAS against the existing row. Rejecting never moves
+    the item, its identity key, or its content, so a mislabeled historical row
+    can be refused in place.
+    """
+    expected = _parse_expected_revision(body, allow_zero=True)
     if expected is None:
         return {"ok": False, "error": "invalid_revision"}
     try:
         with service.store.transaction():
-            _project_store(service).reject_resolution(
-                item_id, expected_revision=expected
-            )
+            store = _project_store(service)
+            if expected == 0:
+                store.reject_item_project(item_id, expected_revision=0)
+            else:
+                store.reject_resolution(item_id, expected_revision=expected)
     except ProjectStoreError as exc:
-        return {"ok": False, "error": exc.code}
+        # Preserve the legacy error contract: a missing item was always
+        # reported as a missing resolution row.
+        code = "resolution_not_found" if exc.code == "item_not_found" else exc.code
+        return {"ok": False, "error": code}
     return {"ok": True, "item_id": item_id, "review_state": "rejected"}
 
 
@@ -1023,23 +1251,344 @@ def api_hard_delete(facade: LegacyCompatibilityFacade, mem_id: int) -> dict:
 # ---- HTTP layer ----
 
 _MEM_ACTION_RE = re.compile(r"^/api/memory/(\d+)/(update|archive|restore|delete|hard_delete)$")
-_RES_ACTION_RE = re.compile(r"^/api/resolution/(\d+)/(accept|reject)$")
+# Both the legacy singular route and the plural route the /trust UI uses are
+# served by the same handler, so existing callers keep working.
+_RES_ACTION_RE = re.compile(r"^/api/resolutions?/(\d+)/(accept|reject)$")
 _MEM_CONTEXT_RE = re.compile(r"^/api/memory/(\d+)/context$")
 
-_BODY_LIMIT = 64 * 1024
+_BODY_LIMIT = 512 * 1024
 
 
 def make_handler(service: ContextService):
     """Build the handler owning a ContextService compatibility facade."""
     facade = service.legacy_facade()
     store = service.store
-    auth = WebAuth(AuthSettings.load(service.config.data_dir))
+    company_sso = os.environ.get('EVOLVMEM_COMPANY_SSO', '') == '1'
+    if company_sso:
+        from evolvmem.company_sso import CompanyAuth
+        auth = CompanyAuth(AuthSettings.load(service.config.data_dir))
+    else:
+        auth = WebAuth(AuthSettings.load(service.config.data_dir))
+    views = TrustViews(service)
+    from evolvmem.product_policy import load_policy
+    from evolvmem.console_access import configured_console, configured_session_store, is_pg_control_configured
+    from evolvmem.knowledge_console import ConsoleError, ConsoleService
+    from evolvmem.manual_experience_search import configured_search
+    from evolvmem.web_sessions import PersistentSessions, SessionStoreError
+    import getpass
+    pg_mode = is_pg_control_configured()
+    console_sessions = load_policy().console_enabled
+    if company_sso and (not pg_mode or not console_sessions):
+        raise ValueError('company_sso_requires_pg_console_control')
+    # Browser preconnects may open a socket without sending an HTTP request.
+    # Parse those sockets independently, but retain serialized use of this
+    # service's shared SQLite connections and transaction state.
+    business_lock = threading.RLock()
+    auth_lock = threading.RLock()
+    console = None
+    persistence_ready = company_sso or not auth.enabled
+    enabling_persistence = False
+
+    def ensure_control_plane_ready():
+        nonlocal console, persistence_ready, enabling_persistence
+        if console is not None and (persistence_ready or enabling_persistence):
+            return console
+        with auth_lock:
+            if console is None:
+                try:
+                    if pg_mode:
+                        console = configured_console(
+                            owner_data_dir=service.config.data_dir,
+                            history_environ=dict(os.environ),
+                            experience_search=configured_search(service.config),
+                        )
+                    else:
+                        console = ConsoleService(
+                            os.environ.get('EVOLVMEM_CONSOLE_REGISTRY', str(Path.home()/'.config/evolvmem-console/users.db')),
+                            (os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID') or '').strip() or getpass.getuser(),
+                            service.config.data_dir,
+                            os.environ.get('EVOLVMEM_LAN_DATA_DIR', str(Path.home()/'.local/share/evolvmem-lan')),
+                            dict(os.environ), experience_search=configured_search(service.config))
+                except ConsoleError as exc:
+                    if pg_mode or exc.code == 'pg_control_unavailable':
+                        raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+                    raise
+            if not persistence_ready and not enabling_persistence:
+                enabling_persistence = True
+                try:
+                    store_obj = configured_session_store(
+                        console, auth.persistence_scope(),
+                        console_sessions=console_sessions,
+                        fallback_sqlite_path=service.config.data_dir/'web-sessions.db',
+                    )
+                    auth.enable_persistence(store_obj)
+                    persistence_ready = True
+                except SessionStoreError as exc:
+                    if pg_mode or exc.code == 'pg_control_unavailable':
+                        if pg_mode:
+                            console = None
+                        raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+                    raise
+                finally:
+                    enabling_persistence = False
+            elif pg_mode and load_policy().console_enabled and not enabling_persistence:
+                try:
+                    if not console.registry_ready():
+                        console = None
+                        raise SessionStoreError('pg_control_unavailable', message='PG 不可用')
+                except ConsoleError:
+                    console = None
+                    raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+            return console
+
+    def observe_console_login(open_id, name):
+        if load_policy().console_enabled:
+            ensure_control_plane_ready().observe_login(open_id, name)
+    auth.login_observer = observe_console_login
+    def session_identity_allowed(open_id):
+        try:
+            if load_policy().console_enabled != console_sessions:
+                raise SessionStoreError()
+            return ensure_control_plane_ready().login_allowed(open_id) if console_sessions else True
+        except SessionStoreError:
+            raise
+        except ConsoleError as exc:
+            if pg_mode or exc.code == 'pg_control_unavailable':
+                raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+            raise SessionStoreError() from None
+        except Exception:
+            if pg_mode:
+                raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+            raise SessionStoreError() from None
+    def session_write_allowed(conn, open_id):
+        if load_policy().console_enabled != console_sessions:
+            raise SessionStoreError()
+        return ensure_control_plane_ready().login_allowed_in_transaction(conn, open_id) if console_sessions else True
+    auth.session_validator = session_identity_allowed
+    auth.session_write_validator = session_write_allowed
+    if company_sso:
+        def native_account_status(open_id):
+            try:
+                current = ensure_control_plane_ready()
+                actor = current._pg_store.actor_by_open_id(current._expected_owner_id, open_id)
+                if actor is None:
+                    return 'pending'
+                return 'ready' if actor['enabled'] else 'disabled'
+            except SessionStoreError:
+                raise
+            except Exception:
+                raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+        auth.native_status = native_account_status
+    try:
+        ensure_control_plane_ready()
+    except SessionStoreError as exc:
+        if pg_mode and exc.code == 'pg_control_unavailable':
+            _LOG.warning('PostgreSQL control plane unavailable at startup; requests will fail closed (503) and retry automatically')
+        else:
+            raise
+
+    def serialized(method):
+        @wraps(method)
+        def call(self, *args, **kwargs):
+            self._parsed_body = None
+            self.prepared_extraction = None
+            parsed = urlparse(self.path)
+            if company_sso and auth.admit(self, parsed):
+                return
+            policy = load_policy()
+            if parsed.path == '/v2' or parsed.path.startswith(('/v2/', '/api/console-v2')):
+                from evolvmem.web_v2.http_router import handle_web_v2_request
+                if handle_web_v2_request(
+                    self, parsed=parsed, policy=policy, auth=auth,
+                    auth_lock=auth_lock, ensure_control_plane_ready=ensure_control_plane_ready,
+                ):
+                    return
+            console_path = parsed.path == '/api/knowledge-console' or parsed.path.startswith('/api/knowledge-console/')
+            if console_path:
+                if self.command == 'GET':
+                    with auth_lock:
+                        if auth.handle_get(self, parsed):
+                            return
+                if not policy.console_enabled:
+                    self._send_json({'ok':False,'error':'knowledge_console_disabled'}, 410)
+                    return
+                session = auth.session(self) if auth.enabled else None
+                if not auth.enabled or not session:
+                    self._send_json({'ok':False,'error':'login_required'}, 401)
+                    return
+                if self.command not in ('GET', 'POST'):
+                    self._send_json({'ok':False,'error':'method_not_allowed'}, 405)
+                    return
+                params = {k:v[0] for k,v in parse_qs(parsed.query).items()}
+                if any(len(v)!=1 for v in parse_qs(parsed.query).values()):
+                    self._send_json({'ok':False,'error':'duplicate_query_parameter'}, 400)
+                    return
+                if self.command == 'POST':
+                    if not auth._valid_csrf(self, session):
+                        self._send_json({'ok':False,'error':'invalid_csrf'}, 403)
+                        return
+                    body, failed = self._read_body()
+                    if failed: return
+                    if not isinstance(body, dict):
+                        self._send_json({'ok':False,'error':'invalid_request'}, 400)
+                        return
+                    if params:
+                        if params != {'inspect':'1'}:
+                            self._send_json({'ok':False,'error':'invalid_query'}, 400)
+                            return
+                        body = {**body, 'inspect':'1'}
+                    params = body
+                rel_console_path = unquote(parsed.path[len('/api/knowledge-console'):] or '/')
+                if rel_console_path == '/review-inbox' or rel_console_path.startswith('/review-inbox/'):
+                    from evolvmem.experience_v2.gate.review_http import dispatch_review_inbox
+                    status, content_type, body = dispatch_review_inbox(
+                        ensure_control_plane_ready(), policy, self.command, rel_console_path, params, session)
+                else:
+                    status, content_type, body = ensure_control_plane_ready().dispatch(
+                        self.command, rel_console_path, params, session)
+                if isinstance(body, dict):
+                    if parsed.path.endswith('/me') and status == 200:
+                        body['policy'] = {**body.get('policy', {}), **policy.as_dict()}
+                    self._send_json(body, status)
+                else:
+                    self.send_response(status)
+                    self.send_header('Content-Type', content_type)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.end_headers()
+                    self.wfile.write(body)
+                return
+            if self.command == 'GET':
+                with auth_lock:
+                    if auth.handle_get(self, parsed): return
+                if policy.console_enabled:
+                    if parsed.path in ('/', '/index.html'):
+                        from evolvmem.web_v2.http_router import serve_v2_index
+                        serve_v2_index(self)
+                        return
+                    if parsed.path in ('/v1', '/v1/', '/designs/signal.html'):
+                        self._send_html((_STATIC_INDEX.parent/'knowledge-console.html').read_text(encoding='utf-8'))
+                        return
+                    if parsed.path in ('/knowledge-console.js','/knowledge-console.css','/history-library.js','/history-library.css','/principles.js','/nebula.js','/review-inbox.js','/review-inbox.css'):
+                        asset=_STATIC_INDEX.parent/parsed.path.lstrip('/')
+                        data=asset.read_bytes()
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/css' if asset.suffix=='.css' else 'text/javascript')
+                        self.send_header('Content-Length', str(len(data)))
+                        self.send_header('Cache-Control','no-store')
+                        self.send_header('X-Content-Type-Options','nosniff')
+                        self.end_headers();self.wfile.write(data)
+                        return
+                    if parsed.path in ('/workflow','/workflow/','/workflow-diagram','/architecture','/architecture.html','/history','/history/'):
+                        self.send_response(302)
+                        self.send_header('Location','/#history' if parsed.path.startswith('/history') else '/#principles')
+                        self.send_header('Content-Length','0');self.end_headers()
+                        return
+            if not policy.legacy_web_enabled and not parsed.path.startswith('/auth/'):
+                self._send_json({'ok':False,'error':'legacy_web_disabled'},410)
+                return
+            if self.command == 'GET':
+                # Login and static files do not use the shared database. They
+                # must remain reachable while a business request is working.
+                with auth_lock:
+                    if auth.handle_get(self, parsed):
+                        return
+                if not parsed.path.startswith('/api/'):
+                    return method(self, *args, **kwargs)
+                from evolvmem.web_reads import snapshot
+                started = time.monotonic()
+                try:
+                    with snapshot(service.config, source=service) as reader:
+                        self.read_service = reader
+                        return method(self, *args, **kwargs)
+                finally:
+                    self.read_service = None
+                    elapsed = time.monotonic() - started
+                    if elapsed >= 2:
+                        _LOG.warning('Slow web read %s %.3fs', parsed.path, elapsed)
+            else:
+                with auth_lock:
+                    if self.command == 'POST' and parsed.path == '/auth/logout':
+                        auth.logout(self)
+                        return
+                    if not auth.require_write(self):
+                        return
+            if self.command == 'POST':
+                body, failed = self._read_body()
+                if failed:
+                    return
+                self._parsed_body = (body, False)
+                from evolvmem.web_reads import is_preview, snapshot
+                if is_preview(parsed.path, body):
+                    started = time.monotonic()
+                    try:
+                        with snapshot(service.config, source=service) as reader:
+                            self.read_service = reader
+                            return method(self, *args, **kwargs)
+                    finally:
+                        self.read_service = None
+                        elapsed = time.monotonic() - started
+                        if elapsed >= 2:
+                            _LOG.warning('Slow web preview %s %.3fs', parsed.path, elapsed)
+                if parsed.path == '/api/knowledge/skills/extraction/verify':
+                    # Old combined endpoint: expensive inference first on an
+                    # isolated snapshot, then only persist under the write lock.
+                    from evolvmem.extraction_preview import preview
+                    try:
+                        if not isinstance(body, dict):
+                            raise ValueError('invalid_request')
+                        with snapshot(service.config, source=service) as reader:
+                            self.prepared_extraction = preview(reader, {
+                                'messages': body.get('messages'),
+                                'project': str(body.get('project') or ''),
+                            })
+                    except ValueError as error:
+                        self._send_json({'ok': False, 'error': str(error)}, 400)
+                        return
+                    except Exception as error:
+                        self._send_json({'ok': False, 'error': _bounded_error(error)}, 500)
+                        return
+            if not business_lock.acquire(timeout=_BUSINESS_WAIT_SECONDS):
+                self._send_json({'ok': False, 'error': 'service_busy'}, 503,
+                                headers=(('Retry-After', '5'),))
+                return
+            started = time.monotonic()
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                business_lock.release()
+                elapsed = time.monotonic() - started
+                if elapsed >= 2:
+                    # Paths and timing only: no query, body or credentials.
+                    _LOG.warning('Slow web request %s %s %.3fs', self.command, parsed.path, elapsed)
+        @wraps(method)
+        def guarded_call(self, *args, **kwargs):
+            try:
+                if pg_mode and not company_sso:
+                    ensure_control_plane_ready()
+                return call(self, *args, **kwargs)
+            except SessionStoreError as exc:
+                self.close_connection = True
+                if exc.code == 'pg_control_unavailable':
+                    self._send_json({'ok': False, 'error': 'pg_control_unavailable', 'message': 'PG 不可用', **({'central_sso': True} if company_sso else {})}, 503)
+                else:
+                    self._send_json({'ok': False, 'error': 'session_store_unavailable', **({'central_sso': True} if company_sso else {})}, 503)
+        return guarded_call
 
     class MemoryWebHandler(BaseHTTPRequestHandler):
         server_version = "EvolvMemWeb/1.0"
+        timeout = 10
+
+        def send_header(self, keyword, value):
+            if company_sso and keyword.lower() == 'cache-control':
+                value = 'private, no-store'
+            super().send_header(keyword, value)
 
         def end_headers(self):
             self.send_header("Referrer-Policy", "no-referrer")
+            if company_sso:
+                self.send_header('Vary', 'Cookie')
             super().end_headers()
 
         def _send_json(self, payload, status=200, headers=()):
@@ -1070,14 +1619,28 @@ def make_handler(service: ContextService):
             A failure response is already sent when the second element is
             True, so callers just ``return``.
             """
-            length = int(self.headers.get("Content-Length") or 0)
+            if getattr(self, '_parsed_body', None) is not None:
+                return self._parsed_body
+            lengths = self.headers.get_all('Content-Length', [])
+            if (self.headers.get_all('Transfer-Encoding', []) or len(lengths) > 1
+                    or lengths and (len(lengths[0]) > 20 or not lengths[0].isascii() or not lengths[0].isdigit())):
+                self.close_connection = True
+                self._send_json({'ok': False, 'error': 'invalid_body_length'}, 400)
+                return None, True
+            length = int(lengths[0]) if lengths else 0
             if length > _BODY_LIMIT:
+                self.close_connection = True
                 self._send_json({"ok": False, "error": "body too large"}, 413)
                 return None, True
             if not length:
                 return {}, False
             try:
-                return json.loads(self.rfile.read(length).decode("utf-8")), False
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    self.close_connection = True
+                    self._send_json({'ok': False, 'error': 'incomplete_body'}, 400)
+                    return None, True
+                return json.loads(raw.decode("utf-8")), False
             except (ValueError, UnicodeDecodeError):
                 self._send_json({"ok": False, "error": "invalid JSON"}, 400)
                 return None, True
@@ -1085,10 +1648,99 @@ def make_handler(service: ContextService):
         def log_message(self, fmt, *args):  # keep console quiet
             pass
 
+        @serialized
         def do_GET(self):
+            read_service = getattr(self, 'read_service', None) or service
+            store = read_service.store
+            facade = read_service.legacy_facade()
+            views = TrustViews(read_service)
             parsed = urlparse(self.path)
             path = parsed.path
-            if auth.handle_get(self, parsed):
+            if path.startswith('/api/project-modules'):
+                from evolvmem.project_module_web import dispatch
+                try:
+                    self._send_json(dispatch(read_service, 'GET', path, {k: v[0] for k, v in parse_qs(parsed.query).items()}))
+                except ValueError as exc:
+                    self._send_json({'ok': False, 'error': str(exc)}, 400)
+                return
+            if path == '/api/overview':
+                from evolvmem.capability_web import overview
+                self._send_json(overview(read_service))
+                return
+            if path in ('/api/capabilities', '/api/project-archives'):
+                from evolvmem.capability_web import capabilities
+                from evolvmem.project_archive_web import project_archives
+                reader = capabilities if path == '/api/capabilities' else project_archives
+                try:
+                    self._send_json(reader(read_service, {k: v[0] for k, v in parse_qs(parsed.query).items()}))
+                except ValueError as exc:
+                    self._send_json({'ok': False, 'error': str(exc)}, 400)
+                return
+            archive_match = re.fullmatch(r'/api/project-archives/(.+)', path)
+            if archive_match:
+                from evolvmem.project_archive_web import project_archive
+                try:
+                    self._send_json(project_archive(read_service, unquote(archive_match.group(1)),
+                                                    {k: v[0] for k, v in parse_qs(parsed.query).items()}))
+                except ValueError as exc:
+                    status = 404 if str(exc) == 'project_not_registered' else 409 if str(exc) == 'project_ambiguous' else 400
+                    self._send_json({'ok': False, 'error': str(exc)}, status)
+                return
+            if path.startswith('/api/history-candidate/') or path == '/history' or path.startswith('/history/'):
+                # Additive read-only history candidate: owner-session HTML entry
+                # plus the headless JSON/token fallback. Existing routes and all
+                # write paths are untouched. Fail-closed when auth is disabled.
+                from evolvmem.history_candidate_web import dispatch as history_json_dispatch
+                from evolvmem.history_candidate_view import handle as history_view_handle
+                params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                session = auth.session(self) if auth.enabled else None
+                owner_verified = bool(auth.enabled and session and auth.can_write(session))
+                if path.startswith('/api/history-candidate/'):
+                    try:
+                        status, payload = history_json_dispatch(
+                            'GET', path, params, self.headers, owner_verified=owner_verified)
+                    except Exception:
+                        status, payload = 500, {'ok': False, 'error': 'history_candidate_internal_error'}
+                    self._send_json(payload, status)
+                else:
+                    try:
+                        status, content_type, body = history_view_handle(
+                            'GET', path, params, owner_verified=owner_verified,
+                            auth_enabled=auth.enabled)
+                    except Exception:
+                        status, content_type, body = 500, 'text/html; charset=utf-8', 'history error'
+                    if isinstance(body, dict):
+                        self._send_json(body, status)
+                    else:
+                        data = body.encode('utf-8') if isinstance(body, str) else body
+                        self.send_response(status)
+                        self.send_header('Content-Type', content_type)
+                        self.send_header('Content-Length', str(len(data)))
+                        self.send_header('Cache-Control', 'no-store')
+                        self.end_headers()
+                        self.wfile.write(data)
+                return
+            if path.startswith('/api/knowledge/'):
+                self._knowledge('GET', path, {k: v[0] for k, v in parse_qs(parsed.query).items()})
+                return
+            if path == '/api/local-capture':
+                # Read-only local Codex capture state: counts, timing and error
+                # codes only. Never a payload, a path or any body text.
+                from evolvmem.local_codex_capture import status as capture_status
+                try:
+                    self._send_json(capture_status(read_service.config, store))
+                except Exception as exc:  # bounded surface, no internal detail
+                    self._send_json({"ok": False, "error": _bounded_error(exc)}, 500)
+                return
+            if path in ('/ui-feedback.js', '/history-library.js', '/history-library.css', '/knowledge.css', '/knowledge.js', '/learning.js', '/extraction.js', '/memory.js', '/projects.js', '/pipeline.js', '/principles.js', '/history-organization.js', '/cleaning.js', '/organization.js', '/knowledge-facts.js', '/project-knowledge.js', '/review-groups.js', '/knowledge-equivalence.js', '/project-review.js', '/organization-metrics.js', '/workflow.css', '/workflow-overview.js', '/capabilities.js', '/project-archives.js', '/project-library.css', '/refresh.css', '/refresh.js'):
+                asset = _STATIC_INDEX.parent / path.lstrip('/')
+                data = asset.read_bytes()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/css; charset=utf-8' if path.endswith('.css') else 'application/javascript; charset=utf-8')
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('Cache-Control', 'no-cache')
+                self.end_headers()
+                self.wfile.write(data)
                 return
             if path in ('/designs', '/designs/') or path.startswith('/designs/'):
                 name = 'index.html' if path in ('/designs', '/designs/') else path[len('/designs/'):]
@@ -1099,6 +1751,19 @@ def make_handler(service: ContextService):
                 data = asset.read_bytes()
                 self.send_response(200)
                 self.send_header('Content-Type', _DESIGN_ASSETS[name])
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('Cache-Control', 'no-cache')
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if path in ('/redesign', '/redesign/'):
+                asset = _STATIC_INDEX.parent / 'redesign' / 'index.html'
+                if not asset.is_file():
+                    self._send_json({'ok': False, 'error': 'redesign not found'}, 404)
+                    return
+                data = asset.read_bytes()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.send_header('Content-Length', str(len(data)))
                 self.send_header('Cache-Control', 'no-cache')
                 self.end_headers()
@@ -1124,7 +1789,7 @@ def make_handler(service: ContextService):
             detail = re.fullmatch(r'/api/(experiences|project-summaries|workstreams)/([\w-]+)', path)
             if path in insight_routes or detail:
                 try:
-                    model = service.insights()
+                    model = read_service.insights()
                     params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
                     if detail:
                         kind, identifier = detail.groups()
@@ -1146,19 +1811,27 @@ def make_handler(service: ContextService):
                 except Exception as exc:
                     self._send_json({'ok': False, 'error': _bounded_error(exc)}, 500)
                 return
-            if path in ("/organize", "/organize/"):
+            if path in ("/organize", "/organize/", "/knowledge", "/knowledge/", "/legacy", "/legacy/"):
+                view = parse_qs(parsed.query).get('view', ['projects'])[0]
+                if view not in ('projects', 'library', 'intake', 'rules', 'skill'):
+                    view = 'projects'
+                target = ('/' if path.rstrip('/') == '/legacy' else
+                          '/#knowledge/intake' if path.rstrip('/') == '/organize' else
+                          '/#knowledge/' + view)
                 self.send_response(302)
-                self.send_header('Location', '/#memories')
+                self.send_header('Location', target)
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('Content-Length', '0')
                 self.end_headers()
                 return
-            pages = {
-                '/': _STATIC_SIGNAL,
-                '/workflow': _STATIC_INDEX.parent / 'workflow.html',
-                '/workflow/': _STATIC_INDEX.parent / 'workflow.html',
-                '/workflow-diagram': _STATIC_INDEX.parent / 'workflow-diagram.html',
-            }
+            if path in ('/workflow', '/workflow/', '/workflow-diagram', '/architecture', '/architecture.html'):
+                self.send_response(302)
+                self.send_header('Location', '/#principles')
+                self.send_header('Content-Length', '0')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
+            pages = {'/': _STATIC_SIGNAL}
             if path in pages:
                 page = pages[path]
                 try:
@@ -1167,29 +1840,71 @@ def make_handler(service: ContextService):
                     self._send_json({"ok": False,
                                      "error": "page missing"}, 404)
                 return
-            if path in ("/architecture", "/architecture.html"):
+            if path in ("/trust", "/trust/"):
                 try:
-                    self._send_html(
-                        _STATIC_ARCH.read_text(encoding="utf-8"))
+                    self._send_html(_STATIC_TRUST.read_text(encoding="utf-8"))
                 except FileNotFoundError:
-                    self._send_json({"ok": False,
-                                     "error": "architecture.html missing"}, 404)
+                    self._send_json({"ok": False, "error": "trust page missing"}, 404)
+                return
+            if path == "/api/sync-chain":
+                try:
+                    self._send_json(views.sync_chain())
+                except Exception as exc:  # bounded surface; read-only view
+                    self._send_json({"ok": False, "error": _bounded_error(exc)}, 500)
+                return
+            if path == "/api/trust/projects":
+                try:
+                    self._send_json({"ok": True, "projects": views.projects()})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": _bounded_error(exc)}, 500)
+                return
+            if path == "/api/knowledge":
+                params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                try:
+                    result = views.knowledge(params.get("project", ""))
+                except Exception as exc:  # bounded surface; read-only view
+                    self._send_json({"ok": False, "error": _bounded_error(exc)}, 500)
+                    return
+                self._send_json(result, 200 if result.get("ok") else 400)
                 return
             if path == "/api/stats":
-                self._send_json(api_stats(facade, store, service.config))
+                self._send_json(api_stats(facade, store, read_service.config))
                 return
             if path == "/api/memories":
                 qs = parse_qs(parsed.query)
                 params = {k: v[0] for k, v in qs.items()}
-                self._send_json(api_memories(facade, params, store, service.config))
+                self._send_json(api_memories(facade, params, store, read_service.config))
                 return
             if path == "/api/projects":
-                self._send_json(api_projects(facade, store))
+                self._send_json(_read_cache_swr(
+                    ('projects',), lambda: api_projects(facade, store), 300.0))
                 return
             if path == "/api/resolutions":
                 qs = parse_qs(parsed.query)
                 params = {k: v[0] for k, v in qs.items()}
                 self._send_json(api_resolutions(facade, store, params))
+                return
+            if path == "/api/decision-window":
+                qs = parse_qs(parsed.query)
+                params = {k: v[0] for k, v in qs.items()}
+                # GET is read-only: any window parameter is rejected instead of
+                # being interpreted as a write.
+                if set(params) - {"id"}:
+                    self._send_json(
+                        {"ok": False, "error": "read_only_endpoint"}, 400
+                    )
+                    return
+                if "id" not in params:
+                    self._send_json({"ok": False, "error": "invalid_id"}, 400)
+                    return
+                try:
+                    item_id = int(params["id"])
+                except ValueError:
+                    self._send_json(
+                        {"ok": False, "error": "invalid_id"}, 400
+                    )
+                    return
+                self._send_json(api_decision_window_get(read_service, item_id))
                 return
             m = _MEM_CONTEXT_RE.match(path)
             if m:
@@ -1198,12 +1913,59 @@ def make_handler(service: ContextService):
                 return
             self._send_json({"ok": False, "error": "unknown endpoint"}, 404)
 
+        @serialized
         def do_POST(self):
+            read_service = getattr(self, 'read_service', None) or service
             path = urlparse(self.path).path
-            if path == "/auth/logout":
-                auth.logout(self)
+            if path.startswith('/api/history-candidate/') or path == '/history' or path.startswith('/history/'):
+                if path in ('/api/history-candidate/management/delete', '/api/history-candidate/management/restore'):
+                    session = auth.session(self) if auth.enabled else None
+                    if not (auth.enabled and session and auth.can_write(session)):
+                        self._send_json({'ok': False, 'error': 'history_management_forbidden'}, 403)
+                        return
+                    body, failed = self._read_body()
+                    if failed:
+                        return
+                    from evolvmem.history_candidate_web import dispatch as history_dispatch
+                    status, payload = history_dispatch('POST', path, body, self.headers, owner_verified=True)
+                    self._send_json(payload, status)
+                    return
+                self._send_json({'ok': False, 'error': 'history_candidate_method_not_allowed'}, 405)
                 return
-            if not auth.require_write(self):
+            if path.startswith('/api/knowledge/'):
+                body, failed = self._read_body()
+                if not failed:
+                    self._knowledge('POST', path, body)
+                return
+            if path.startswith('/api/project-modules'):
+                from evolvmem.project_module_web import dispatch
+                body, failed = self._read_body()
+                if failed:
+                    return
+                try:
+                    result = dispatch(service, 'POST', path, body)
+                    self._send_json({'ok': True, **result})
+                except ValueError as exc:
+                    self._send_json({'ok': False, 'error': str(exc)}, 409 if str(exc) == 'revision_conflict' else 400)
+                return
+            intake_match = re.fullmatch(r'/api/capabilities/intake/(\d+)/assign', path)
+            suggestion_match = re.fullmatch(r'/api/capability-categories/suggestions/(\d+)/(accept|reject)', path)
+            if intake_match or suggestion_match or path == '/api/capability-categories/suggestions':
+                body, failed = self._read_body()
+                if failed:
+                    return
+                try:
+                    from evolvmem.capability_web import assign_intake, create_category_suggestion, review_category_suggestion
+                    if intake_match:
+                        result = assign_intake(service, int(intake_match.group(1)), body)
+                    elif suggestion_match:
+                        result = review_category_suggestion(service, int(suggestion_match.group(1)), suggestion_match.group(2))
+                    else:
+                        result = {'suggestion_id': create_category_suggestion(service, body), 'status': 'pending'}
+                except ValueError as exc:
+                    self._send_json({'ok': False, 'error': str(exc)}, 400)
+                    return
+                self._send_json({'ok': True, **result})
                 return
             m = _MEM_ACTION_RE.match(path)
             if m:
@@ -1214,6 +1976,7 @@ def make_handler(service: ContextService):
                 self._handle_resolution_action(int(m.group(1)), m.group(2))
                 return
             if path in ("/api/resolutions/batch_accept",
+                        "/api/decision-window",
                         "/api/projects/register",
                         "/api/projects/display_name",
                         "/api/projects/display_names",
@@ -1225,6 +1988,8 @@ def make_handler(service: ContextService):
                 try:
                     if path == "/api/resolutions/batch_accept":
                         result = api_resolutions_batch_accept(service, body)
+                    elif path == "/api/decision-window":
+                        result = api_decision_window(service, body)
                     elif path == "/api/projects/register":
                         result = api_project_register(service, body)
                     elif path == "/api/projects/display_name":
@@ -1232,24 +1997,29 @@ def make_handler(service: ContextService):
                     elif path == "/api/projects/display_names":
                         result = api_projects_set_display_names(service, body)
                     elif path == "/api/projects/suggest_display_names":
-                        result = api_projects_suggest_display_names(service)
+                        result = api_projects_suggest_display_names(read_service)
                     else:
                         result = api_memories_organize_suggest(
-                            service, facade, body)
+                            read_service, read_service.legacy_facade(), body)
                 except Exception as exc:  # bounded surface; writes roll back
                     self._send_json({"ok": False, "error": _bounded_error(exc)},
                                     500)
                     return
+                if result.get("ok"):
+                    _read_cache_clear()
                 self._send_json(result, 200 if result.get("ok") else 400)
                 return
             self._send_json({"ok": False,
                              "error": "unknown endpoint"}, 404)
 
+        @serialized
         def _unsupported_write(self):
-            if auth.require_write(self):
-                self._send_json({"ok": False, "error": "method_not_allowed"}, 405)
+            self._send_json({"ok": False, "error": "method_not_allowed"}, 405)
 
         do_PUT = do_PATCH = do_DELETE = _unsupported_write
+
+        if company_sso:
+            do_HEAD = do_OPTIONS = _unsupported_write
 
         def _handle_memory_action(self, mem_id: int, action: str):
             body = {}
@@ -1276,6 +2046,31 @@ def make_handler(service: ContextService):
             self._send_json(result,
                             200 if result.get("ok") else 400)
 
+        def _knowledge(self, method, path, body, *, reader=None):
+            from evolvmem.knowledge_api import dispatch
+            from evolvmem.project_store import ProjectStoreError
+            try:
+                if self.prepared_extraction is not None and path == '/api/knowledge/skills/extraction/verify':
+                    from evolvmem.pipeline_skills import verify
+                    result = verify(service, 'extraction', body, prepared=self.prepared_extraction)
+                else:
+                    if method == 'GET':
+                        _key = ('knowledge', path, tuple(sorted((body or {}).items())))
+                        _target = reader or getattr(self, 'read_service', None) or service
+                        result = _read_cache_swr(
+                            _key, lambda: dispatch(_target, method, path, body), 45.0)
+                    else:
+                        _read_cache_clear()
+                        result = dispatch(reader or getattr(self, 'read_service', None) or service, method, path, body)
+                self._send_json(result)
+            except LookupError:
+                self._send_json({'ok': False, 'error': 'not_found'}, 404)
+            except (ValueError, ProjectStoreError) as error:
+                message = str(error)
+                self._send_json({'ok': False, 'error': message}, 409 if 'conflict' in message else 400)
+            except Exception as error:
+                self._send_json({'ok': False, 'error': _bounded_error(error)}, 500)
+
         def _handle_resolution_action(self, item_id: int, action: str):
             body, failed = self._read_body()
             if failed:
@@ -1289,10 +2084,16 @@ def make_handler(service: ContextService):
                 self._send_json({"ok": False, "error": _bounded_error(exc)},
                                 500)
                 return
+            if result.get("ok"):
+                _read_cache_clear()
             self._send_json(result,
                             200 if result.get("ok") else 400)
 
     return MemoryWebHandler
+
+
+def make_http_server(service, *, host="127.0.0.1", port=9377):
+    return ThreadingHTTPServer((host, port), make_handler(service))
 
 
 def run(port: int = 9377, data_dir: str | None = None,
@@ -1306,8 +2107,29 @@ def run(port: int = 9377, data_dir: str | None = None,
     service = ContextService(config)
     service.initialize(mode=_context_mode(config), adapter=config.adapter or "web")
     service._legacy_backend()
-    # 单线程服务：sqlite 连接不支持跨线程使用；本地单用户控制台无需并发
-    server = HTTPServer((host, port), make_handler(service))
+    rules = service.knowledge().rules
+    if not rules.path.exists():
+        rules.save({'expected_revision': rules.read()['revision']})
+    # 空闲浏览器连接独立等待；共享 service 的业务处理仍由 handler 串行执行。
+    server = make_http_server(service, host=host, port=port)
+
+    def _warm_read_cache():
+        try:
+            fac = service.legacy_facade()
+            _read_cache_swr(('projects',), lambda: api_projects(fac, service.store), 300.0)
+            from evolvmem.knowledge_api import dispatch as _kd
+            _read_cache_swr(('knowledge', '/api/knowledge/organization', ()),
+                            lambda: _kd(service, 'GET', '/api/knowledge/organization', {}), 45.0)
+        except Exception:
+            pass
+
+    from evolvmem.product_policy import load_policy
+    policy = load_policy()
+    if policy.legacy_web_enabled:
+        _threading.Thread(target=_warm_read_cache, daemon=True).start()
+    # 单个有界后台整理 worker：独立连接、独立线程；中断的任务在启动时回到队列
+    from evolvmem.auto_organization import OrganizationWorker
+    organization = OrganizationWorker(config).start() if policy.legacy_web_enabled and policy.ai_processing_enabled else None
     print(f"EvolvMem web console: http://{host}:{port} "
           f"(data: {config.db_path})")
     try:
@@ -1315,6 +2137,8 @@ def run(port: int = 9377, data_dir: str | None = None,
     except KeyboardInterrupt:
         pass
     finally:
+        if organization is not None:
+            organization.stop()
         server.server_close()
         service.close()
 

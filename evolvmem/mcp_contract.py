@@ -5,8 +5,9 @@ The registry is a pure function of (adapter, context mode, Context health):
 - legacy mode and adapters outside the cutover set (Codex/Kimi) expose only
   the six legacy ``memory_*`` tools; compat exposes no ``context_*`` tools.
 - Codex/Kimi shadow/primary with a ready ContextService additionally expose
-  the eight ``context_*`` tools (session start, search, exact read, status,
-  confirm, record outcome, archive project, sweep).
+  the nine ``context_*`` tools (session start, search, project mention
+  recall, exact read, status, confirm, record outcome, archive project,
+  sweep).
 - Codex/Kimi compat/shadow/primary additionally expose the five
   ``continuity_*`` tools — compat included, and no Context health
   requirement: continuity readiness (schema table + workspace identity key)
@@ -33,12 +34,13 @@ from evolvmem.context_models import (
     ContextServiceStatus,
 )
 from evolvmem.continuity_models import ContinuityAction
+from evolvmem.project_mention_recall import DEFAULT_MAX_CHARS
 
 CODEX_ADAPTER = "codex"
 KIMI_ADAPTER = "kimi"
 
 # 已完成 Context Core 切换、shadow/primary 下暴露 context_* 工具的 adapter
-CONTEXT_CORE_ADAPTERS = frozenset({CODEX_ADAPTER, KIMI_ADAPTER, "dsh"})
+CONTEXT_CORE_ADAPTERS = frozenset({CODEX_ADAPTER, KIMI_ADAPTER, "dsh", "lan"})
 
 _READ_ONLY: dict[str, object] = {"readOnlyHint": True}
 _WRITE_TOOL_ANNOTATIONS: dict[str, object] = {}
@@ -119,6 +121,16 @@ _EXPERIENCE_INSTRUCTIONS = (
 )
 _PRIMARY_INSTRUCTIONS += _EXPERIENCE_INSTRUCTIONS
 _PRIMARY_INSTRUCTIONS_KIMI += _EXPERIENCE_INSTRUCTIONS
+_DUAL_MEMORY_INSTRUCTIONS = (
+    ' Use context_project_recall or project_archive_get for project history and progress, '
+    'and capability_search for reusable capabilities. Read referenced cleaned dialogue '
+    'with conversation_read. knowledge_recall supports its kind routes only in legacy '
+    'knowledge mode; primary returns legacy_read_only with alternatives. The alternatives '
+    'do not preserve all legacy kind semantics. Use experience_recall for independently '
+    'verified cases and compare conditions.'
+)
+_PRIMARY_INSTRUCTIONS += _DUAL_MEMORY_INSTRUCTIONS
+_PRIMARY_INSTRUCTIONS_KIMI += _DUAL_MEMORY_INSTRUCTIONS
 
 # Degraded/invalid states: say memory is unavailable; never claim injection.
 # 续接不过这道门禁：降级说明绝不能让 agent 放弃仍可用的 continuity。
@@ -166,10 +178,11 @@ _LEGACY_TOOL_SPECS: tuple[McpToolSpec, ...] = (
     ),
     McpToolSpec(
         name="memory_status",
-        description="View memory system status: active count, total records, vector index status.",
+        description="View full memory diagnostics by default. On authenticated LAN, detail=revision returns only the authenticated identity and namespace revision for change detection; it does not assert health or authorize business operations. Authenticated LAN also supports detail=health for last-checked background diagnostics with explicit freshness.",
         input_schema={
             "type": "object",
-            "properties": {},
+            "properties": {"detail": {"type": "string", "enum": ["full", "revision"],
+                                      "default": "full"}},
         },
         annotations=_READ_ONLY,
     ),
@@ -296,6 +309,41 @@ _CONTEXT_SESSION_START_SPEC = McpToolSpec(
     annotations=_READ_ONLY,
 )
 
+_CAPABILITY_SEARCH_SPEC = McpToolSpec(
+    name="capability_search",
+    description="Search development memories by capability category. Source projects are provenance only, never a default retrieval boundary; the AI judges applicability to the current task.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Current development need"},
+            "project": {"type": "string", "description": "Optional explicit current source-project filter; omit for cross-project reuse"},
+            "module_id": {"type": "string", "description": "Optional registered business-module ID; technical categories remain independent"},
+            "categories": {
+                "type": "array",
+                "items": {"type": "string", "enum": [
+                    "frontend", "backend", "business_logic", "database",
+                    "architecture", "quality", "delivery",
+                ]},
+                "description": "Optional capability filters; omit to search all categories",
+            },
+            "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10},
+        },
+        "required": ["query"],
+    },
+    annotations=_READ_ONLY,
+)
+
+_PROJECT_ARCHIVE_GET_SPEC = McpToolSpec(
+    name="project_archive_get",
+    description="Read one project's current archive summary, development period and source-backed history events by exact project name or alias. Does not return development-capability memories.",
+    input_schema={
+        "type": "object",
+        "properties": {"project": {"type": "string", "description": "Registered project name or alias"}},
+        "required": ["project"],
+    },
+    annotations=_READ_ONLY,
+)
+
 _CONTEXT_SEARCH_SPEC = McpToolSpec(
     name="context_search",
     description="Search Context Core memory: thresholded hybrid retrieval returning context IDs, identity keys, L0 summaries, scores, and match metadata. L1/L2 bodies are never returned; use context_read with an exact ID.",
@@ -325,10 +373,71 @@ _CONTEXT_SEARCH_SPEC = McpToolSpec(
                 },
                 "description": "Optional content-type filter",
             },
+            "as_of": {
+                "type": "string",
+                "description": "Optional explicit historical read: ISO 8601 instant normalized to UTC. Returns decisions/events whose known validity window contains that instant (effective_until exclusive), including superseded ones; candidate/deleted/low-confidence items and project boundaries still apply. Omit for current recall, which excludes future and expired known windows.",
+            },
         },
         "required": ["query"],
     },
     annotations=_READ_ONLY,
+)
+
+_CONTEXT_PROJECT_RECALL_SPEC = McpToolSpec(
+    name="context_project_recall",
+    description="Read-only recall of bounded history for explicitly mentioned registered projects; never changes workspace bindings or continuity focus. In primary knowledge mode, resolves one project and returns its archive plus event_ids (project_events IDs, not Context IDs); selected_ids is empty. Use matched_projects and project_archive_get to inspect those events. Unknown or ambiguous projects return explicit errors. In legacy knowledge mode, returns up to two mentioned projects with recent workstream progress, selected Context IDs and ownership-trust diagnostics; unverified ownership is excluded. Legacy progress dates are UTC record times, not verified Git/deployment times.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Current task text; mentioned projects are resolved from this text alone",
+            },
+            "max_chars": {
+                "type": "integer",
+                "minimum": 1,
+                "default": DEFAULT_MAX_CHARS,
+                "description": "Total render budget shared by all mentioned projects",
+            },
+        },
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+    annotations=_READ_ONLY,
+)
+
+_CONTEXT_DECISION_WINDOW_SPEC = McpToolSpec(
+    name="context_decision_window",
+    description="Read or write one item's optional temporal validity (effective_from/effective_until, occurred_at, mentioned_at). Absent fields stay UNKNOWN and are never derived from created_at; all ISO 8601 values are normalized to UTC and effective_until is exclusive. Writes only these columns: project, status, and content are untouched. Default recall excludes future/expired known windows; context_search as_of reads an explicit historical instant.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Exact context ID",
+            },
+            "effective_from": {
+                "type": "string",
+                "description": "Optional ISO 8601 instant this record starts being valid (UTC)",
+            },
+            "effective_until": {
+                "type": "string",
+                "description": "Optional ISO 8601 instant this record stops being valid (exclusive, UTC)",
+            },
+            "occurred_at": {
+                "type": "string",
+                "description": "Optional ISO 8601 instant the event happened (UTC); use for late-recorded events",
+            },
+            "mentioned_at": {
+                "type": "string",
+                "description": "Optional ISO 8601 instant the event was first mentioned (UTC)",
+            },
+        },
+        "required": ["id"],
+        "additionalProperties": False,
+    },
+    annotations=_WRITE_TOOL_ANNOTATIONS,
 )
 
 _CONTEXT_READ_SPEC = McpToolSpec(
@@ -456,6 +565,8 @@ _EXPERIENCE_RECALL_SPEC = McpToolSpec(
         "constraints":{"type":"object","additionalProperties":{"type":"string"},
                        "description":"Only directly observed facts comparable with stored case conditions. Do not encode requested actions or limits; keep uncertain causes in query and omit guessed canonical keys."},
         "workstream_id":{"type":"string","description":"Stable task ID for reuse within unchanged tasks"},
+        "mode":{"type":"string","enum":["full","hook"],
+                "description":"Default full uses optional online reranking. Automatic hook skips reranking, retaining strict relevance, eligibility, conditions and evidence checks."},
     }, "required":["query"]}, annotations=_READ_ONLY)
 _EXPERIENCE_RECORD_SPEC = McpToolSpec(
     name="experience_record",
@@ -474,10 +585,32 @@ _EXPERIENCE_RECORD_SPEC = McpToolSpec(
     },"required":["case"]},annotations=_WRITE_TOOL_ANNOTATIONS)
 
 _CONTEXT_TOOL_SPECS: tuple[McpToolSpec, ...] = (
+    McpToolSpec(name='knowledge_recall',
+        description='Legacy knowledge-mode route; primary knowledge returns legacy_read_only with context_project_recall/project_archive_get for history and capability_search for reusable capabilities. These do not preserve every legacy kind. Read the same project knowledge directory as the UI with kind=knowledge: current claims, applicable conditions, business dates, other versions, relations, conflict warnings and source quotes. Unarchived alternatives are labeled separately, never project conclusions. Use kind=history for prior discussions, decisions or progress; use kind=experience for concise categorized Q&A about habits, conventions, environment or similar work. Use both for all three kinds, or auto to include project knowledge with inferred history/Q&A intent. Explicit kind wins. Only applicable active Q&A is returned; current user requirements take priority. History results link to conversation_read for cleaned dialogue. No raw tools or reasoning and no writes.',
+        input_schema={'type':'object','properties':{
+            'project':{'type':'string','description':'Registered project or alias; empty selects global Q&A only'},
+            'query':{'type':'string','maxLength':4000},
+            'kind':{'type':'string','enum':['auto','history','experience','both','knowledge'],'default':'auto'},
+            'at':{'type':'string','description':'Business date YYYY-MM-DD for project knowledge'},
+            'conditions':{'type':'object','description':'Exact applicability conditions, e.g. environment'},
+            'max_chars':{'type':'integer','minimum':1,'maximum':16000}},'required':['project','query']}, annotations=_READ_ONLY),
+    McpToolSpec(name='conversation_read',
+        description='Read the cleaned dialogue behind a history result, in its exact project. Only user/assistant dialogue; tools, injected context and internal reasoning are excluded. Use next_offset to continue reading a long dialogue. Does not mutate archives.',
+        input_schema={'type':'object','properties':{'project':{'type':'string'},
+            'archive_id':{'type':'integer','minimum':1},'offset':{'type':'integer','minimum':0},
+            'max_chars':{'type':'integer','minimum':1,'maximum':16000}},'required':['project','archive_id']}, annotations=_READ_ONLY),
+    McpToolSpec(name='collaboration_recall',
+        description='Read the current editable collaboration Skill and evidence-linked learned rules for the actual project, including applicable project-type rules. Call at a new substantive task or after the user corrects a remembered convention. Historical reference only; current instructions take priority. Does not modify memory.',
+        input_schema={'type':'object','properties':{'project':{'type':'string','description':'Actual registered project; empty for global rules only'}},'required':['project']},
+        annotations=_READ_ONLY),
     _EXPERIENCE_RECALL_SPEC,
     _EXPERIENCE_RECORD_SPEC,
     _CONTEXT_SESSION_START_SPEC,
     _CONTEXT_SEARCH_SPEC,
+    _CAPABILITY_SEARCH_SPEC,
+    _PROJECT_ARCHIVE_GET_SPEC,
+    _CONTEXT_PROJECT_RECALL_SPEC,
+    _CONTEXT_DECISION_WINDOW_SPEC,
     _CONTEXT_READ_SPEC,
     _CONTEXT_STATUS_SPEC,
     _CONTEXT_CONFIRM_SPEC,
@@ -768,22 +901,25 @@ _CONTINUITY_TOOL_SPECS: tuple[McpToolSpec, ...] = (
 
 
 def tool_specs(
-    *, adapter: str, mode: ContextMode | None, health: ContextServiceStatus | None
+    *, adapter: str, mode: ContextMode | None, health: ContextServiceStatus | None,
+    catalog: bool = False,
 ) -> tuple[McpToolSpec, ...]:
-    """Resolve the exposed tool set for one adapter/mode/health triple.
+    """Resolve serving tools, or supported schemas for stable LAN discovery.
 
-    ``mode=None`` means the configured mode failed enum validation; the
-    server then fails closed to ``context_status`` plus the legacy tools.
+    Invalid mode configuration exposes context_status plus the legacy tools.
+    catalog=True lists supported schemas independent of current readiness; it
+    never authorizes serving. Calls must use the default live-health gate, except explicitly admitted LAN capability search with current candidate proofs.
     """
     return (
         _LEGACY_TOOL_SPECS
-        + _context_specs(adapter=adapter, mode=mode, health=health)
+        + _context_specs(adapter=adapter, mode=mode, health=health, catalog=catalog)
         + _continuity_specs(adapter=adapter, mode=mode)
     )
 
 
 def _context_specs(
-    *, adapter: str, mode: ContextMode | None, health: ContextServiceStatus | None
+    *, adapter: str, mode: ContextMode | None, health: ContextServiceStatus | None,
+    catalog: bool = False,
 ) -> tuple[McpToolSpec, ...]:
     if mode is None:
         # 非法配置：fail-closed，只留诊断入口
@@ -792,7 +928,7 @@ def _context_specs(
         ContextMode.SHADOW, ContextMode.PRIMARY
     ):
         return ()
-    if health is None or not health.ready:
+    if not catalog and (health is None or not health.ready):
         # degraded primary（或健康未知）：只留 context_status
         return (_CONTEXT_STATUS_SPEC,)
     return _CONTEXT_TOOL_SPECS
@@ -832,7 +968,7 @@ def initialization_instructions(
         if health is not None and health.ready:
             if adapter == CODEX_ADAPTER:
                 return _PRIMARY_INSTRUCTIONS
-            if adapter in (KIMI_ADAPTER, "dsh"):
+            if adapter in (KIMI_ADAPTER, "dsh", "lan"):
                 return _PRIMARY_INSTRUCTIONS_KIMI
             return None
         return _DIAGNOSTIC_INSTRUCTIONS

@@ -18,6 +18,8 @@ from evolvmem.context_models import (
 )
 from evolvmem.context_service import ContextService
 from evolvmem.context_store import ContextStore
+from evolvmem.context_migration import LegacyMemoryMigrator
+from evolvmem.cutover_checks import check_projection_lag
 from evolvmem.legacy_models import (
     LegacyAccessRequest,
     LegacyAccessResult,
@@ -30,6 +32,7 @@ from evolvmem.legacy_models import (
     LegacyUpdateRequest,
 )
 from evolvmem.memory_store import MemoryStore
+from evolvmem.legacy_projection import LegacyProjectionInsert
 from evolvmem.vector_index import VectorIndex
 
 
@@ -564,6 +567,94 @@ def test_replace_supersedes_the_exact_mapped_predecessor_on_both_sides(test_conf
 
     assert store.resolve_legacy_mapping(result.legacy_id) == result.context_id
     assert store.resolve_legacy_mapping(old_legacy_id) == old_context_id
+    service.close()
+
+
+def test_replace_absorbs_the_active_occupant_of_a_superseded_predecessor(
+    test_config, store
+):
+    """A replace must not collide with another active item of the same identity.
+
+    Archive-1412 shape: the legacy projection holds more than one active row
+    for one key, so the row being replaced maps to a Context item that already
+    left active status while a *different* active item owns the successor's
+    identity triple. The partial unique index rejected that insert and the
+    whole extraction batch rolled back; the occupant now joins the
+    predecessor's supersession chain, and the active-only Context vector cache
+    drops it exactly like the ordinary predecessor.
+    """
+    _create_legacy_schema(test_config)
+    service = _make_service(test_config, store)
+    old_legacy_id, old_context_id = _seed_pair(
+        service, key="decision:language", value="Use Chinese.", attribute="decision"
+    )
+    # The row the replace will target is a historical anchor: its legacy row is
+    # still active, but its Context item already left active status.
+    with store.transaction():
+        store.set_item_status(old_context_id, ContextStatus.SUPERSEDED)
+    # A second legacy row for the same key stays active and owns the identity
+    # in the meantime (生产库里的手工候选确认：同一个 legacy key 的多条 active
+    # 行映射到同一个身份).
+    with store.transaction():
+        holder_legacy_id = store.legacy_projection().insert(
+            LegacyProjectionInsert(
+                key="decision:language",
+                value="Use Chinese for every reply.",
+                attribute="decision",
+            )
+        )
+    active_occupant = store.create_item(
+        LegacyMemoryMigrator(store, test_config).draft_from_projection_row(
+            store.legacy_projection().get_by_id(holder_legacy_id),
+            status=ContextStatus.ACTIVE,
+        )
+    )
+    with store.transaction():
+        store.record_legacy_mapping(holder_legacy_id, active_occupant.id)
+    assert store.resolve_legacy_mapping(old_legacy_id) == old_context_id
+    assert _legacy_row(test_config, holder_legacy_id)["status"] == "active"
+
+    result = service.legacy_replace(
+        LegacyReplaceRequest(key="decision:language", new_value="Use Chinese only.")
+    )
+
+    assert result.changed is True
+    assert result.old_context_id == old_context_id
+    predecessor = store.get_item(old_context_id)
+    successor = store.get_item(result.context_id)
+    occupant = store.get_item(active_occupant.id)
+    assert successor.status is ContextStatus.ACTIVE
+    assert successor.supersedes == old_context_id
+    assert predecessor.status is ContextStatus.SUPERSEDED
+    assert predecessor.superseded_by == result.context_id
+    # The occupant is folded into the chain, never dropped and never left
+    # active next to the successor.
+    assert occupant.status is ContextStatus.SUPERSEDED
+    assert occupant.superseded_by == old_context_id
+    # Its own legacy row mirrors that in the same transaction: without the
+    # mirror the projection forks (status and link) and the service degrades.
+    holder_legacy = _legacy_row(test_config, holder_legacy_id)
+    assert holder_legacy["status"] == "superseded"
+    assert holder_legacy["superseded_by"] == old_legacy_id
+    assert holder_legacy["supersedes"] is None
+    assert _legacy_row(test_config, old_legacy_id)["superseded_by"] == result.legacy_id
+    assert check_projection_lag(test_config, store).projection_lag == 0
+    active_holders = store._connection().execute(
+        "SELECT id FROM context_items WHERE identity_key=? AND project=? "
+        "AND scope=? AND status='active'",
+        (successor.identity_key, successor.project, successor.scope.value),
+    ).fetchall()
+    assert [int(row["id"]) for row in active_holders] == [result.context_id]
+    # Both the ordinary predecessor and the absorbed occupant leave the
+    # active-only Context cache; the successor's L0 upsert is attempted (it
+    # degrades to the durable dirty marker without a loaded engine).
+    assert ("context", "remove", old_context_id) in service._test_context_index.calls
+    assert (
+        "context",
+        "remove",
+        active_occupant.id,
+    ) in service._test_context_index.calls
+    assert ("context", "mark_dirty") in service._test_context_index.calls
     service.close()
 
 
@@ -1320,7 +1411,11 @@ def test_add_updates_both_indexes_after_commit(test_config, store):
     service.close()
 
 
-def test_replace_swaps_predecessor_entries_for_successors(test_config, store):
+def test_replace_swaps_context_entry_and_keeps_superseded_legacy_vector(
+    test_config, store
+):
+    """The active-only context cache swaps; the all-non-deleted legacy cache keeps
+    the superseded row's vector so a reopened index still matches all_ids()."""
     _create_legacy_schema(test_config)
     test_config.embedding_dim = 3
     service, legacy_index, context_index = _make_real_vector_service(
@@ -1332,14 +1427,99 @@ def test_replace_swaps_predecessor_entries_for_successors(test_config, store):
         LegacyReplaceRequest(key="alpha", new_value="second version")
     )
 
-    assert _index_ids(legacy_index) == {result.legacy_id}
+    assert _index_ids(legacy_index) == {old_legacy_id, result.legacy_id}
     assert _index_ids(context_index) == {result.context_id}
-    assert old_legacy_id not in _index_ids(legacy_index)
     assert old_context_id not in _index_ids(context_index)
     service.close()
 
 
-def test_remove_archive_and_hard_delete_drop_both_mapped_entries(test_config, store):
+def test_add_replace_remove_leave_a_reloadable_index_matching_all_ids(
+    test_config, store
+):
+    """Every non-deleted projection row keeps a persisted legacy vector.
+
+    ``mcp_server.initialize`` accepts the reopened index only when its count
+    equals ``len(facade.all_ids())``. A replace that drops the superseded
+    row's vector leaves a permanent one-key gap, so every later startup
+    rebuilds the whole index from SQLite.
+    """
+    _create_legacy_schema(test_config)
+    test_config.embedding_dim = 3
+    service, legacy_index, _ = _make_real_vector_service(
+        test_config, store, engine=FixedVectorEngine(), mode=ContextMode.PRIMARY
+    )
+    facade = service.legacy_facade()
+
+    added = service.legacy_add(LegacyAddRequest(key="alpha", value="first version"))
+    assert set(facade.all_ids()) == {added.legacy_id}
+    assert legacy_index.ids() == [added.legacy_id]
+    assert legacy_index.check_consistency(len(facade.all_ids())) is True
+
+    replaced = service.legacy_replace(
+        LegacyReplaceRequest(key="alpha", new_value="second version")
+    )
+    # The superseded predecessor stays non-deleted, so it stays countable.
+    expected = [added.legacy_id, replaced.legacy_id]
+    assert sorted(facade.all_ids()) == expected
+    assert legacy_index.ids() == expected
+    assert legacy_index.check_consistency(len(facade.all_ids())) is True
+    assert legacy_index.is_dirty() is False
+
+    removed = service.legacy_add(LegacyAddRequest(key="beta", value="deleted later"))
+    service.legacy_remove(LegacyRemoveRequest(legacy_id=removed.legacy_id))
+    assert sorted(facade.all_ids()) == expected
+    assert legacy_index.ids() == expected
+    assert legacy_index.check_consistency(len(facade.all_ids())) is True
+    assert legacy_index.is_dirty() is False
+
+    # Save/reload: the file a later startup opens already satisfies the check.
+    legacy_index.close()
+    reopened = VectorIndex(test_config)
+    reopened.initialize(dim=3)
+    try:
+        assert reopened.ids() == expected
+        assert reopened.check_consistency(len(facade.all_ids())) is True
+    finally:
+        reopened.close()
+    service.close()
+
+
+def test_archive_keeps_the_legacy_vector_for_startup_consistency(test_config, store):
+    """An archived projection row is still non-deleted, so its legacy vector stays.
+
+    The context cache is active-only and drops the archived item; the legacy
+    cache mirrors every non-deleted row, so dropping it there would leave the
+    same one-key startup gap as a replace.
+    """
+    _create_legacy_schema(test_config)
+    test_config.embedding_dim = 3
+    service, legacy_index, context_index = _make_real_vector_service(
+        test_config, store, engine=FixedVectorEngine(), mode=ContextMode.PRIMARY
+    )
+    facade = service.legacy_facade()
+
+    archived = service.legacy_add(LegacyAddRequest(key="alpha", value="archived later"))
+    service.legacy_archive(LegacyStatusRequest(legacy_id=archived.legacy_id))
+
+    assert set(facade.all_ids()) == {archived.legacy_id}
+    assert legacy_index.ids() == [archived.legacy_id]
+    assert legacy_index.check_consistency(len(facade.all_ids())) is True
+    assert _index_ids(context_index) == set()
+
+    legacy_index.close()
+    reopened = VectorIndex(test_config)
+    reopened.initialize(dim=3)
+    try:
+        assert reopened.ids() == [archived.legacy_id]
+        assert reopened.check_consistency(len(facade.all_ids())) is True
+    finally:
+        reopened.close()
+    service.close()
+
+
+def test_archive_keeps_legacy_vector_while_remove_and_hard_delete_drop_both(
+    test_config, store
+):
     _create_legacy_schema(test_config)
     test_config.embedding_dim = 3
     service, legacy_index, context_index = _make_real_vector_service(
@@ -1348,7 +1528,9 @@ def test_remove_archive_and_hard_delete_drop_both_mapped_entries(test_config, st
 
     archived_id, archived_context_id = _seed_pair(service, key="archived")
     service.legacy_archive(LegacyStatusRequest(legacy_id=archived_id))
-    assert archived_id not in _index_ids(legacy_index)
+    # The row stays non-deleted, so the legacy cache keeps it countable; the
+    # active-only context cache still drops it.
+    assert archived_id in _index_ids(legacy_index)
     assert archived_context_id not in _index_ids(context_index)
 
     restored_id, restored_context_id = archived_id, archived_context_id

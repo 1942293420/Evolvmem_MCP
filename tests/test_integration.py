@@ -796,8 +796,8 @@ class TestIntegration:
                 })
                 adapter_names = {t["name"] for t in response["result"]["tools"]}
                 assert adapter_names == expected | {
-                    "context_session_start", "context_search",
-                    "context_read", "context_status",
+                    "knowledge_recall", "conversation_read", "collaboration_recall", "context_decision_window", "context_session_start", "context_project_recall", "context_search",
+                    "context_read", "context_status", "capability_search", "project_archive_get",
                     "context_confirm", "context_record_outcome",
                     "context_archive_project", "context_sweep",
                     "experience_recall", "experience_record",
@@ -1132,7 +1132,7 @@ class TestKimiSessionArchiveIntegration:
         monkeypatch.setattr(
             hooks,
             "_extract_candidates",
-            lambda *_: [
+            lambda *_, **_options: [
                 CandidateMemory(
                     key="project:proj:experience:stdio-hang",
                     value="MCP 握手卡住时先检查 stdin 预读竞争，改为单一读取路径。",

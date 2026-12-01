@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "reviewed_at": "2026-09-16",
+  "reviewed_at": "2026-10-05",
   "source": {
-    "sha256": "83638f3fb725e937b2fbbbb289e8175e61acbb9eb30c16d27dfc5f9d5571d7d3",
-    "bytes": 150012
+    "sha256": "fa373abe574a5f5946fbea49e9117d99c83081a36da539a1c99f35686dba7ee6",
+    "bytes": 201899
   },
   "chapters": [
     {
@@ -16,6 +16,46 @@
       "artifact": {
         "sha256": "e7d802c9ad317e778489a35762c54820e723475f409e892f0ef36ca84dd295c8",
         "bytes": 609536
+      },
+      "validation": {
+        "checksPassed": 9,
+        "checkCount": 9,
+        "compositionProfile": "showcase",
+        "compositionStatus": "pass",
+        "errors": 0,
+        "warnings": 0
+      }
+    },
+    {
+      "chapter": "memory-ingestion",
+      "type": "workflow",
+      "specification": {
+        "sha256": "c549e8e74ce590caa86b25fb9d5de891cf52aa5dc11607129f18b8bb93483622",
+        "bytes": 3557
+      },
+      "artifact": {
+        "sha256": "4f0d7146a5d0f8353e46c34f40826f61939943a49b32a93e916ec86987d93893",
+        "bytes": 609674
+      },
+      "validation": {
+        "checksPassed": 9,
+        "checkCount": 9,
+        "compositionProfile": "showcase",
+        "compositionStatus": "pass",
+        "errors": 0,
+        "warnings": 0
+      }
+    },
+    {
+      "chapter": "memory-recall",
+      "type": "workflow",
+      "specification": {
+        "sha256": "3ed670468beb23cf39481a140e2b18dabb0483b89bed3cfdc1c5a3a3d5968a97",
+        "bytes": 2844
+      },
+      "artifact": {
+        "sha256": "93b1e79376735695d78548d14e0c774d5d6f9c32db6da37286e8af6d7459065e",
+        "bytes": 605030
       },
       "validation": {
         "checksPassed": 9,
@@ -50,12 +90,12 @@
       "chapter": "context-recall",
       "type": "architecture",
       "specification": {
-        "sha256": "c4edf33b611bb17e7045b05df0d272af08128d431880f2c1d61e983ef5206ef8",
-        "bytes": 4428
+        "sha256": "cb892db0ea0abe118276e38cad19c66f3fcbbb898dd87e0b94ab2a8158e059e3",
+        "bytes": 4423
       },
       "artifact": {
-        "sha256": "07e8ee8949e1bc819161a19a50215f9aa3d75b59fbc38efb4b934bdd0ddd8ba1",
-        "bytes": 609240
+        "sha256": "3a0dc29dc915d9d6186396b8d458b1db6806dd16329e7b5bc64c055c8064d1ad",
+        "bytes": 609220
       },
       "validation": {
         "checksPassed": 9,
@@ -130,12 +170,12 @@
       "chapter": "storage",
       "type": "architecture",
       "specification": {
-        "sha256": "8ba5fe24e5140272fb1e291300cecb77692a4184075b8cdf309dbb61d35a7cc2",
-        "bytes": 4655
+        "sha256": "226180270a2f6cc83e22f082f583ab430ae42b4a6be0e0a41a1bfc893e1a074e",
+        "bytes": 4657
       },
       "artifact": {
-        "sha256": "14268e4b9293b4d7d4fa3fea65b725ce1edebb8f2992784ffc5458d7131ffc99",
-        "bytes": 610038
+        "sha256": "34b299b9a1f0dbbf29bc57e94259415f69f0761ef5e2a6ffee8cf9078ebce0eb",
+        "bytes": 610046
       },
       "validation": {
         "checksPassed": 9,
@@ -207,15 +247,75 @@
       }
     },
     {
+      "chapter": "trust-views",
+      "type": "architecture",
+      "specification": {
+        "sha256": "f382787456ee653c23e080b054ffd9309044bdfc5fd8d26ccd3c0baee916b893",
+        "bytes": 3562
+      },
+      "artifact": {
+        "sha256": "64889be5b0863fed723757359bd8d2be287777c46deb2f95bf4394092c1f856f",
+        "bytes": 606881
+      },
+      "validation": {
+        "checksPassed": 9,
+        "checkCount": 9,
+        "compositionProfile": "showcase",
+        "compositionStatus": "pass",
+        "errors": 0,
+        "warnings": 0
+      }
+    },
+    {
       "chapter": "windows-codex",
       "type": "architecture",
       "specification": {
-        "sha256": "3e9fa5e2d9e56cc825b9c0c85e9c6f63ac1834b0cf4187033d151106947b1ea9",
-        "bytes": 4833
+        "sha256": "977c378aeac704242e42f0efe2c663af08fd2a2e8d844ce92906dc65378b5d8d",
+        "bytes": 4879
       },
       "artifact": {
-        "sha256": "e818bd314ee90c9617bfbaf6b029b97d85c3798778a0e1de1489a1ec31feaade",
-        "bytes": 611757
+        "sha256": "de0dbf939721e7e1983154153ce47663a31bdd3ad00d6f1d65e05ab3b97ac630",
+        "bytes": 611941
+      },
+      "validation": {
+        "checksPassed": 9,
+        "checkCount": 9,
+        "compositionProfile": "showcase",
+        "compositionStatus": "pass",
+        "errors": 0,
+        "warnings": 0
+      }
+    },
+    {
+      "chapter": "knowledge",
+      "type": "architecture",
+      "specification": {
+        "sha256": "0a672fe3cb4e6c24c2ea9d9cd32ce48c91c1b26ddafa39ffe896df7b0ef1d16b",
+        "bytes": 2930
+      },
+      "artifact": {
+        "sha256": "b42e4ceb3d54fd7cec438d20152f1eebf3cce2197927a727cc613354e3b2f6ec",
+        "bytes": 603430
+      },
+      "validation": {
+        "checksPassed": 9,
+        "checkCount": 9,
+        "compositionProfile": "showcase",
+        "compositionStatus": "pass",
+        "errors": 0,
+        "warnings": 0
+      }
+    },
+    {
+      "chapter": "learning",
+      "type": "architecture",
+      "specification": {
+        "sha256": "e55eae771a2eaf52650de993c2df1f1527a11f7f0b8504d7f3842cb14b1a68d4",
+        "bytes": 3161
+      },
+      "artifact": {
+        "sha256": "9ee661398503894e659a17c14cc894989cb6bc320241a437cda19e5a7801774d",
+        "bytes": 603951
       },
       "validation": {
         "checksPassed": 9,
@@ -228,9 +328,8 @@
     }
   ],
   "atlas": {
-    "sha256": "497d98567d6e27f266cfbb8bec60f6a0401f6384e84c6a820c8ebf6806058158",
-    "bytes": 1687521
+    "sha256": "2597e25262e7b864571e1d2d51962d374220b42f53aeb877d5b52c04da71d71b",
+    "bytes": 2436433
   },
-  "visual_review": "2026-09-16: passed. Local Chrome verified 11 navigation entries and iframe readiness. Windows light/dark screenshots were inspected; NO_PROXY label fits and no node overlap or clipping was observed.",
-  "correction_rounds": 0
+  "visual_review": "2026-10-05: Chromium inspected both workflow chapters inside the atlas, including switching, SVG rendering and readable main paths; all 16 chapters pass 9/9 artifact checks, 0 errors and 0 warnings."
 }

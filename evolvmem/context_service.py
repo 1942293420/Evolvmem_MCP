@@ -31,13 +31,22 @@ ready claim.
 
 Privacy contract: workspace paths are normalized to basename/alias before
 use, and the service neither stores nor logs absolute paths, queries, or
-content — its only logging is stable-code debug lines.
+content — its only logging is stable-code lines: whitelisted
+health-transition warnings plus debug detail.
 """
 
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
+from evolvmem.request_trace import stage, health_event
+
+_health_observations = ContextVar("context_health_observations", default=None)
 import logging
+import os
+import time
+import threading
+import sqlite3
 from pathlib import PurePosixPath
 
 import numpy as np
@@ -53,10 +62,13 @@ from evolvmem.context_lifecycle import (
 from evolvmem.context_migration import LegacyMemoryMigrator
 from evolvmem.context_models import (
     ContextContentType,
+    ContextExclusionCount,
+    ContextItem,
     ContextItemDraft,
     ContextLayer,
     ContextMatchType,
     ContextMode,
+    ContextOwnershipExclusion,
     ContextReadRequest,
     ContextReadResult,
     ContextRetrievalRecord,
@@ -77,6 +89,12 @@ from evolvmem.context_playbook import PlaybookGenerator, PlaybookSkip
 from evolvmem.context_renderer import ContextRenderCandidate, ContextRenderer
 from evolvmem.context_retriever import ContextRetriever
 from evolvmem.context_store import ContextStore, _now_iso
+from evolvmem.context_temporal import (
+    TemporalValidationError,
+    normalize_timestamp,
+    validate_window,
+    window_contains,
+)
 from evolvmem.context_vector_sync import ContextVectorSynchronizer
 from evolvmem.continuation_intent import detect_continuation_intent
 from evolvmem.continuity_models import (
@@ -86,6 +104,8 @@ from evolvmem.continuity_models import (
 )
 from evolvmem.continuity_service import ContinuityService
 from evolvmem.cutover_checks import check_projection_lag
+from evolvmem.physical_integrity import (config_fingerprint, physical_scan,
+    initial_physical_boundary, issue_initial_physical_proof, PhysicalScanTimeout, PhysicalScanBusy)
 from evolvmem.cutover_lock import CutoverLock
 from evolvmem.embedding import EmbeddingEngine
 from evolvmem.legacy_compat import LegacyCompatibilityFacade
@@ -113,6 +133,7 @@ from evolvmem.project_models import (
     ProjectResolutionDecision,
     ProjectResolutionRequest,
 )
+from evolvmem.project_ownership import partition, unverified_ids
 from evolvmem.project_resolver import ProjectResolver, _CANONICAL_KEY_PATTERN
 from evolvmem.project_rollup import ProjectRollupGenerator, ProjectRollupReport
 from evolvmem.project_store import ProjectStore
@@ -134,6 +155,48 @@ _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 # and config validation messages, each truncated to a fixed length.
 _MAX_DIAGNOSTICS = 8
 _MAX_DIAGNOSTIC_CHARS = 160
+
+# Every code the primary health evaluator may log. Diagnostics outside this
+# whitelist — notably config.validate_runtime() messages, which may embed
+# configured filenames or values — collapse to one generic token, so health
+# transition logs can never carry user data.
+_HEALTH_LOG_CODES = frozenset(
+    {
+        "quick_check_failed",
+        "quick_check_timeout",
+        "quick_check_busy",
+        "schema_invariant_failed",
+        "layer_invariant_failed",
+        "projection_evaluation_failed",
+        "legacy_mapping_incomplete",
+        "projection_lag_nonzero",
+        "context_vector_path_mismatch",
+        "context_vector_unavailable",
+        "context_vector_dirty",
+        "context_vector_count_mismatch",
+        "context_vector_ids_mismatch",
+        "context_vector_content_mismatch",
+        "context_vector_contract_mismatch",
+        "context_vector_partial",
+        "degraded_legacy",
+    }
+)
+_UNKNOWN_DIAGNOSTIC = "unknown_diagnostic"
+
+
+def _health_log_codes(diagnostics: tuple[str, ...]) -> tuple[str, ...]:
+    """Whitelist-filter one health evaluation into stable, loggable codes."""
+    return tuple(
+        sorted(
+            {
+                message
+                if isinstance(message, str) and message in _HEALTH_LOG_CODES
+                else _UNKNOWN_DIAGNOSTIC
+                for message in diagnostics
+            }
+        )
+    )
+
 
 # Every mapped live ContextItem has exactly one L0, L1, and L2.
 _ALL_LAYERS = (ContextLayer.L0, ContextLayer.L1, ContextLayer.L2)
@@ -174,6 +237,22 @@ def _truncate_extra(text: str, maximum: int) -> str:
     if len(text) <= maximum:
         return text
     return text[: maximum - 1].rstrip() + "…"
+
+
+_TEMPORAL_FIELDS = (
+    "effective_from",
+    "effective_until",
+    "occurred_at",
+    "mentioned_at",
+)
+
+
+def _count_reasons(reasons) -> dict[str, int]:
+    """Stable reason→count map for bounded exclusion diagnostics."""
+    counts: dict[str, int] = {}
+    for reason in reasons:
+        counts[reason] = counts.get(reason, 0) + 1
+    return counts
 
 
 def _extraction_content_type(item: LegacyExtractionItem) -> ContextContentType:
@@ -231,6 +310,7 @@ class ContextService:
         retriever: ContextRetriever | None = None,
         renderer: ContextRenderer | None = None,
         continuity: ContinuityService | None = None,
+        initial_physical_config=None,
     ) -> None:
         if not isinstance(config, Config):
             raise ContextValidationError("config must be a Config instance")
@@ -258,6 +338,18 @@ class ContextService:
         self._ready = False
         self._reason_codes: tuple[str, ...] = ()
         self._diagnostics: tuple[str, ...] = ()
+        self._health_transition_codes: tuple[str, ...] | None = None
+        self._integrity_snapshot = None
+        self._integrity_lock = threading.RLock()
+        self._integrity_worker = None
+        self._integrity_timer = None
+        self._integrity_closed = False
+        self._integrity_generation = 0
+        self._integrity_owner = None
+        self._initial_physical_config = initial_physical_config
+        self._initial_physical_source = object()
+        self._initial_physical_proof = None
+        self._initial_physical_attempted = False
 
     # ---- lifecycle ----
 
@@ -283,13 +375,27 @@ class ContextService:
             )
         self._ensure_dependencies()
         self.store.initialize()
+        self._integrity_closed = False
         self._mode = mode
         self._adapter = adapter
-        self._refresh_health()
-        return self.status()
+        token = _health_observations.set((self, {}))
+        try:
+            self._refresh_health()
+            return self.status()
+        finally:
+            _health_observations.reset(token)
 
     def close(self, *, close_embedding_engine: bool = True) -> None:
         """Close every dependency the lifecycle coordinates; safe to repeat."""
+        with self._integrity_lock:
+            self._integrity_closed = True
+            self._initial_physical_proof = None
+            if self._integrity_timer is not None:
+                self._integrity_timer.cancel()
+                self._integrity_timer = None
+            owner = self._integrity_owner
+        if owner is not None:
+            owner.close()
         try:
             resources = (
                 self.store,
@@ -316,6 +422,41 @@ class ContextService:
             self._ready = False
             self._reason_codes = ()
             self._diagnostics = ()
+            self._health_transition_codes = None
+            with self._integrity_lock:
+                self._integrity_snapshot = None
+                self._integrity_generation += 1
+
+    def evaluated_status(self) -> ContextServiceStatus:
+        """One complete observation shared by diagnostics and the status view."""
+        token = _health_observations.set((self, {}))
+        try:
+            if self._mode is ContextMode.PRIMARY:
+                self._refresh_health()
+            return self.status()
+        finally:
+            _health_observations.reset(token)
+
+    def _health_observe(self, name, evaluate):
+        scope = _health_observations.get()
+        if scope is None or scope[0] is not self:
+            with stage('health_' + name):
+                return evaluate()
+        values = scope[1]
+        if name not in values:
+            with stage('health_' + name):
+                values[name] = evaluate()
+        return values[name]
+
+    def _health_projection(self):
+        return self._health_observe(
+            "projection", lambda: check_projection_lag(self.config, self.store))
+
+    def _health_vector(self, documents=None):
+        from evolvmem.context_vector_health import inspect_context_vector
+        return self._health_observe(
+            "vector", lambda: inspect_context_vector(
+                self.config, self.store, self.vector_index, documents))
 
     def status(self) -> ContextServiceStatus:
         """Content-free snapshot: modes, counts, flags, reason codes, diagnostics."""
@@ -324,20 +465,25 @@ class ContextService:
                 "not_initialized", "service is not initialized"
             )
         try:
-            status_counts = self.store.count_by_status()
+            status_counts = self._health_observe("counts", self.store.count_by_status)
         except Exception:
             status_counts = {}  # a broken schema must not block diagnostics
         try:
             # The full design-defined lag evaluator: every mismatch class,
             # not just missing mappings. A broken schema must not block
             # diagnostics, so failures degrade to zeros.
-            lag = check_projection_lag(self.config, self.store)
+            lag = self._health_projection()
             mapping_count = lag.legacy_rows - lag.missing_mapping
             projection_lag = lag.projection_lag
         except Exception:
             mapping_count = 0
             projection_lag = 0
-        context_ready, context_dirty = self._vector_flags(self.vector_index)
+        context_state = self._health_vector()
+        context_ready = context_state.available(self.embedding_engine)
+        context_dirty = context_state.dirty
+        reason_codes = self._reason_codes
+        if context_ready and context_state.reason:
+            reason_codes = tuple(dict.fromkeys((*reason_codes, 'context_vector_partial')))
         legacy_ready, legacy_dirty = self._vector_flags(self._legacy_vector_index())
         return ContextServiceStatus(
             mode=self._mode,
@@ -348,10 +494,11 @@ class ContextService:
             projection_lag=projection_lag,
             context_vector_ready=context_ready,
             context_vector_dirty=context_dirty,
+            vector_sync=context_state.public_snapshot(self.config, self.embedding_engine),
             legacy_vector_ready=legacy_ready,
             legacy_vector_dirty=legacy_dirty,
             diagnostics=self._diagnostics,
-            reason_codes=self._reason_codes,
+            reason_codes=reason_codes,
         )
 
     def _ensure_dependencies(self) -> None:
@@ -368,6 +515,7 @@ class ContextService:
         if self.renderer is None:
             self.renderer = ContextRenderer(self.config)
 
+    @stage('health')
     def _refresh_health(self) -> None:
         if self._mode in (ContextMode.LEGACY, ContextMode.COMPAT):
             self._ready = False
@@ -384,6 +532,24 @@ class ContextService:
         self._ready = not diagnostics
         self._reason_codes = () if self._ready else ("degraded_legacy",)
         self._diagnostics = diagnostics
+        self._log_health_transition(diagnostics)
+
+    def _log_health_transition(self, diagnostics: tuple[str, ...]) -> None:
+        """Emit one stable warning per distinct primary-health state.
+
+        The resident service configures no logging, so WARNING is the only
+        level that reaches the journal; whitelisting keeps the line
+        content-free and the stored baseline keeps repeats silent.
+        """
+        codes = _health_log_codes(diagnostics)
+        if codes == self._health_transition_codes:
+            return
+        previous = self._health_transition_codes
+        self._health_transition_codes = codes
+        if codes:
+            logger.warning("context health degraded_legacy: %s", ",".join(codes))
+        elif previous:
+            logger.warning("context health recovered: ready")
 
     def _primary_diagnostics(self) -> tuple[str, ...]:
         """Revalidate the startup primary invariants, content-free.
@@ -394,17 +560,16 @@ class ContextService:
         the gate and can never be supplied by the caller.
         """
         diagnostics: list[str] = list(self.config.validate_runtime())
-        diagnostics.extend(self._quick_check_diagnostics())
+        diagnostics.extend(self._integrity_diagnostics())
         try:
-            self.store.count_by_status()
+            self._health_observe("counts", self.store.count_by_status)
         except Exception:
             diagnostics.append("schema_invariant_failed")
         documents: list[ContextVectorDocument] | None = None
         try:
-            documents = self.store.list_vector_documents()
-            for document in documents:
-                # Raises unless the serving item has exactly L0/L1/L2.
-                self.store.get_item(document.item_id)
+            with stage('health_documents'):
+                documents = self.store.list_vector_documents()
+                self.store.validate_item_structure([document.item_id for document in documents])
         except Exception:
             diagnostics.append("layer_invariant_failed")
             documents = None
@@ -418,19 +583,286 @@ class ContextService:
             for message in deduped[:_MAX_DIAGNOSTICS]
         )
 
+    @staticmethod
+    def _integrity_ttl():
+        try:
+            return min(300.0, max(0.0, float(os.environ.get(
+                "EVOLVMEM_INTEGRITY_CACHE_SECONDS", "300"))))
+        except ValueError:
+            return 0.0
+
+    def _integrity_cache_state(self):
+        """Cheap freshness boundaries also invalidate complete status snapshots."""
+        owner = self._integrity_owner
+        if owner is not None:
+            try:
+                identity, contract = self._integrity_owner_input()
+                return owner.token(identity, contract, self._integrity_ttl())
+            except Exception:
+                return ('physical_owner_boundary_unavailable', id(owner))
+        previous = self._integrity_snapshot
+        ttl = self._integrity_ttl()
+        age = time.monotonic() - previous[1] if previous else 0.0
+        return (self._integrity_generation, ttl,
+                age >= ttl * 0.6, age >= ttl, age < 0)
+
+    def _integrity_owner_input(self):
+        stat = self.config.db_path.stat()
+        conn = self.store._connection()
+        # Transaction-local DDL is not a committed boundary change and must not
+        # poison the shared owner on rollback. Its schema is checked by the
+        # original transaction-local quick_check, never by a borrowed proof.
+        schema = (self._integrity_owner.identity[-1] if conn.in_transaction
+                  else conn.execute('PRAGMA schema_version').fetchone()[0])
+        return ((str(self.config.db_path.resolve()), stat.st_dev, stat.st_ino,
+                 schema),
+                config_fingerprint(self.config))
+
+    def _attach_integrity_owner(self, owner):
+        """Transfer scheduling, never an unstamped startup proof; no waits/I/O."""
+        with self._integrity_lock:
+            if self._integrity_closed:
+                raise RuntimeError('integrity_service_closed')
+            if self._integrity_owner is owner:
+                return
+            if self._integrity_owner is not None:
+                raise RuntimeError('integrity_owner_already_attached')
+            owner.bind_predecessor(self._integrity_worker)
+            proof = self._initial_physical_proof
+            self._initial_physical_proof = None
+            previous = self._integrity_snapshot
+            if (proof is not None and previous is not None and not previous[2]
+                    and previous[0][1:] == proof.after.identity and previous[1] == proof.completed):
+                try:
+                    boundary = initial_physical_boundary(self, self._initial_physical_config)
+                    owner.adopt_initial(proof, source=self._initial_physical_source,
+                        boundary=boundary, generation=self._integrity_generation,
+                        ttl=self._integrity_ttl())
+                except Exception:
+                    pass  # Unproven startup state retains the original background scan.
+            self._integrity_owner = owner
+            self._integrity_generation += 1
+            if self._integrity_timer is not None:
+                self._integrity_timer.cancel()
+                self._integrity_timer = None
+            self._integrity_snapshot = None
+
+    @staticmethod
+    @physical_scan('readonly')
+    def _scan_integrity_readonly(path, expected, *, deadline=None, cancel=None,
+                                 clock=time.monotonic) -> tuple[str, ...]:
+        """A worker owns only its read-only SQLite connection, never the store."""
+        probe = None
+        timed_out = False
+        cancelled = False
+        def interrupted():
+            nonlocal timed_out, cancelled
+            timed_out = timed_out or (deadline is not None and clock() >= deadline)
+            cancelled = cancelled or (cancel is not None and cancel())
+            return timed_out or cancelled
+        def checked():
+            interrupted()
+            if timed_out:
+                raise PhysicalScanTimeout()
+            if cancelled:
+                raise RuntimeError('physical_scan_cancelled')
+        try:
+            if deadline is None:
+                probe = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+            else:
+                checked()
+                probe = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                        timeout=min(.1, max(0., deadline - clock())))
+                probe.set_progress_handler(interrupted, 1000)
+                checked()
+            probe.execute("PRAGMA query_only=ON")
+            def identity():
+                stat = path.stat()
+                return (str(path.resolve()), stat.st_dev, stat.st_ino,
+                        probe.execute("PRAGMA schema_version").fetchone()[0])
+            if identity() != expected:
+                return ("quick_check_failed",)
+            checked()
+            rows = probe.execute("PRAGMA quick_check").fetchall()
+            checked()
+            if identity() != expected:
+                return ("quick_check_failed",)
+            return (() if rows and all(str(row[0]).lower() == "ok" for row in rows)
+                    else ("quick_check_failed",))
+        except PhysicalScanTimeout:
+            raise
+        except sqlite3.Error as exc:
+            code = getattr(exc, 'sqlite_errorcode', None)
+            if deadline is not None and type(code) is int and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise PhysicalScanBusy() from None
+            return ("quick_check_failed",)
+        except Exception:
+            return ("quick_check_failed",)
+        finally:
+            if probe is not None:
+                probe.close()
+            # A late 'ok', including slow close or an interrupt racing SQL
+            # completion, cannot certify this attempt. No cross-thread close.
+            if deadline is not None:
+                checked()
+
+    def _schedule_integrity_refresh(self):
+        # Only timer metadata is resident. The callback never touches store,
+        # identity, model or vector state, including when the service is idle.
+        if self._integrity_timer is not None:
+            self._integrity_timer.cancel()
+        previous = self._integrity_snapshot
+        ttl = self._integrity_ttl()
+        if self._integrity_closed or self._integrity_owner is not None or previous is None or not ttl:
+            self._integrity_timer = None
+            return
+        key, generation = previous[0], self._integrity_generation
+        delay = min(ttl, 5.0) if previous[2] else ttl * 0.6
+        def refresh():
+            with self._integrity_lock:
+                if (not self._integrity_closed
+                        and self._integrity_generation == generation
+                        and self._integrity_snapshot is not None
+                        and self._integrity_snapshot[0] == key):
+                    self._start_integrity_refresh(key)
+        self._integrity_timer = threading.Timer(delay, refresh)
+        self._integrity_timer.daemon = True
+        self._integrity_timer.start()
+
+    def _start_integrity_refresh(self, key):
+        # Caller owns _integrity_lock. One worker per service, no resident I/O.
+        if self._integrity_closed or self._integrity_owner is not None or (
+                self._integrity_worker is not None and self._integrity_worker.is_alive()):
+            return
+        path = self.config.db_path
+        generation = self._integrity_generation
+        def run():
+            try:
+                result = self._scan_integrity_readonly(path, key[1:])
+            except Exception:
+                result = ("quick_check_failed",)
+            with self._integrity_lock:
+                previous = self._integrity_snapshot
+                if (not self._integrity_closed
+                        and self._integrity_generation == generation
+                        and previous is not None and previous[0] == key):
+                    self._integrity_snapshot = (key, time.monotonic(), result)
+                    self._integrity_generation += 1
+                    self._schedule_integrity_refresh()
+        self._integrity_worker = threading.Thread(
+            target=run, name="evolvmem-integrity-check", daemon=True)
+        self._integrity_worker.start()
+
+    def _integrity_diagnostics(self) -> tuple[str, ...]:
+        """First baseline is mandatory; refresh at 60%, expire at five minutes.
+
+        Content/access writes still revalidate semantic invariants. Physical
+        checks use a separate read-only connection; stale or failed integrity
+        cannot authorize service while a refresh is running.
+        """
+        ttl = self._integrity_ttl()
+        conn = self.store._connection()
+        # An open transaction retains its original own-snapshot check. A
+        # committed proof from another connection cannot certify pending writes.
+        owner = self._integrity_owner
+        if owner is not None:
+            try:
+                identity, contract = self._integrity_owner_input()
+                view = owner.observe(identity, contract, ttl)
+                if view.state in {'closed', 'boundary', 'failed', 'timeout', 'busy'}:
+                    return view.codes
+                if not conn.in_transaction:
+                    if view.needs_refresh:
+                        owner.request_refresh()  # no service/owner lock held
+                    return view.codes
+            except Exception:
+                return ('quick_check_failed',)
+        if conn.in_transaction or not ttl:
+            health_event('physical_uncached_transaction' if conn.in_transaction else 'physical_cache_disabled')
+            return self._quick_check_diagnostics()
+
+        def identity():
+            stat = self.config.db_path.stat()
+            return (id(conn), str(self.config.db_path.resolve()),
+                    stat.st_dev, stat.st_ino,
+                    conn.execute("PRAGMA schema_version").fetchone()[0])
+        with self._integrity_lock:
+            try:
+                key = identity()
+                previous = self._integrity_snapshot
+                if previous is not None and previous[0] == key:
+                    age = time.monotonic() - previous[1]
+                    if age >= (min(ttl, 5.0) if previous[2] else ttl * 0.6):
+                        self._start_integrity_refresh(key)
+                    if previous[2]:
+                        health_event('physical_failed_cached')
+                        return previous[2]
+                    if 0 <= age < ttl:
+                        return ()
+                    health_event('physical_pending')
+                    return ("quick_check_pending",)
+                # Initial/changed database must establish its own baseline.
+                health_event('physical_baseline_initial' if previous is None else
+                             'physical_baseline_schema' if previous[0][-1] != key[-1] else
+                             'physical_baseline_identity')
+                self._integrity_snapshot = None
+                capture_initial = (self._initial_physical_config is not None
+                                   and not self._initial_physical_attempted)
+                before = None
+                if capture_initial:
+                    self._initial_physical_attempted = True
+                    self._initial_physical_proof = None
+                    try:
+                        before = initial_physical_boundary(self, self._initial_physical_config)
+                    except Exception:
+                        pass  # Metadata never substitutes for the real scan below.
+                started = time.monotonic() if capture_initial else None
+                result = self._quick_check_diagnostics()
+                completed = time.monotonic() if capture_initial else None
+                if key != identity():
+                    return ("quick_check_failed",)
+                if capture_initial and before is not None and not self._integrity_closed:
+                    try:
+                        after = initial_physical_boundary(self, self._initial_physical_config)
+                        self._initial_physical_proof = issue_initial_physical_proof(
+                            source=self._initial_physical_source, before=before, after=after,
+                            started=started, completed=completed, codes=result,
+                            generation=self._integrity_generation)
+                    except Exception:
+                        pass
+                self._integrity_snapshot = (key, completed if capture_initial else time.monotonic(), result)
+                self._schedule_integrity_refresh()
+                return result
+            except Exception:
+                self._integrity_snapshot = None
+                self._integrity_generation += 1
+                return ("quick_check_failed",)
+
+    @stage('health_physical')
+    @physical_scan('resident')
     def _quick_check_diagnostics(self) -> tuple[str, ...]:
         try:
             conn = self.store._connection()
-            # SQLite 3.53 FTS5 can retain its previous checksum snapshot after
-            # another client commits. A bounded read refreshes each virtual
-            # table before quick_check; this changes neither data nor counters.
-            conn.execute("SAVEPOINT evolvmem_health_snapshot")
-            try:
-                for table in ("context_layers_fts", "context_layers_fts_trigram"):
-                    conn.execute(f"SELECT rowid FROM {table} LIMIT 1").fetchall()
-                rows = conn.execute("PRAGMA quick_check").fetchall()
-            finally:
-                conn.execute("RELEASE evolvmem_health_snapshot")
+            # SQLite 3.53 FTS5 can retain a resident checksum snapshot after
+            # another client commits. Check committed data with a fresh,
+            # read-only connection instead of depending on a partial vtab
+            # refresh. Never replace the transaction's view with an older
+            # committed snapshot when this connection has pending writes.
+            if not conn.in_transaction:
+                uri = self.config.db_path.expanduser().resolve().as_uri() + "?mode=ro"
+                probe = sqlite3.connect(uri, uri=True)
+                try:
+                    rows = probe.execute("PRAGMA quick_check").fetchall()
+                finally:
+                    probe.close()
+            else:
+                conn.execute("SAVEPOINT evolvmem_health_snapshot")
+                try:
+                    for table in ("context_layers_fts", "context_layers_fts_trigram"):
+                        conn.execute(f"SELECT rowid FROM {table} LIMIT 1").fetchall()
+                    rows = conn.execute("PRAGMA quick_check").fetchall()
+                finally:
+                    conn.execute("RELEASE evolvmem_health_snapshot")
         except Exception:
             return ("quick_check_failed",)
         if rows and all(str(row[0]).lower() == "ok" for row in rows):
@@ -440,7 +872,7 @@ class ContextService:
     def _projection_invariant_diagnostics(self) -> tuple[str, ...]:
         """Map the full lag report onto startup diagnostics, one code per cause."""
         try:
-            report = check_projection_lag(self.config, self.store)
+            report = self._health_projection()
         except Exception:
             return ("projection_evaluation_failed",)
         diagnostics: list[str] = []
@@ -460,21 +892,10 @@ class ContextService:
     def _vector_diagnostics(
         self, documents: list[ContextVectorDocument] | None
     ) -> list[str]:
-        index = self.vector_index
-        if index.path != self.config.context_vector_path.resolve():
-            return ["context_vector_path_mismatch"]
         if documents is None:
             return []  # schema/layer failures already cover the count baseline
-        try:
-            dirty = bool(index.is_dirty())
-            count = index.count()
-        except Exception:
-            return ["context_vector_unavailable"]
-        if dirty:
-            return ["context_vector_dirty"]
-        if count != len(documents):
-            return ["context_vector_count_mismatch"]
-        return []
+        state = self._health_vector(documents)
+        return [state.reason] if state.reason else []
 
     def _legacy_vector_index(self) -> VectorIndex:
         if self._legacy_vector is None:
@@ -504,7 +925,9 @@ class ContextService:
                 "context_not_enabled",
                 f"context reads are disabled in {self._mode.value} mode",
             )
-        if self._mode is ContextMode.PRIMARY and not self._ready:
+        from evolvmem.request_health import background_read_ready
+        ready = background_read_ready(self)
+        if self._mode is ContextMode.PRIMARY and not (self._ready if ready is None else ready):
             raise ContextServiceError(
                 "degraded_legacy",
                 "primary invariants failed; context reads report degraded_legacy",
@@ -543,6 +966,77 @@ class ContextService:
             id=request.id, layer=request.layer, content="", error_code=code
         )
 
+    # ---- explicit temporal validity (decisions/events) ----
+
+    def decision_window(self, item_id: int) -> dict | None:
+        """Read one item's temporal validity as a bounded, content-free dict.
+
+        Returns ``None`` when the item does not exist. UNKNOWN fields stay
+        ``None`` and ``temporal_state`` reports ``unknown`` — the service never
+        derives an event time from ``created_at``.
+        """
+        _validate_positive_int(item_id, "item_id")
+        self._require_serving()
+        item = self.store.get_item(item_id, include_layers=False)
+        if item is None:
+            return None
+        return self._temporal_payload(item)
+
+    def set_decision_window(self, item_id: int, **updates: object) -> dict:
+        """Partially write the optional temporal fields on one existing item.
+
+        Only the keys actually passed are touched: an omitted field keeps its
+        stored value, so a caller cannot silently lose ``effective_until`` or
+        ``occurred_at`` metadata; passing a field explicitly as ``None`` (or
+        ``"unknown"``) clears it. Every supplied ISO 8601 value is normalized
+        to UTC, and an inverted or empty known window is rejected by the same
+        rule the write drafts use. This only edits the four temporal columns —
+        no project, status, or content is touched.
+        """
+        _validate_positive_int(item_id, "item_id")
+        unknown = set(updates) - set(_TEMPORAL_FIELDS)
+        if unknown:
+            raise ContextValidationError("invalid_arguments")
+        self._require_serving()
+        item = self.store.get_item(item_id, include_layers=False)
+        if item is None:
+            raise ContextValidationError("item_not_found")
+        if not updates:
+            return self._temporal_payload(item)
+        normalized = {
+            field: getattr(item, field) for field in _TEMPORAL_FIELDS
+        }
+        for field, value in updates.items():
+            try:
+                normalized[field] = normalize_timestamp(value, field)
+            except TemporalValidationError as exc:
+                raise ContextValidationError(str(exc)) from None
+        try:
+            validate_window(
+                normalized["effective_from"], normalized["effective_until"]
+            )
+        except TemporalValidationError as exc:
+            raise ContextValidationError(str(exc)) from None
+        with self.store.transaction():
+            written = self.store.set_item_temporal(item_id, **normalized)
+        if not written:
+            raise ContextValidationError("item_not_found")
+        item = self.store.get_item(item_id, include_layers=False)
+        if item is None:  # pragma: no cover - written implies the row exists
+            raise ContextValidationError("item_not_found")
+        return self._temporal_payload(item)
+
+    @staticmethod
+    def _temporal_payload(item: ContextItem) -> dict:
+        return {
+            "id": item.id,
+            "effective_from": item.effective_from,
+            "effective_until": item.effective_until,
+            "occurred_at": item.occurred_at,
+            "mentioned_at": item.mentioned_at,
+            "temporal_state": item.temporal_state,
+        }
+
     def search(
         self, request: ContextSearchRequest
     ) -> tuple[ContextSearchResult, ...]:
@@ -563,7 +1057,7 @@ class ContextService:
         return results
 
     def session_start(
-        self, request: ContextSessionStartRequest
+        self, request: ContextSessionStartRequest, *, project_only: bool = False
     ) -> ContextSessionStartResult:
         """Render a bounded L1 history block; update access only for rendered IDs.
 
@@ -585,26 +1079,93 @@ class ContextService:
             if isinstance(routed, ContextSessionStartResult):
                 return routed
             continuation_code, continuation = routed
+        if self.config.knowledge_structure_mode == 'primary' and not project_only:
+            from evolvmem.capability_retriever import CapabilityRetriever
+            budget = min(
+                request.max_chars or self.config.context_inject_max_chars,
+                self.config.context_inject_max_chars,
+            )
+            block, selected_ids = CapabilityRetriever(self).render(
+                request.query,
+                max_chars=budget,
+                max_items=self.config.context_inject_max_items,
+            )
+            return ContextSessionStartResult(
+                block=block,
+                selected_ids=(),
+                capability_ids=selected_ids,
+                used_chars=len(block),
+                excluded_counts=(),
+                continuation_code=continuation_code,
+                continuation=continuation,
+            )
+        if project and not project_only:
+            from evolvmem.memory_recall import recall
+            budget = min(request.max_chars or self.config.context_inject_max_chars, self.config.context_inject_max_chars)
+            collaboration = self.learning().context(project, min(1000, max(0, budget // 4)))
+            try:
+                recalled = recall(self, {'project':project, 'query':request.query or '',
+                                         'max_chars':max(1, budget-len(collaboration))})
+            except ValueError:
+                recalled = {'block':''}
+            if recalled['block'] or recalled.get('kind') in ('history', 'experience'):
+                if recalled['kind'] == 'history':
+                    collaboration = ''
+                if recalled['selected_ids']:
+                    self._record_served_access(recalled['selected_ids'])
+                return ContextSessionStartResult(block=collaboration+recalled['block'],
+                    selected_ids=tuple(recalled['selected_ids']), used_chars=len(collaboration)+recalled['used_chars'],
+                    excluded_counts=(), continuation_code=continuation_code, continuation=continuation)
+        # 当前项目 ready rollup 的确切摘要：只标记这一个条目，让 renderer 为它
+        # 预留名额与字符预算；标记不改变任何准入闸门，未通过闸门时等同未标记。
+        reserved_id = self._ready_project_summary_context_id(project)
+        candidates_pool, ownership_exclusions, unverified = (
+            self._session_candidates(
+                project, request.query, reserved_id=reserved_id
+            )
+        )
+        from evolvmem.project_knowledge import describe
         candidates = tuple(
             ContextRenderCandidate(
                 result=result,
-                l1=self.store.get_layer(result.id, ContextLayer.L1) or "",
+                l1=("\n".join(describe(i) for i in result.knowledge if i["kind"]=="fact")
+                    or self.store.get_layer(result.id, ContextLayer.L1) or ""),
+                reserved=reserved_id is not None and result.id == reserved_id,
             )
-            for result in self._session_candidates(project, request.query)
+            for result in candidates_pool
+            if not project_only or result.project == project
         )
+        budget = min(request.max_chars or self.config.context_inject_max_chars, self.config.context_inject_max_chars)
+        collaboration = self.learning().context(project, min(1800, max(0, budget // 3)))
+        overview = ''
+        if project and not project_only:
+            from evolvmem.project_memory import recall_summary
+            overview, _ = recall_summary(self, project, min(1100, max(0, budget // 3 - 2)))
+            if overview:
+                overview += '\n\n'
+        prefix = overview + collaboration
         rendered = self.renderer.render(
-            candidates, project=project, max_chars=request.max_chars
+            candidates, project=project, max_chars=max(1,budget-len(prefix)) if prefix else request.max_chars
         )
         if rendered.selected_ids:
             # A renderer exception or an empty block never reaches this update.
             self._record_served_access(list(rendered.selected_ids))
+        excluded_counts = list(rendered.excluded_counts)
+        for reason, count in _count_reasons(
+            entry.reason for entry in ownership_exclusions
+        ).items():
+            excluded_counts.append(
+                ContextExclusionCount(reason=reason, count=count)
+            )
         return ContextSessionStartResult(
-            block=rendered.block,
+            block=prefix + rendered.block,
             selected_ids=rendered.selected_ids,
-            used_chars=rendered.used_chars,
-            excluded_counts=rendered.excluded_counts,
+            used_chars=len(prefix) + rendered.used_chars,
+            excluded_counts=tuple(excluded_counts),
             continuation_code=continuation_code,
             continuation=continuation,
+            ownership_exclusions=ownership_exclusions,
+            unverified_ownership_ids=unverified,
         )
 
     # ---- continuation routing ----
@@ -782,6 +1343,32 @@ class ContextService:
                 )
         return content
 
+    def _ready_project_summary_context_id(self, project: str) -> int | None:
+        """The exact current_context_id of the project's ready rollup row.
+
+        Read-only and fail-open: an empty project, a missing table/row, or a
+        non-integer pointer means "no reservation" on the injection path and
+        never raises into it.
+        """
+        if not project:
+            return None
+        try:
+            row = self.store._connection().execute(
+                "SELECT current_context_id FROM context_project_rollups "
+                "WHERE project=? AND status='ready'",
+                (project,),
+            ).fetchone()
+        except Exception:
+            return None
+        if row is None or row["current_context_id"] is None:
+            return None
+        try:
+            from evolvmem.memory_eligibility import eligible
+            ident = int(row["current_context_id"])
+            return ident if eligible(self.store, ident) else None
+        except (TypeError, ValueError):
+            return None
+
     def _ready_project_summary_l1(self, project: str) -> str:
         """The project's ready rollup L1, best-effort; '' when unavailable."""
         if not project:
@@ -797,6 +1384,9 @@ class ContextService:
         if row is None or row["current_context_id"] is None:
             return ""
         try:
+            from evolvmem.memory_eligibility import eligible
+            if not eligible(self.store, int(row["current_context_id"])):
+                return ""
             return (
                 self.store.get_layer(int(row["current_context_id"]), ContextLayer.L1)
                 or ""
@@ -812,12 +1402,30 @@ class ContextService:
         return min(configured, max_chars)
 
     def _session_candidates(
-        self, project: str, query: str
-    ) -> tuple[ContextSearchResult, ...]:
-        """Retriever hits plus eligible pinned-policy seeds, de-duplicated by ID."""
+        self, project: str, query: str, *, reserved_id: int | None = None
+    ) -> tuple[
+        tuple[ContextSearchResult, ...],
+        tuple[ContextOwnershipExclusion, ...],
+        tuple[int, ...],
+    ]:
+        """Retriever hits + eligible seeds, minus untrusted project ownership.
+
+        Ownership trust comes only from the existing resolution/review rows
+        (``project_ownership``); pending/conflicting/rejected ownership is
+        withheld from the default injection surface, while items with no
+        resolution record stay injectable and are reported as unverified.
+        Nothing here infers a project from text or rewrites a record.
+
+        ``reserved_id`` is the caller's ready-rollup summary id. It only keeps
+        that surviving id inside the ``top_k`` cap; the ownership gate still has
+        the final say, so a withheld summary stays withheld.
+        """
         top_k = min(max(self.config.context_inject_max_items, 1), 20)
+        # Over-fetch before the trust gates so a high-scoring *excluded* record
+        # can never starve a trustworthy one out of the final top_k slice.
+        fetch_k = min(20, max(top_k, top_k * 4))
         results = self.retriever.search(
-            ContextSearchRequest(query=query, project=project, top_k=top_k)
+            ContextSearchRequest(query=query, project=project, top_k=fetch_k)
         )
         by_id = {result.id: result for result in results}
         seeds = self.store.list_pinned_policy_records(
@@ -832,7 +1440,58 @@ class ContextService:
             seed = replace(self._pinned_seed_result(record),
                            match_types=(ContextMatchType.PROJECT_CONTEXT,))
             by_id.setdefault(record.item.id, seed)
-        return tuple(by_id.values())
+        # Seed paths bypass the retriever, so the known-window gate is applied
+        # here too: a future-effective or expired pinned policy / summary must
+        # not re-enter the default injection surface through a seed.
+        moment = _now_iso()
+        from evolvmem.memory_eligibility import eligible
+        by_id = {
+            item_id: result
+            for item_id, result in by_id.items()
+            if eligible(self.store, item_id) and window_contains(
+                result.effective_from, result.effective_until, moment
+            )
+        }
+        # 只有真正声明了项目归属（store 中 project 非空）的条目才受归属闸门
+        # 约束；project 为空的未归属/全局条目没有可被怀疑的归属声明，闸门若
+        # 作用于它们就等于全局压制有效记忆。归属未知（无 resolution 行）的
+        # 项目条目被扣留，需经评审 API 确认后才回到默认注入面。
+        claims = self.store.project_claims(list(by_id))
+        gated_ids = [
+            item_id for item_id in by_id if claims.get(item_id, "")
+        ]
+        exempt_ids = {
+            item_id for item_id in by_id if not claims.get(item_id, "")
+        }
+        kept_ids, excluded = partition(self.store, gated_ids)
+        kept_order = [
+            item_id
+            for item_id in by_id
+            if item_id in set(kept_ids) or item_id in exempt_ids
+        ]
+        # The renderer reserves a slot and a character budget for the project's
+        # ready summary, so the candidate cap must never truncate that exact id
+        # away: a full top_k of pinned policies would otherwise make the
+        # reservation unreachable and silently drop the summary from recall.
+        # The surviving id is appended *on top of* the cap rather than replacing
+        # one of the top_k, so the renderer still sees the overflow and can
+        # report it as an over_budget exclusion instead of losing it uncounted.
+        if reserved_id is not None and reserved_id in kept_order[top_k:]:
+            kept_order = kept_order[:top_k] + [reserved_id]
+        else:
+            kept_order = kept_order[:top_k]
+        exclusions = tuple(
+            ContextOwnershipExclusion(item_id=item_id, reason=reason)
+            for item_id, reason in excluded
+        )
+        unverified = tuple(
+            unverified_ids(self.store, kept_order)
+        )
+        return (
+            tuple(by_id[item_id] for item_id in kept_order),
+            exclusions,
+            unverified,
+        )
 
     @staticmethod
     def _pinned_seed_result(record: ContextRetrievalRecord) -> ContextSearchResult:
@@ -868,6 +1527,10 @@ class ContextService:
             match_types=(ContextMatchType.PINNED_POLICY,),
             match_layers=(),
             available_layers=record.available_layers,
+            effective_from=item.effective_from,
+            effective_until=item.effective_until,
+            occurred_at=item.occurred_at,
+            mentioned_at=item.mentioned_at,
         )
 
     def _normalize_project(self, project: str) -> str:
@@ -1051,6 +1714,15 @@ class ContextService:
         from evolvmem.context_insights import ContextInsights
         return ContextInsights(self)
 
+    def knowledge(self):
+        """Unified project knowledge management and editable ingestion policy."""
+        from evolvmem.knowledge import KnowledgeBase
+        return KnowledgeBase(self)
+
+    def learning(self):
+        from evolvmem.memory_learning import MemoryLearning
+        return MemoryLearning(self)
+
     def confirm(self, item_id: int) -> EvidenceReport:
         """Promote one candidate to active through the lifecycle state machine.
 
@@ -1095,7 +1767,7 @@ class ContextService:
             )
         return report
 
-    def sweep_archives(self) -> SessionPurgeReport:
+    def sweep_archives(self, *, preserve_originals: bool = False) -> SessionPurgeReport:
         """Run one TTL purge sweep over expired session archives.
 
         Purge is irreversible and never faked: rows transition only after
@@ -1107,7 +1779,10 @@ class ContextService:
         """
         self._require_serving()
         with self._cutover_lock.shared():
-            report = self._session_archiver().sweep_expired()
+            # SessionStart may retire covered summaries, but must not delete
+            # unique original evidence merely because thirty days elapsed.
+            report = (SessionPurgeReport() if preserve_originals
+                      else self._session_archiver().sweep_expired())
             try:
                 SummaryRetention(self.config, self.store).sweep(_now_iso())
             except Exception:
@@ -1188,7 +1863,7 @@ class ContextService:
             self._facade = LegacyCompatibilityFacade(self)
         return self._facade
 
-    def legacy_add(self, request: LegacyAddRequest) -> LegacyMutationResult:
+    def legacy_add(self, request: LegacyAddRequest, *, record_source=True) -> LegacyMutationResult:
         """Write the projection row, the ContextItem + layers, and the mapping atomically."""
         self._require_request(request, LegacyAddRequest)
         self._require_initialized()
@@ -1217,12 +1892,12 @@ class ContextService:
             )
         with self._cutover_lock.shared():
             with self.store.transaction():
-                result, aftermath = self._add_dual_in_transaction(request)
+                result, aftermath = self._add_dual_in_transaction(request, record_source=record_source)
         self._apply_vector_aftermath(aftermath)
         return result
 
     def _add_dual_in_transaction(
-        self, request: LegacyAddRequest
+        self, request: LegacyAddRequest, *, record_source=True
     ) -> tuple[LegacyMutationResult, "_VectorAftermath"]:
         """legacy_add write steps; the caller holds the lock and outer transaction."""
         repository = self.store.legacy_projection()
@@ -1253,6 +1928,9 @@ class ContextService:
         )
         item = self.store._create_legacy_item(draft)
         self.store.record_legacy_mapping(legacy_id, item.id)
+        if record_source and request.source_session.strip():
+            self.store.record_migration_source(item.id, source_ref=request.source_session,
+                extraction_version='legacy-write.v1')
         self._record_write_resolution(item.id, decision)
         new_l0 = item.layers.l0 if item.layers is not None else ""
         return (
@@ -1304,7 +1982,7 @@ class ContextService:
         return result
 
     def _replace_dual_in_transaction(
-        self, request: LegacyReplaceRequest
+        self, request: LegacyReplaceRequest, *, record_source=True
     ) -> tuple[LegacyMutationResult, "_VectorAftermath"]:
         """legacy_replace write steps; the caller holds the lock and outer transaction."""
         repository = self.store.legacy_projection()
@@ -1330,6 +2008,7 @@ class ContextService:
             new_row, confidence=request.confidence, decision=decision
         )
         old_context_id = None
+        absorbed_context_ids: tuple[int, ...] = ()
         if old_legacy_id is None:
             item = self.store._create_legacy_item(draft)
         else:
@@ -1340,8 +2019,23 @@ class ContextService:
                 old_context_id = self._legacy_migrator().migrate_projection_row(
                     repository.get_by_id(old_legacy_id)
                 )
-            item = self.store.supersede_item(old_context_id, draft)
+            outcome = self.store.supersede_item(old_context_id, draft)
+            item = outcome.successor
+            # Core keeps exactly one active item per identity while the legacy
+            # projection can keep several active rows for one key; the mapped
+            # predecessor's identity may therefore be owned by another active
+            # item, which supersede_item folds into the same chain.
+            absorbed_context_ids = outcome.absorbed
+            if absorbed_context_ids:
+                self._mirror_absorbed_holders(
+                    repository,
+                    absorbed_context_ids,
+                    predecessor_legacy_id=old_legacy_id,
+                )
         self.store.record_legacy_mapping(new_id, item.id)
+        if record_source and request.source_session.strip():
+            self.store.record_migration_source(item.id, source_ref=request.source_session,
+                extraction_version='legacy-write.v1')
         self._record_write_resolution(item.id, decision)
         new_l0 = item.layers.l0 if item.layers is not None else ""
         return (
@@ -1353,17 +2047,47 @@ class ContextService:
                 available_layers=_ALL_LAYERS,
                 changed=True,
             ),
+            # The legacy cache mirrors every non-deleted projection row
+            # (all_ids is its sync contract): the superseded predecessor stays
+            # in the memories table, so its vector must stay too. Dropping it
+            # would leave the reopened index one key short of all_ids and make
+            # every startup count check rebuild the whole index. The context
+            # cache is active-only, so it still drops the predecessor and every
+            # absorbed occupant that just lost its active status.
             _VectorAftermath(
                 legacy_upserts=((new_id, request.new_value),),
-                legacy_removals=(
-                    (old_legacy_id,) if old_legacy_id is not None else ()
-                ),
                 context_upserts=((item.id, new_l0),),
                 context_removals=(
-                    (old_context_id,) if old_context_id is not None else ()
+                    ((old_context_id,) if old_context_id is not None else ())
+                    + absorbed_context_ids
                 ),
             ),
         )
+
+    def _mirror_absorbed_holders(
+        self,
+        repository,
+        absorbed_context_ids: tuple[int, ...],
+        *,
+        predecessor_legacy_id: int,
+    ) -> None:
+        """Mirror one absorb onto the legacy projection inside the same transaction.
+
+        An absorbed item is a legacy row that Core had to supersede because it
+        owned the successor's identity triple. Leaving that legacy row active
+        would break the Core↔legacy invariant the projection checker enforces
+        (status and both supersession links must agree through the mapping), so
+        the row takes exactly the shape a normal dual-write replace gives its
+        superseded predecessor: ``superseded`` with ``superseded_by`` pointing
+        at the legacy row whose Context item absorbed it. Absorbed items
+        without a projection row (isolated candidates) have nothing to mirror.
+        """
+        for legacy_id in self.store.legacy_ids_mapped_to_items(
+            list(absorbed_context_ids)
+        ):
+            repository.mirror_superseded(
+                legacy_id, superseded_by=predecessor_legacy_id
+            )
 
     def legacy_remove(self, request: LegacyRemoveRequest) -> LegacyMutationResult:
         """Soft-delete the projection row and its mapped ContextItem."""
@@ -1653,7 +2377,7 @@ class ContextService:
 
     def persist_legacy_extraction(
         self, request: LegacyExtractionRequest, *, source_archive_id: int | None = None,
-        llm=None,
+        llm=None, source_messages=(),
     ) -> LegacyExtractionResult:
         """Persist one extraction batch as all-or-nothing under the cutover lock.
 
@@ -1678,6 +2402,8 @@ class ContextService:
         rolling-summary refresh runs post-commit; without one the refresh is
         skipped entirely. The refresh never affects the persisted batch.
         """
+        from evolvmem.product_policy import require_ai_processing
+        require_ai_processing()
         self._require_request(request, LegacyExtractionRequest)
         self._require_initialized()
         if source_archive_id is not None:
@@ -1698,6 +2424,7 @@ class ContextService:
             engine_ready=engine_ready,
             source_archive_id=source_archive_id,
             llm=llm,
+            source_messages=source_messages,
         )
 
     def _persist_extraction_dual(
@@ -1706,9 +2433,10 @@ class ContextService:
         *,
         engine_ready: bool,
         source_archive_id: int | None,
-        llm=None,
+        llm=None, source_messages=(),
     ) -> LegacyExtractionResult:
         source_session = request.source_session
+        from evolvmem.learning_extraction import persist as persist_learning
 
         def write_add(
             item: LegacyExtractionItem,
@@ -1726,7 +2454,7 @@ class ContextService:
                     confidence=item.confidence,
                     workspace_path=item.workspace_path or request.workspace_path,
                     project_hint=item.project_hint or request.project_hint,
-                )
+                ), record_source=False
             )
 
         def write_replace(
@@ -1751,12 +2479,12 @@ class ContextService:
                     confidence=item.confidence,
                     workspace_path=item.workspace_path or request.workspace_path,
                     project_hint=item.project_hint or request.project_hint,
-                )
+                ), record_source=False
             )
 
         with self._cutover_lock.shared():
             with self.store.transaction():
-                summary_result, candidate_results, aftermath = (
+                summary_result, candidate_results, reused_results, aftermath = (
                     self._extraction_batch_writes(
                         request,
                         self.store.legacy_projection(),
@@ -1769,6 +2497,7 @@ class ContextService:
                             if source_archive_id is not None or any(i.experience_case for i in request.candidates)
                             else None
                         ),
+                        learning_writer=lambda item: persist_learning(self, item, source_messages, source_session, source_archive_id),
                     )
                 )
                 if source_archive_id is not None:
@@ -1789,13 +2518,59 @@ class ContextService:
                         insert_rollup_pending_hold(
                             self.store, source_archive_id, summary_result.context_id
                         )
+                knowledge = self.knowledge()
+                # Scope comes from the claimed project, independently of content type.
+                # Do this before ingestion: preference's legacy global default would
+                # otherwise discard the project even for project:... keys.
+                learning_candidates = {i.key.casefold(): i for i in request.candidates if i.learning}
+                for mutation in candidate_results:
+                    if mutation.context_id:
+                        candidate_row = knowledge._row(mutation.context_id)
+                        if candidate_row['identity_key'].casefold() in learning_candidates and candidate_row['identity_key'].startswith('project:'):
+                            self.store._connection().execute("UPDATE context_items SET scope='project' WHERE id=?", (mutation.context_id,))
+                governed_ids = []
+                if knowledge.rules.path.exists():
+                    from dataclasses import replace
+                    def govern(mutation):
+                        if mutation is None or mutation.context_id is None:
+                            return mutation
+                        if knowledge.detail(mutation.context_id)['learning'].get('intake'):
+                            governed_ids.append(mutation.context_id)
+                            return mutation
+                        status = knowledge.apply_ingestion(mutation.context_id, source=source_session)
+                        governed_ids.append(mutation.context_id)
+                        return replace(mutation, context_status=status)
+                    summary_result = govern(summary_result)
+                    candidate_results = tuple(govern(m) for m in candidate_results)
+                    # Preserve removals of superseded rows; current rows use the
+                    # final policy status, so doubtful data never enters vectors.
+                    aftermath = replace(aftermath, context_upserts=(), legacy_upserts=())
+                # Preserve claim-level user evidence alongside the existing archive link.
+                by_key = {i.key.casefold(): i for i in request.candidates if i.learning}
+                learning = self.learning()
+                for mutation in candidate_results:
+                    if mutation.context_id is None:
+                        continue
+                    row = knowledge._row(mutation.context_id)
+                    candidate = by_key.get(row['identity_key'].casefold())
+                    if candidate:
+                        learning.capture(mutation.context_id, candidate.learning,
+                            messages=source_messages, source_session=source_session, archive_id=source_archive_id)
         self._apply_vector_aftermath(aftermath)
+        if governed_ids:
+            knowledge._sync(governed_ids)
         result = LegacyExtractionResult(
             summary=summary_result,
             candidates=candidate_results,
             persisted=(1 if summary_result is not None else 0)
             + len(candidate_results),
+            reused=reused_results,
         )
+        if summary_result is not None and summary_result.context_id:
+            from evolvmem.project_memory import refresh
+            project = self.store.get_item(summary_result.context_id, include_layers=False).project
+            if project and project in self._project_store().snapshot().projects:
+                refresh(self, project)
         self._maybe_rollup_project(summary_result, llm=llm)
         return result
 
@@ -1803,6 +2578,8 @@ class ContextService:
 
     def rollup_project(self, project: str, *, llm) -> ProjectRollupReport:
         """Roll one project with the service-owned incremental vector handoff."""
+        from evolvmem.product_policy import require_ai_processing
+        require_ai_processing()
         if self._mode is None:
             raise ContextServiceError(
                 "not_initialized", "service is not initialized"
@@ -1816,6 +2593,8 @@ class ContextService:
 
     def rollup_projects(self, *, llm) -> tuple[ProjectRollupReport, ...]:
         """Roll all source-bearing projects through the same vector handoff."""
+        from evolvmem.product_policy import require_ai_processing
+        require_ai_processing()
         if self._mode is None:
             raise ContextServiceError(
                 "not_initialized", "service is not initialized"
@@ -1944,7 +2723,7 @@ class ContextService:
 
         with self._cutover_lock.shared():
             with backend.transaction():
-                summary_result, candidate_results, aftermath = (
+                summary_result, candidate_results, reused_results, aftermath = (
                     self._extraction_batch_writes(
                         request,
                         backend,
@@ -1960,6 +2739,7 @@ class ContextService:
             candidates=candidate_results,
             persisted=(1 if summary_result is not None else 0)
             + len(candidate_results),
+            reused=reused_results,
         )
 
     def _extraction_batch_writes(
@@ -1972,8 +2752,12 @@ class ContextService:
         write_add,
         write_replace,
         isolated_writer=None,
+        learning_writer=None,
     ) -> tuple[
-        LegacyMutationResult | None, tuple[LegacyMutationResult, ...], _VectorAftermath
+        LegacyMutationResult | None,
+        tuple[LegacyMutationResult, ...],
+        tuple[LegacyMutationResult, ...],
+        _VectorAftermath,
     ]:
         """Shared extraction policy; the caller owns the lock and transaction.
 
@@ -1987,6 +2771,9 @@ class ContextService:
         archive) quarantines experience/playbook items as Core candidates
         before any legacy conflict/merge logic — it returns the mutation
         result, or None when an identical item already exists.
+        A learning writer's ``changed=False`` result is a matched duplicate:
+        it is returned through ``reused`` (not ``candidates``) so it never
+        counts as a write yet a caller can still track the reused entity.
         """
         detector = ConflictDetector(reader)
         engine = self.embedding_engine if engine_ready else None
@@ -1995,9 +2782,19 @@ class ContextService:
             request.summary, reader, write_add, write_replace, aftermaths
         )
         candidate_results: list[LegacyMutationResult] = []
+        reused_results: list[LegacyMutationResult] = []
         for item in request.candidates:
             if len(candidate_results) >= request.max_writes:
                 break
+            if learning_writer is not None and item.learning and _extraction_content_type(item) not in _ISOLATED_CONTENT_TYPES:
+                result, aftermath = learning_writer(item)
+                if result is not None:
+                    if result.changed:
+                        candidate_results.append(result)
+                    else:
+                        reused_results.append(result)
+                    aftermaths.append(aftermath)
+                continue
             if (
                 isolated_writer is not None
                 and _extraction_content_type(item) in _ISOLATED_CONTENT_TYPES
@@ -2044,6 +2841,7 @@ class ContextService:
         return (
             summary_result,
             tuple(candidate_results),
+            tuple(reused_results),
             self._merge_aftermaths(tuple(aftermaths)),
         )
 
@@ -2208,13 +3006,14 @@ class ContextService:
                         backend._projection().set_status(
                             request.legacy_id, legacy_status
                         )
-            if row is not None:
+            if row is not None and reactivate:
+                # Restoring re-encodes the value; archiving keeps the vector —
+                # the row stays non-deleted and therefore stays in the legacy
+                # cache's all_ids expectation set.
                 self._apply_vector_aftermath(
                     _VectorAftermath(
                         legacy_upserts=((request.legacy_id, row["value"]),),
                     )
-                    if reactivate
-                    else _VectorAftermath(legacy_removals=(request.legacy_id,))
                 )
             return LegacyMutationResult(
                 legacy_id=request.legacy_id,
@@ -2246,16 +3045,17 @@ class ContextService:
                         )
                     l0 = self.store.get_layer(context_id, ContextLayer.L0) or ""
         if changed:
+            # Archiving keeps the legacy vector for the same reason as replace:
+            # the projection row is still non-deleted, so the legacy cache
+            # (which mirrors all_ids for the startup count check) must keep it.
+            # The active-only context cache still drops the item.
             self._apply_vector_aftermath(
                 _VectorAftermath(
                     legacy_upserts=((request.legacy_id, row_value),),
                     context_upserts=((context_id, l0),),
                 )
                 if reactivate
-                else _VectorAftermath(
-                    legacy_removals=(request.legacy_id,),
-                    context_removals=(context_id,),
-                )
+                else _VectorAftermath(context_removals=(context_id,))
             )
         return LegacyMutationResult(
             legacy_id=request.legacy_id,
@@ -2383,6 +3183,16 @@ class ContextService:
             )
         return self._synchronizer
 
+    def capability_index(self):
+        if getattr(self, '_capability_index', None) is None:
+            from evolvmem.capability_index import CapabilityIndex
+            from evolvmem.capability_recall_eligibility import eligible_ids as eligible_memory_ids
+            self._capability_index = CapabilityIndex(
+                self.store, self.config, self.embedding_engine,
+                eligible_ids=lambda ids: eligible_memory_ids(self.store, ids)
+            )
+        return self._capability_index
+
     def _apply_vector_aftermath(self, aftermath: _VectorAftermath) -> None:
         """Best-effort post-commit dual-index sync with independent dirty markers.
 
@@ -2404,6 +3214,8 @@ class ContextService:
     ) -> None:
         if not upserts and not removals:
             return
+        if self.store.defer_until_commit(lambda: self._sync_legacy_vector_aftermath(upserts, removals)):
+            return
         index = self._legacy_vector_index()
         try:
             was_dirty = bool(index.is_dirty())
@@ -2424,6 +3236,11 @@ class ContextService:
                 index.save()  # persist the removals; the preserved marker stays
                 return
             for legacy_id, text in upserts:
+                from evolvmem.memory_eligibility import eligible
+                context_id = self.store.resolve_legacy_mapping(legacy_id)
+                if context_id is not None and not eligible(self.store, context_id):
+                    index.remove(legacy_id)
+                    continue
                 embedding = np.asarray(
                     engine.encode_document(text), dtype=np.float32
                 )
@@ -2446,6 +3263,8 @@ class ContextService:
         removals: tuple[int, ...],
     ) -> None:
         if not upserts and not removals:
+            return
+        if self.store.defer_until_commit(lambda: self._sync_context_vector_aftermath(upserts, removals)):
             return
         try:
             synchronizer = self._context_synchronizer()

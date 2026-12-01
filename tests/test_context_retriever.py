@@ -86,6 +86,7 @@ class FakeVectorIndex:
     def __init__(self, config, results=(), *, dirty: bool = False, path=None):
         self.path = (path or config.context_vector_path).resolve()
         self._results = list(results)
+        self.document_ids = [result['id'] for result in self._results]
         self._dirty = dirty
         self.search_calls: list[int] = []
 
@@ -93,7 +94,10 @@ class FakeVectorIndex:
         return self._dirty
 
     def count(self) -> int:
-        return len(self._results)
+        return len(self.document_ids)
+
+    def ids(self):
+        return sorted(self.document_ids)
 
     def search(self, embedding, k: int) -> list[dict]:
         self.search_calls.append(k)
@@ -147,6 +151,9 @@ def add_item(store, identity_key: str, **overrides) -> ContextItem:
 def make_retriever(config, store, vector_index=None, engine=None) -> ContextRetriever:
     if vector_index is None:
         vector_index = FakeVectorIndex(config)
+    if isinstance(vector_index, FakeVectorIndex) and vector_index._results:
+        # A result page is only a subset of a complete cache, not its ID set.
+        vector_index.document_ids = [d.item_id for d in store.list_vector_documents()]
     return ContextRetriever(config, store, vector_index, engine, clock=fixed_clock)
 
 
@@ -307,6 +314,7 @@ def test_real_vector_index_supplies_thresholded_candidates(store, test_config):
     far = add_item(store, "far", l0="another unrelated note")
     index = VectorIndex(test_config, path=test_config.context_vector_path)
     index.initialize(dim=3)
+    index.add(fts_item.id, np.array([0.0, 1.0, 0.0], dtype=np.float32))
     index.add(near.id, np.array([1.0, 0.0, 0.0], dtype=np.float32))
     index.add(far.id, np.array([0.0, 1.0, 0.0], dtype=np.float32))
     index.save()  # persists and clears the dirty marker
@@ -653,11 +661,12 @@ def test_type_priority_base_values_follow_the_frozen_table(store, test_config):
     ids = {}
     for content_type, base in TYPE_PRIORITY_BASE.items():
         item = add_item(store, f"type-{content_type.value}", content_type=content_type)
-        ids[item.id] = base
+        if content_type is not ContextContentType.EXPERIENCE:
+            ids[item.id] = base
 
     results = results_by_id(make_retriever(test_config, store), request_for())
 
-    assert len(results) == len(TYPE_PRIORITY_BASE)
+    assert len(results) == len(TYPE_PRIORITY_BASE) - 1  # unverified method is excluded
     for item_id, base in ids.items():
         assert results[item_id].score_components.type_priority == pytest.approx(base)
 
@@ -862,7 +871,33 @@ def test_target_type_not_starved_by_irrelevant_types(test_config, store):
         add_item(store, f'noise-{n}', l0='zebra striped animal',
                  content_type=ContextContentType.FACT)
     target = add_item(store, 'experience-target', l0='zebra striped animal',
-                      content_type=ContextContentType.EXPERIENCE)
+                      content_type=ContextContentType.SESSION_SUMMARY)
     results = make_retriever(test_config, store).search(request_for(
-        top_k=1, content_types=(ContextContentType.EXPERIENCE,)))
+        top_k=1, content_types=(ContextContentType.SESSION_SUMMARY,)))
     assert [r.id for r in results] == [target.id]
+
+
+def test_expanding_eligible_vector_pool_prepares_once_per_search(store, test_config, monkeypatch):
+    from evolvmem import context_vector_health
+    items = [add_item(store, f'neighbor-{i}', l0=f'unrelated stored fact {i}') for i in range(30)]
+    index = FakeVectorIndex(test_config, [{'id':item.id, 'distance':.02} for item in items])
+    engine = QueryEmbeddingEngine([1., 0., 0.])
+    retriever = make_retriever(test_config, store, index, engine)
+    inspections = []
+    inspect = context_vector_health.inspect_context_vector
+    def counted(*args, **kwargs):
+        inspections.append(args[1])
+        return inspect(*args, **kwargs)
+    monkeypatch.setattr(context_vector_health, 'inspect_context_vector', counted)
+    request = request_for('different natural question', top_k=1, cross_project=True)
+    for expected in (1, 2):
+        hits = retriever.search(request, eligible_ids=(items[-1].id,))
+        assert [hit.id for hit in hits] == [items[-1].id]
+        assert index.search_calls[-4:] == [5, 10, 20, 30]
+        assert len(engine.queries) == expected
+        assert len(inspections) == expected
+    # A new request must revalidate changed cache identity/health.
+    index._dirty = True
+    assert retriever.search(request, eligible_ids=(items[-1].id,)) == ()
+    assert len(inspections) == 3
+    assert len(engine.queries) == 2

@@ -1,0 +1,16 @@
+.review-inbox-wrap { display: flex; flex-direction: column; gap: 14px; }
+.review-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.review-tracks { display: inline-flex; gap: 8px; }
+.review-track-btn { padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line-strong, #aebed0); background: var(--panel, #fff); color: var(--ink, #172237); cursor: pointer; font-weight: 600; }
+.review-track-btn[aria-selected="true"] { background: var(--soft, #e8eff7); color: var(--accent, #215990); border-color: var(--accent, #215990); }
+.review-shadow-banner { padding: 8px 12px; border-radius: 8px; background: var(--soft, #e8eff7); border: 1px solid var(--brand-border, #aac4df); color: var(--accent, #215990); font-size: 13px; }
+.review-card { border: 1px solid var(--line, #d3dde8); border-radius: 10px; padding: 14px; background: var(--panel, #fff); color: var(--ink, #172237); display: flex; flex-direction: column; gap: 10px; }
+.review-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.review-evidence { background: var(--bg-subtle, #edf0f5); color: var(--ink-secondary, #384e69); border-left: 3px solid var(--brand-border, #aac4df); padding: 8px 10px; font-size: 12px; border-radius: 4px; }
+.review-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.review-reason-select { padding: 4px 8px; color: var(--ink, #172237); background: var(--panel, #fff); border: 1px solid var(--line-strong, #aebed0); border-radius: 6px; font-size: 13px; }
+.review-edit-box { display: grid; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--line-strong, #aebed0); }
+.review-edit-box input, .review-edit-box textarea, .review-edit-box select { width: 100%; padding: 6px 8px; color: var(--ink, #172237); background: var(--panel, #fff); border: 1px solid var(--line-strong, #aebed0); border-radius: 6px; font-size: 13px; }.review-inbox-wrap :is(button, input, textarea, select):focus-visible {
+  outline: 2px solid var(--accent, #215990);
+  outline-offset: 2px;
+}

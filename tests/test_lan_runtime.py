@@ -170,7 +170,7 @@ def test_runtime_keeps_personal_and_public_mcp_data_isolated_despite_environment
                     public_from_jiangli.config.db_path}) == 3
         for server in (jiangli, kane, public_from_jiangli):
             assert server.config.context_mode == "primary"
-            assert server.config.adapter == "codex"
+            assert server.config.adapter == "lan"
             assert server.config.context_vectors_required is False
 
         _add(jiangli, "project:lan:fact:jiangli", "jiangli personal marker is private")
@@ -354,9 +354,9 @@ def test_optional_lan_vectors_do_not_hide_database_invariant_failures(tmp_path):
 
 
 @pytest.mark.parametrize("condition", ("absent", "dirty", "count_mismatch"))
-def test_optional_lan_vector_problems_disable_vector_queries_but_keep_fts(
+def test_optional_lan_vector_problems_keep_proven_vectors_and_fts(
         tmp_path, condition):
-    """A bad optional vector cache must fall back to real FTS rather than serving stale ANN hits."""
+    """Pending updates retain proven ANN hits; absent vectors still use real FTS."""
     class Engine:
         is_loaded = False
 
@@ -403,7 +403,10 @@ def test_optional_lan_vector_problems_disable_vector_queries_but_keep_fts(
 
         engine.query_count = 0
         assert "vector cache fallback uses real FTS marker" in _values(server, "fallback")
-        assert engine.query_count == 0
+        assert engine.query_count == (0 if condition == 'absent' else 1)
+        status = service.status()
+        assert status.context_vector_ready == (condition != 'absent')
+        assert ('context_vector_partial' in status.reason_codes) == (condition != 'absent')
     finally:
         runtime.close()
 
@@ -420,3 +423,119 @@ def test_strict_config_default_still_reports_missing_context_vectors(tmp_path):
         assert any(item.startswith("context_vector_") for item in status.diagnostics)
     finally:
         service.close()
+
+
+def test_resident_client_sees_recovery_and_regains_vector_retrieval(tmp_path):
+    """A stuck dirty cache must not stay degraded for the resident client.
+
+    The status is re-evaluated per request and the bounded recovery round runs
+    through the same loop the capture worker drives, so the same server object
+    reports real vector health again and hybrid retrieval serves the item.
+    """
+    from evolvmem.context_models import (
+        ContextContentType,
+        ContextItemDraft,
+        ContextLayers,
+        ContextStatus,
+    )
+    from evolvmem.recall_recovery import ContextVectorRecoveryLoop
+
+    class Engine:
+        is_loaded = False
+
+        def __init__(self, dim):
+            self._dim = dim
+
+        def initialize(self):
+            self.is_loaded = True
+
+        def encode_document(self, _text):
+            return [1.0] + [0.0] * (self._dim - 1)
+
+        def encode_query(self, _text):
+            return self.encode_document('')
+
+        def close(self):
+            return None
+
+    runtime = LanRuntime(_settings(tmp_path, embedding_enabled=True), Engine(768))
+    runtime.initialize()
+    try:
+        server = runtime.server_for('jiangli')
+        service = server.context_service
+        item = service.store.create_item(ContextItemDraft(
+            identity_key='lan:resident:recovery',
+            content_type=ContextContentType.FACT,
+            confidence=0.8,
+            layers=ContextLayers(
+                l0='resident recovery marker', l1='d', l2='s', generator='test-suite'),
+            status=ContextStatus.ACTIVE,
+        ))
+        index = service.vector_index
+        index.initialize(dim=service.config.embedding_dim)
+        index.mark_dirty()
+
+        # The same live server object reports the stuck cache and serves no
+        # vector channel, because the dirty marker disables context vectors.
+        degraded = server.handle_tool_call('context_status', {})
+        assert degraded['mode'] == ContextMode.PRIMARY.value
+        assert degraded['context_vector_dirty'] is True
+        assert service.retriever._vector_available() is False
+
+        # A real recovery round through the loop the capture worker drives.
+        loop = ContextVectorRecoveryLoop()
+        reports = loop.tick([service])
+        assert [report.status for report in reports] == ['recovered']
+
+        recovered = server.handle_tool_call('context_status', {})
+        assert recovered['context_vector_dirty'] is False
+        assert recovered['context_vector_ready'] is True
+        assert recovered['reason_codes'] == []
+        assert service.retriever._vector_available() is True
+        assert index.ids() == [item.id]
+        _add(server, 'project:lan:fact:after', 'write after recovery')
+        assert 'write after recovery' in _values(server, 'after')
+    finally:
+        runtime.close()
+
+
+def test_lan_startup_does_not_encode_legacy_backlog_before_serving(tmp_path, monkeypatch):
+    """Primary LAN startup must not block the listener on the compatibility cache."""
+    settings = _settings(tmp_path)
+    first = LanRuntime(settings)
+    first.initialize()
+    try:
+        _add(first.server_for('jiangli'), 'startup:marker', 'startup marker remains searchable')
+    finally:
+        first.close()
+
+    class Engine:
+        is_loaded = True
+        documents = []
+
+        def initialize(self):
+            pass
+
+        def encode_document(self, text):
+            self.documents.append(text)
+            return [1.0] + [0.0] * 767
+
+        def encode_query(self, text):
+            return [1.0] + [0.0] * 767
+
+        def close(self):
+            pass
+
+    engine = Engine()
+    runtime = LanRuntime(_settings(tmp_path, embedding_enabled=True), engine)
+    # Test the synchronous startup boundary separately from later recovery work.
+    monkeypatch.setattr(runtime, 'start_recovery_worker', lambda: None)
+    runtime.initialize()
+    try:
+        assert engine.documents == [], 'legacy re-encoding must not delay the listener'
+        server = runtime.server_for('jiangli')
+        assert server.vidx.is_dirty(), 'do not pretend the old cache is synchronized'
+        assert server.handle_tool_call('context_status', {})['ready'] is True
+        assert 'startup marker remains searchable' in _values(server, 'startup')
+    finally:
+        runtime.close()

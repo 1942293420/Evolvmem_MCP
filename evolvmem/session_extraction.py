@@ -10,11 +10,20 @@ from evolvmem.legacy_models import LegacyExtractionItem, LegacyExtractionRequest
 from evolvmem.lan_sharing import LanError
 
 
-def prepare_extraction(config, project, source_session, messages, llm_config):
-    """Only provider calls happen here; persistence uses the shared core later."""
+def prepare_extraction(config, project, source_session, messages, llm_config, *,
+                       reviewed_cleaning=None, related_context=None, personal_general=False):
+    """Only provider calls happen here; persistence uses the shared core later.
+
+    ``related_context`` lets a caller pass the bounded same-project peers it
+    already looked up (the shared ``learning_extraction.related`` result) so the
+    provider can propose add/supplement/replace/skip against real knowledge.
+    """
     safe_messages, _ = redact_messages(messages)
+    options = {'reviewed_cleaning': reviewed_cleaning, 'related_context': related_context}
+    if personal_general:
+        options['personal_general'] = True
     summary, candidates = kimi_hooks._split_summary_candidate(
-        kimi_hooks._extract_candidates(safe_messages, llm_config))
+        kimi_hooks._extract_candidates(safe_messages, llm_config, config=config, project=project, **options))
     if summary is None:
         raise LanError('extraction_summary_missing')
     value, _ = sanitize_summary(summary.value)
@@ -43,6 +52,7 @@ def prepare_extraction(config, project, source_session, messages, llm_config):
         items.append(LegacyExtractionItem(
             key=key, value=candidate.value.strip(), attribute=candidate.attribute,
             tags=tuple(candidate.tags), confidence=candidate.confidence,
-            importance=candidate.importance, tier=candidate.tier, experience_case=case))
+            importance=candidate.importance, tier=candidate.tier, experience_case=case,
+            learning=candidate.learning))
     return LegacyExtractionRequest(summary=summary_item, candidates=tuple(items),
                                    max_writes=8, source_session=source_session)

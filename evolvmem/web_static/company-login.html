@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EvolvMem 登录 · 记忆工作台</title>
+<link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAACWFBMVEVMaXENJUUMJEUMJEYKH0oMJUULIUINJEYMJUYNJEYMJUYKKEcMJEYNJEQNI0YNI0cMJUUMJUYMJkUNJUb/8ddVufT/+u8gWMkTe8kNJkkNJkcOJkhda364xscTcLoQSX0ScrsbQ2kvapcsiMtBksYOJ0ipxtJPmc3Y3dXz69b9+O4oQ2JceZEZM1Pn5NSftb1DYXxwi5/w6dYVLU7+8NfW2tG8ycj38+lQYXYdNFEUK0sWLkxSYnaiqK7u6+MhN1SPqLRUZHfc29b67tc2U29AXnqkqq8Zf8nI0cyVvNHT3NQQSHsPKEoQKkw7j8sTcbn98NcPKEgth8sOJ0r37NZcoM64u767z9N9sM9Ss+317NcPQ3Tu6dYjUnsaMU8ScrwONFwUfMkPSn8OKEoNJ0kSbbQYfsnj49YQUIgQR3pFnOdMmMwieLkcTKvx6tV3k6YPK00pRWMfSXB6rtBQsPAQLVs6iN9nhJkfOlo5gLFpoMNHm9CuyNIqWYIPRnoTN3VsjqXZ3NIOMFg4fq4YQpAQLFjg39kwRF8xb52RqbUmYcoQK00eU74OJkovddYOKU8QTYMdRm1MpdwkXswVNVkWPohIWW8fWMj08OcRKEkqYIwZR50dTa8nW4YTMmkZRZpPreYfWMccT7FStPFTte8PKlQtb9IxcrA9h7oYQYVPrOUNJUdUuPMVO38XO18OJkcfVsMSNGwPLFji4tTLz84sZpOHkJwTMlWBnLETa7O+ysw0cbVIoORCleQTe8jk5NY7g7U3gtsYabF6rs4fWsMdWsXU1tUYXbGfPNJaAAAAE3RSTlMA6oyNGNwX+trrjhnsODo5j5A7qHbA4gAAAAlwSFlzAAAuIwAALiMBeKU/dgAAAdJJREFUOI1jYGDgFmRlF8YC2Fm5WBgYGBiEeIRxAk4+BgZuHtWGCtwqWBgEhIVrG8txqmBmYBUWlqwSkS3EoYCDAeS+uhqRvPxArArYGUCkZE66iIiHC1YVYAXCmdkBIiLODsY4FUj6e4qIiIiYGuBSIOzt7gVSYaKvi0OBpJxfCEiFiJ4OdgXC8hIRYAUiIrLaWBWkyCWGQ1UYGUpjUSAsLxEUA1UhYgZSYWUhY4msIFhBIjQKpsJVWNjRSUzM3NYeoUA4SUJCWQ2qoLM9TExMzM7GGskE4WQFCQkJdQ2wgs0zxMTExGRQ3CAsHB0vISGRVqwJUrFFTEzMDdWRIJCQkQq1Z5eYWFscpgJhYeGmCTv3qWuI7NfSmiaMTUFpywbxo8cPHdY8tk0YU0Fvfa44BBzZvWMmhoKlU3vAkpOXHdy7Z6uqMKoCqXmzF4pP7+oryyoRFV1zYDvCWLCC/rWL5sxfuXyxKBhUT0R2FUhB68ZNq6XmrgJJRqooKUqhOBucaIWF16mIiopOao71RfO1MDso2Qt3dyxZsGLWFHRJEOBg4BIWLqpUUlyPTVZYWJiJgYXTpwCHpLCwMCMbAwM/Jx55XlD2ZmHmwJ79OZjYGBgAWa+K4f/iVDQAAAAASUVORK5CYII=">
+<style nonce="$nonce">
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #18253b;
+  background: #edf0f5;
+  -webkit-font-smoothing: antialiased;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  min-height: 100svh;
+  padding: clamp(20px, 4.5vw, 80px);
+}
+.login-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(315px, 1fr);
+  width: min(100%, 1456px);
+  overflow: hidden;
+  border-radius: 18px;
+  background: #fff;
+  box-shadow: 0 24px 80px rgb(29 45 71 / 12%), 0 0 0 1px rgb(28 53 84 / 7%);
+}
+.cover {
+  display: grid;
+  align-items: center;
+  margin: 0;
+  background: #0e1c32;
+}
+.cover img { display: block; width: 100%; height: auto; }
+.login-copy {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  margin: 0;
+  padding: clamp(28px, 3.8vw, 70px);
+}
+.brand { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 650; letter-spacing: -.04em; }
+.brand-icon { display: block; width: 44px; height: 44px; flex: none; }
+.brand-word { font-size: 1.2em; line-height: 1.15; color: #172237; }
+h1 { margin: 38px 0 12px; font-size: clamp(26px, 2.5vw, 41px); font-weight: 650; line-height: 1.2; letter-spacing: -.045em; }
+p { margin: 0; color: #536279; font-size: 15px; line-height: 1.85; }
+#company-login {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  align-self: stretch;
+  min-height: 46px;
+  margin-top: 32px;
+  padding: 10px 18px;
+  border-radius: 8px;
+  background: #215990;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+  text-decoration: none;
+}
+#company-login:hover { background: #194a7a; }
+#company-login:focus-visible { outline: 3px solid #183d69; outline-offset: 4px; }
+#company-login svg { width: 20px; height: 20px; }
+@media (max-width: 800px) {
+  main { padding: clamp(20px, 4vw, 32px); }
+  .login-panel { grid-template-columns: minmax(0, 1.25fr) minmax(275px, 1fr); }
+  .login-copy { padding: 26px; }
+  h1 { margin-top: 24px; }
+}
+@media (max-width: 620px) {
+  main { padding: 16px; }
+  .login-panel { grid-template-columns: minmax(0, 1fr); max-width: 480px; border-radius: 14px; }
+  .login-copy { padding: 22px 24px 26px; }
+  .brand { font-size: 16px; }
+  .brand-icon { width: 34px; height: 34px; }
+  h1 { margin: 16px 0 8px; font-size: 28px; }
+  p { font-size: 14px; line-height: 1.7; }
+  #company-login { margin-top: 19px; }
+}
+@media (max-height: 580px) and (orientation: landscape) {
+  main { padding-block: 12px; }
+  .login-panel { grid-template-columns: minmax(0,1.4fr) minmax(230px,1fr); max-width: 1050px; }
+  .login-copy { padding: 20px; }
+  h1 { margin-top: 13px; }
+  #company-login { margin-top: 15px; }
+}
+</style>
+</head>
+<body><main>
+  <div class="login-panel">
+    <figure class="cover">
+      <img src="data:image/webp;base64,$cover" width="1586" height="992" alt="书页折成纸鸟，逐步长出蓝白相间的羽翼。">
+    </figure>
+    <section class="login-copy" aria-labelledby="login-title">
+      <div class="brand">
+        <img class="brand-icon" width="44" height="44" src="data:image/png;base64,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" alt="">
+        <span class="brand-word">EvolvMem</span>
+      </div>
+      <h1 id="login-title">登录记忆工作台</h1>
+      <p>找回上次验证过的方法，用在这次任务里。再用实际结果校正经验，下次就从改进后的方法开始。</p>
+      <a id="company-login" href="$href">使用公司飞书登录<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a>
+    </section>
+  </div>
+</main>
+<script nonce="$nonce">$script</script>
+</body></html>

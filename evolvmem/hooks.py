@@ -29,6 +29,9 @@ def _maybe_run_forgetting(config: Config,
     both mapped sides in compat/shadow/primary modes. Failures are swallowed
     — memory maintenance must never block session start.
     """
+    from evolvmem.product_policy import load_policy
+    if not load_policy().legacy_web_enabled:
+        return
     try:
         marker = _last_forget_path(config)
         interval_s = config.forget_auto_run_hours * 3600
@@ -58,6 +61,9 @@ def _maybe_run_consolidation(config: Config,
     onto both mapped sides. Failures are swallowed — maintenance must never
     block session start.
     """
+    from evolvmem.product_policy import load_policy
+    if not load_policy().legacy_web_enabled:
+        return
     if config.consolidate_auto_run_hours <= 0:
         return
     try:
@@ -283,19 +289,22 @@ def _build_digest_lines(logs: list[dict], config: Config) -> list[str]:
 
 
 def _maybe_sweep_archives(service: "ContextService", mode) -> None:
-    """Shadow/primary SessionStart: one silent TTL purge before rendering.
+    """Shadow/primary SessionStart: retire covered summaries, keep originals.
 
     The sweep's lock and transaction discipline stays with the service; like
     every other maintenance step it is fail-open — any failure only prints a
     content-free stderr line and never blocks the injection. legacy/compat
     modes skip it entirely.
     """
+    from evolvmem.product_policy import load_policy
+    if not load_policy().legacy_web_enabled:
+        return
     from evolvmem.context_models import ContextMode
 
     if mode not in (ContextMode.SHADOW, ContextMode.PRIMARY):
         return
     try:
-        service.sweep_archives()
+        service.sweep_archives(preserve_originals=True)
     except Exception:
         print("[evolvmem] session archive sweep skipped",
               file=sys.stderr, flush=True)
@@ -460,3 +469,55 @@ def get_stop_prompt(messages_summary: str) -> str:
     return extractor.build_extraction_prompt(
         messages=[{"role": "user", "content": messages_summary}],
     )
+
+
+def parse_agent_model_args(argv, *, actor: str | None = None):
+    """Parse optional --agent / --model CLI arguments for Claude/generic hooks."""
+    from evolvmem.experience_v2.control.agent_identity import parse_cli_agent_model
+    return parse_cli_agent_model(argv, default_client="claude", default_model="unknown", actor=actor)
+
+
+def main(argv=None) -> int:
+    """CLI entry point for Claude/generic SessionStart & Stop hooks."""
+    import json
+    from evolvmem.experience_v2.control.agent_identity import activate_cli_attribution
+
+    try:
+        attr, rest = parse_agent_model_args(sys.argv[1:] if argv is None else argv)
+    except ValueError as exc:
+        print(f"[evolvmem] invalid CLI arguments: {exc}", file=sys.stderr)
+        return 2
+    activate_cli_attribution(attr)
+    sub = rest[0] if rest else "session-start"
+    try:
+        if sub == "session-start":
+            block = get_session_start_block()
+            if block:
+                print(block)
+            return 0
+        if sub == "stop":
+            summary = sys.stdin.read()
+            print(get_stop_prompt(summary))
+            return 0
+        if sub == "status":
+            print(
+                json.dumps(
+                    {
+                        "actor": attr.actor,
+                        "agent_id": attr.agent_id,
+                        "client": attr.client,
+                        "model": attr.model,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        print(f"[evolvmem] unknown hooks subcommand: {sub!r}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # fail-open for live sessions
+        print(f"[evolvmem] hook error ({sub}): {exc}", file=sys.stderr)
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

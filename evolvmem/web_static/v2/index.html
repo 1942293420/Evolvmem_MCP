@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EvolvMem · 记忆工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%22512%22%20height%3D%22512%22%20viewBox%3D%220%200%20256%20256%22%20role%3D%22img%22%20aria-labelledby%3D%22em-title%22%3E%0A%20%20%3Ctitle%20id%3D%22em-title%22%3EEvolvMem%20%E6%8A%98%E7%BF%BC%E6%A0%87%E5%BF%97%3C%2Ftitle%3E%0A%20%20%3Crect%20width%3D%22256%22%20height%3D%22256%22%20rx%3D%2245%22%20fill%3D%22%230D2546%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M189%20174%20145%20200%2021%20234%20115%20176Z%22%20fill%3D%22%2355B9F4%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M189%20174%2023%20205%20139%20157Z%22%20fill%3D%22%232058C9%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M23%2016%20167%20108%20189%20174%2085%20141Z%22%20fill%3D%22%23137BC9%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M23%2016%20167%20108%20189%20174%2094%20117Z%22%20fill%3D%22%23FFF1D7%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M175%20130%20209%20110%20221%20109%20244%20118%20225%20123%20189%20174Z%22%20fill%3D%22%23FFFAEF%22%2F%3E%0A%3C%2Fsvg%3E" />
+  <link rel="stylesheet" href="./styles/tokens-and-layout.css" />
+  <link rel="stylesheet" href="./styles/history-date-filter.css" />
+  <link rel="stylesheet" href="./styles/attribution-workbench.css" />
+  <link rel="stylesheet" href="./styles/project-manager.css?v=20261124-team-mgmt" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-main">
+      <a class="brand" href="#overview" data-act="goto-tab" data-route="overview" title="回到 EvolvMem 态势总览">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="30" height="30" viewBox="0 0 256 256" focusable="false">
+            <rect width="256" height="256" rx="45" fill="#0D2546"/>
+              <path d="M189 174 145 200 21 234 115 176Z" fill="#55B9F4"/>
+              <path d="M189 174 23 205 139 157Z" fill="#2058C9"/>
+              <path d="M23 16 167 108 189 174 85 141Z" fill="#137BC9"/>
+              <path d="M23 16 167 108 189 174 94 117Z" fill="#FFF1D7"/>
+              <path d="M175 130 209 110 221 109 244 118 225 123 189 174Z" fill="#FFFAEF"/>
+          </svg>
+        </span>
+        <span class="brand-title">
+          <strong>EvolvMem</strong>
+        </span>
+      </a>
+
+      <nav id="top-nav" class="nav-tabs" aria-label="主导航"></nav>
+
+      <div class="topbar-actions">
+        <select id="ctx-lib-sel" class="compact-select" aria-label="当前库权限视角" title="切换知识库访问视角">
+          <option value="">正在读取授权库</option>
+        </select>
+        <button type="button" class="btn btn-sm topbar-jump" data-act="open-cmd" aria-label="快速跳转" title="快速跳转（Ctrl+K / ⌘K）">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15 15 4 4"/></svg>
+          <span>快速跳转</span>
+        </button>
+        <details class="topbar-utilities">
+          <summary class="btn btn-sm" aria-label="账户与显示设置" title="账户与显示设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/><circle cx="9" cy="7" r="2" fill="var(--surface-solid)"/><circle cx="15" cy="12" r="2" fill="var(--surface-solid)"/><circle cx="10" cy="17" r="2" fill="var(--surface-solid)"/></svg>
+            <span>设置</span>
+          </summary>
+          <div class="topbar-utility-panel">
+            <div id="auth-controls" class="auth-controls" aria-label="当前登录" hidden>
+              <span id="auth-name" class="auth-name">正在核对登录…</span>
+              <div class="auth-actions">
+                <a id="auth-login" class="btn btn-sm" href="/auth/login" hidden>飞书登录</a>
+                <a id="auth-console" class="btn btn-sm" href="http://192.168.1.135:9600">总控台</a>
+                <button id="auth-logout" type="button" class="btn btn-ghost btn-sm" data-act="auth-logout" hidden>退出登录</button>
+              </div>
+            </div>
+            <label class="theme-field"><span>显示主题</span>
+              <select id="theme-preset" class="compact-select">
+                <option value="light" selected>纸白羽蓝</option>
+                <option value="dark">深蓝夜读</option>
+                <option value="matrix">晨光浅蓝</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-sm" data-act="open-diag" title="查看系统诊断与数据来源">系统诊断</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </header>
+
+  <main id="workspace-main" class="workspace" tabindex="-1">
+    <div class="panel">正在初始化 EvolvMem 记忆工作台…</div>
+  </main>
+
+  <div id="drawer-backdrop" class="drawer-backdrop">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1">
+      <div class="drawer-head">
+        <div>
+          <div id="drawer-sub" class="drawer-sub">三级溯源 · 技术明细</div>
+          <h2 id="drawer-title" class="drawer-title">详情抽屉</h2>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-act="close-drawer">✕ 关闭</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
+      <div class="modal-head">
+        <h2 id="modal-title" class="drawer-title">操作窗口</h2>
+        <button type="button" class="btn btn-ghost btn-sm" data-act="close-modal">✕ 关闭</button>
+      </div>
+      <div id="modal-body" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-box" class="toast-box" aria-live="polite"></div>
+
+  <script src="./js/state-and-data.js"></script>
+  <script src="./js/sso-session.js"></script>
+  <script src="./js/history-time.js"></script>
+  <script src="./js/history-content.js"></script>
+  <script src="./js/history-date-filter.js"></script>
+  <script src="./js/api-adapter.js?v=20261124-lib-switch"></script>
+  <script src="./js/review-gates.js"></script>
+  <script src="./js/l3-drawers.js"></script>
+  <script src="./js/render-overview-and-core.js"></script>
+  <script src="./js/render-interceptions.js"></script>
+  <script src="./js/history-project-picker.js"></script>
+  <script src="./js/history-attribution-workbench.js"></script>
+  <script src="./js/project-manager.js?v=20261122-picker"></script>
+  <script src="./js/project-session-modal.js?v=20261124-batch-ai"></script>
+  <script src="./js/history-evolution-timeline.js?v=20261122-picker"></script>
+  <script src="./js/render-pipeline-and-history.js"></script>
+  <script src="./js/render-evolution-and-control.js?v=20261124-lib-switch"></script>
+  <script src="./js/evolution-metrics.js"></script>
+  <script src="./js/handbook.js"></script>
+  <script src="./js/pitfall-binding.js"></script>
+  <script src="./js/live-views.js"></script>
+  <script src="./js/app-shell.js?v=20261123-team-access"></script>
+  <script src="./js/experience-editor.js"></script>
+  <template data-page-panel="principles"></template>
+</body>
+</html>

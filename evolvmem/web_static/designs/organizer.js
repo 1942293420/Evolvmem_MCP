@@ -38,7 +38,9 @@
     function notice(value, error = false) { message = value; messageError = error; }
     function errorText(error) { const code = error?.message || String(error); return ERRORS[code] || code; }
     async function post(path, body = {}, allowPartial = false) {
-      const response = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+      if (!window.EvolvAuth.canWrite) throw new Error('当前账号只能查看，不能修改。');
+      const response = await window.EvolvAuth.fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+      if (response.status === 403) throw new Error('当前操作未获授权，请重新登录后再试。');
       let data;
       try { data = await response.json(); } catch { throw new Error(`请求失败（${response.status}），请检查结果后重试。`); }
       if (!response.ok || data.ok === false) {

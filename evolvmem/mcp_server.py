@@ -12,6 +12,7 @@ Tools (legacy, always registered):
 Context tools (Codex/Kimi shadow/primary with a ready ContextService):
   context_session_start — bounded rendered L1 history block
   context_search        — thresholded Core retrieval, L0 metadata only
+  context_project_recall — read-only recall for explicitly mentioned projects
   context_read          — exact-ID L1/L2 read
   context_status        — content-free diagnostic snapshot
   context_confirm       — promote one candidate to active (review path)
@@ -30,10 +31,9 @@ Project-board tools (same adapters/modes; optional private configuration):
   project_board_sync    — manually deliver committed checkpoint progress
   project_board_status  — read local delivery state without network activity
 
-The exposed tool set comes from one registry (evolvmem.mcp_contract):
-tools/list and tools/call share it, so a hidden tool cannot still be
-called. MCP dictionaries are parsed only at this boundary; the Context
-side speaks the typed ContextService API.
+Core tools/list and tools/call share evolvmem.mcp_contract. The console's
+independent manual note tools share a fixed contract with the LAN adapter.
+MCP dictionaries are parsed at this boundary; Context uses typed requests.
 """
 
 import json
@@ -44,6 +44,8 @@ import os
 import threading
 import time
 import traceback
+from copy import deepcopy
+from evolvmem import manual_experience_mcp
 from evolvmem.config import Config
 from evolvmem.context_lifecycle import ContextLifecycleError
 from evolvmem.context_models import (
@@ -57,6 +59,10 @@ from evolvmem.context_models import (
     ContextValidationError,
 )
 from evolvmem.context_service import ContextService
+from evolvmem.project_mention_recall import (
+    DEFAULT_MAX_CHARS as DEFAULT_PROJECT_RECALL_MAX_CHARS,
+    recall_mentioned_projects,
+)
 from evolvmem.continuity_models import (
     ContinuityAction,
     ContinuityBeginRequest,
@@ -68,6 +74,7 @@ from evolvmem.continuity_models import (
 )
 from evolvmem.continuity_service import ContinuityService
 from evolvmem.project_board_sync import ProjectBoardSync
+from evolvmem.product_policy import load_policy
 from evolvmem.cutover_checks import compare_shadow
 from evolvmem.legacy_models import (
     LegacyAddRequest,
@@ -176,8 +183,16 @@ class MemoryMCPServer:
         config: Config | None = None,
         context_service=None,
         embedding_engine=_DEFAULT_EMBEDDING_ENGINE,
+        *,
+        rebuild_legacy_vectors_on_start: bool = True,
+        initial_physical_config=None,
+        agent_registry=None,
+        actor_id: str | None = None,
+        device_id: str | None = None,
     ):
         self.config = config if config is not None else Config.from_file()
+        self._rebuild_legacy_vectors_on_start = rebuild_legacy_vectors_on_start
+        self._initial_physical_config = initial_physical_config
         self.adapter = self.config.adapter or "mcp"
         try:
             self.context_mode: ContextMode | None = ContextMode(
@@ -216,6 +231,15 @@ class MemoryMCPServer:
         # 后台 initialize() 完成轻量 Context 健康评估（服务初始化）后置位；
         # 握手最多有界等待它，绝不等待可选的 embedding 模型加载
         self._service_evaluated = threading.Event()
+        self._agent_registry = agent_registry
+        self._actor_id = actor_id
+        self._device_id = device_id
+        self._attribution_lock = threading.RLock()
+        self._current_attribution = None
+
+    def current_attribution(self):
+        with self._attribution_lock:
+            return self._current_attribution
 
     def initialize(self):
         """Initialize all components."""
@@ -230,7 +254,8 @@ class MemoryMCPServer:
                 # 共享同一引擎与 legacy 投影向量索引：合并判定与写后同步看到
                 # 同一份内存态；服务生命周期由 shutdown() 统一关闭
                 service = ContextService(
-                    self.config, embedding_engine=self.engine
+                    self.config, embedding_engine=self.engine,
+                    initial_physical_config=self._initial_physical_config,
                 )
                 service._legacy_vector = self.vidx
                 service.initialize(
@@ -265,7 +290,13 @@ class MemoryMCPServer:
         # Check USearch vs SQLite consistency (needs engine for rebuild)
         sqlite_count = len(facade.all_ids())
         if not self.vidx.check_consistency(sqlite_count):
-            self._rebuild_under_lock()
+            if self._rebuild_legacy_vectors_on_start:
+                self._rebuild_under_lock()
+            else:
+                # LAN serves the primary Context index and recovers it in the
+                # background. A legacy backlog must not block its HTTP listener.
+                self.vidx.mark_dirty()
+                self.vidx.preserve_dirty()
 
         self.retriever = Retriever(self.config, facade, self.vidx, self.engine)
         self.conflict_detector = ConflictDetector(facade)
@@ -303,6 +334,15 @@ class MemoryMCPServer:
 
     def handle_tool_call(self, tool_name: str, args: dict) -> dict:
         """Route tool calls."""
+        if tool_name in manual_experience_mcp.MANUAL_EXPERIENCE_SPECS:
+            try:
+                source = self._manual_experience_source()
+                return manual_experience_mcp.call(tool_name, args, source)
+            except manual_experience_mcp.ManualMcpError as exc:
+                return {'error': str(exc)}
+        from evolvmem.experience_v2 import mcp_tools as exp_v2_mcp
+        if tool_name in exp_v2_mcp.EXPERIENCE_V2_MCP_SPECS:
+            return self._call_experience_v2(tool_name, args)
         handler = self._tool_handlers().get(tool_name)
         if handler is None:
             return {"error": f"Unknown tool: {tool_name}"}
@@ -311,6 +351,33 @@ class MemoryMCPServer:
             if gate_error is not None:
                 return {"error": gate_error}
         return handler(args)
+
+    def _call_experience_v2(self, tool_name: str, args: dict) -> dict:
+        from evolvmem.experience_v2.control.agent_identity import get_active_attribution, resolve_mcp_client_info
+        from evolvmem.experience_v2 import mcp_tools as exp_v2_mcp
+        try:
+            source = self._manual_experience_source()
+            attr = get_active_attribution() or resolve_mcp_client_info(
+                None, actor=source['user_id'], device_id=self._device_id, default_client=self.adapter or 'unknown',
+            )
+            return exp_v2_mcp.call_experience_v2_tool(
+                tool_name, args, owner_id=source['user_id'], actor_id=source['user_id'], attribution=attr,
+                history_db_paths=(
+                    self.config.data_dir / 'memory.db',
+                    os.environ.get('EVOLVMEM_HISTORY_CANDIDATE_DB') or '',
+                ),
+                embedder=(self.engine if getattr(self.engine, 'is_loaded', False) else None),
+            )
+        except manual_experience_mcp.ManualMcpError as exc:
+            return {'error': str(exc)}
+
+    def _manual_experience_source(self):
+        policy = load_policy()
+        if not policy.valid or not policy.console_enabled:
+            raise manual_experience_mcp.ManualMcpError('manual_experience_console_unavailable')
+        return manual_experience_mcp.registered_source(
+            self.config.data_dir, owner_data_dir=self.config.data_dir,
+            db_path=self.config.db_path)
 
     def _tool_handlers(self):
         return {
@@ -321,7 +388,14 @@ class MemoryMCPServer:
             "memory_remove": self._memory_remove,
             "memory_consolidate": self._memory_consolidate,
             "context_session_start": self._context_session_start,
+            "collaboration_recall": self._collaboration_recall,
+            "knowledge_recall": self._knowledge_recall,
+            "conversation_read": self._conversation_read,
             "context_search": self._context_search,
+            "capability_search": self._capability_search,
+            "project_archive_get": self._project_archive_get,
+            "context_project_recall": self._context_project_recall,
+            "context_decision_window": self._context_decision_window,
             "experience_recall": self._experience_recall,
             "experience_record": self._experience_record,
             "context_read": self._context_read,
@@ -497,6 +571,10 @@ class MemoryMCPServer:
         return similarity < self.config.context_vector_min_similarity
 
     def _memory_status(self, args: dict) -> dict:
+        if args.get("detail") == "revision":
+            # Only LAN can bind a revision to an authenticated namespace. Its
+            # wrapper handles this diagnostic before entering business dispatch.
+            return {"error": "revision_requires_authenticated_lan"}
         status = self._live_status()
         embedding_diagnostics = self._embedding_diagnostics()
         if status is None:
@@ -710,6 +788,9 @@ class MemoryMCPServer:
         """None when context reads may be served, else a stable error."""
         if self.context_mode is None:
             return self._context_error("invalid_config")
+        from evolvmem.request_health import background_read_ready
+        if background_read_ready(self.context_service) is True:
+            return None
         status = self._live_status()
         if status is None:
             return self._context_error("not_initialized")
@@ -752,9 +833,50 @@ class MemoryMCPServer:
             # L2 原文或绝对路径
             "continuation_code": result.continuation_code or "",
         }
+        if getattr(result, "capability_ids", ()):
+            payload["capability_ids"] = list(result.capability_ids)
         if result.continuation is not None:
             payload["continuation"] = result.continuation
         return payload
+
+    def _collaboration_recall(self, args: dict) -> dict:
+        gate_error = self._context_gate_error()
+        if gate_error is not None:
+            return gate_error
+        project = args.get('project', '')
+        if not isinstance(project, str):
+            return self._context_error('invalid_arguments')
+        return self.context_service.learning().skill(project)
+
+    def _knowledge_recall(self, args: dict) -> dict:
+        if self.context_service.config.knowledge_structure_mode == 'primary':
+            return {
+                'error': 'legacy_read_only',
+                'message': 'Primary knowledge uses context_project_recall or '
+                           'project_archive_get for project history and '
+                           'capability_search for reusable capabilities. These '
+                           'do not preserve every legacy knowledge_recall kind.',
+                'alternatives': ['context_project_recall', 'project_archive_get',
+                                 'capability_search'],
+            }
+        error = self._context_gate_error()
+        if error is not None:
+            return error
+        from evolvmem.memory_recall import recall
+        try:
+            return recall(self.context_service, args)
+        except (ValueError, TypeError, KeyError):
+            return self._context_error('invalid_arguments')
+
+    def _conversation_read(self, args: dict) -> dict:
+        error = self._context_gate_error()
+        if error is not None:
+            return error
+        from evolvmem.memory_recall import read_conversation
+        try:
+            return read_conversation(self.context_service, args)
+        except (ValueError, TypeError, KeyError):
+            return self._context_error('invalid_arguments')
 
     def _context_search(self, args: dict) -> dict:
         try:
@@ -767,6 +889,7 @@ class MemoryMCPServer:
                 project=args.get("project", ""),
                 top_k=args.get("top_k", 10),
                 content_types=content_types,
+                as_of=args.get("as_of"),
             )
         except (ContextValidationError, ValueError, TypeError):
             return self._context_error("invalid_arguments")
@@ -793,16 +916,147 @@ class MemoryMCPServer:
                     "confidence": r.confidence,
                     "importance": r.importance,
                     "score": r.score,
+                    "rerank_score": r.rerank_score,
+                    "duplicate_ids": list(r.duplicate_ids),
                     "match_types": [m.value for m in r.match_types],
                     "match_layers": [layer.value for layer in r.match_layers],
                     "available_layers": [
                         layer.value for layer in r.available_layers
                     ],
+                    "effective_from": r.effective_from,
+                    "effective_until": r.effective_until,
+                    "occurred_at": r.occurred_at,
+                    "mentioned_at": r.mentioned_at,
+                    "temporal_state": r.temporal_state,
+                    "knowledge": list(r.knowledge),
                 }
                 for r in results
             ],
             "count": len(results),
+            "as_of": request.as_of,
         }
+
+    def _capability_search(self, args: dict, *, service=None) -> dict:
+        if not isinstance(args, dict) or set(args) - {"query", "categories", "top_k", "project", "module_id"}:
+            return self._context_error("invalid_arguments")
+        query = args.get("query")
+        categories = args.get("categories") or ()
+        if not isinstance(query, str) or not query.strip() or not isinstance(categories, (list, tuple)):
+            return self._context_error("invalid_arguments")
+        try:
+            from evolvmem.capability_retriever import CapabilityRetriever
+            results = CapabilityRetriever(service if service is not None else self.context_service).search(
+                query, categories=tuple(categories), top_k=args.get("top_k", 10),
+                project=args.get("project"), module_id=args.get("module_id")
+            )
+        except (ValueError, TypeError):
+            return self._context_error("invalid_arguments")
+        except Exception:
+            return self._context_error("context_unavailable")
+        return {"results": results, "count": len(results)}
+
+    def _project_archive_get(self, args: dict) -> dict:
+        if not isinstance(args, dict) or set(args) != {"project"}:
+            return self._context_error("invalid_arguments")
+        try:
+            from evolvmem.project_archive_pipeline import get_project_archive, list_project_events
+            archive = get_project_archive(self.context_service, args["project"])
+            archive["events"] = list_project_events(self.context_service, args["project"])
+            return archive
+        except ValueError as exc:
+            return self._context_error(str(exc))
+        except Exception:
+            return self._context_error("context_unavailable")
+
+    def _context_project_recall(self, args: dict) -> dict:
+        """只读项目提及召回：query 文本 + 已登记项目，绝不改绑定/焦点。"""
+        if not isinstance(args, dict) or set(args) - {"query", "max_chars"}:
+            return self._context_error("invalid_arguments")
+        query = args.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return self._context_error("invalid_arguments")
+        max_chars = args.get("max_chars", DEFAULT_PROJECT_RECALL_MAX_CHARS)
+        if (
+            isinstance(max_chars, bool)
+            or not isinstance(max_chars, int)
+            or max_chars < 1
+        ):
+            return self._context_error("invalid_arguments")
+        gate_error = self._context_gate_error()
+        if gate_error is not None:
+            return gate_error
+        try:
+            if self.context_service.config.knowledge_structure_mode == 'primary':
+                from evolvmem.project_archive_pipeline import recall_project_archive
+                return recall_project_archive(
+                    self.context_service, query=query, max_chars=max_chars,
+                )
+            else:
+                result = recall_mentioned_projects(
+                    self.context_service, query=query, max_chars=max_chars,
+                )
+        except ValueError as exc:
+            code = str(exc)
+            return self._context_error(
+                code if code in {"project_not_registered", "project_ambiguous"}
+                else "invalid_arguments"
+            )
+        except TypeError:
+            return self._context_error("invalid_arguments")
+        except ContextServiceError as exc:
+            return self._context_error(exc.code)
+        except Exception:
+            return self._context_error("context_unavailable")
+        return {
+            "block": result.block,
+            "selected_ids": list(result.selected_ids),
+            "matched_projects": list(result.matched_projects),
+            "used_chars": result.used_chars,
+            "unverified_ids": list(result.diagnostics.get("unverified_ids", [])),
+            "excluded": list(result.diagnostics.get("excluded", [])),
+            "diagnostics": result.diagnostics,
+        }
+
+    def _context_decision_window(self, args: dict) -> dict:
+        """读写单个条目的显式时间有效性；缺省字段保持 UNKNOWN。"""
+        allowed = {
+            "id",
+            "effective_from",
+            "effective_until",
+            "occurred_at",
+            "mentioned_at",
+        }
+        if not isinstance(args, dict) or set(args) - allowed:
+            return self._context_error("invalid_arguments")
+        item_id = args.get("id")
+        if type(item_id) is not int or item_id <= 0:
+            return self._context_error("invalid_arguments")
+        gate_error = self._context_gate_error()
+        if gate_error is not None:
+            return gate_error
+        writes = {
+            name: args[name]
+            for name in (
+                "effective_from",
+                "effective_until",
+                "occurred_at",
+                "mentioned_at",
+            )
+            if name in args
+        }
+        try:
+            if writes:
+                return self.context_service.set_decision_window(item_id, **writes)
+            payload = self.context_service.decision_window(item_id)
+        except (ContextValidationError, ValueError, TypeError):
+            return self._context_error("invalid_arguments")
+        except ContextServiceError as exc:
+            return self._context_error(exc.code)
+        except Exception:
+            return self._context_error("context_unavailable")
+        if payload is None:
+            return self._context_error("not_found")
+        return payload
 
     def _context_read(self, args: dict) -> dict:
         try:
@@ -850,6 +1104,7 @@ class MemoryMCPServer:
             "projection_lag": status.projection_lag,
             "context_vector_ready": status.context_vector_ready,
             "context_vector_dirty": status.context_vector_dirty,
+            "vector_sync": status.vector_sync,
             "legacy_vector_ready": status.legacy_vector_ready,
             "legacy_vector_dirty": status.legacy_vector_dirty,
             "diagnostics": list(status.diagnostics),
@@ -880,16 +1135,25 @@ class MemoryMCPServer:
             "evidence_id": report.evidence_id,
         }
 
-    def _experience_recall(self, args: dict) -> dict:
-        if not isinstance(args, dict) or set(args) - {"project", "query", "constraints", "workstream_id"}:
+    def _experience_recall(self, args: dict, *, service=None) -> dict:
+        if service is None and load_policy().experience_v2_enabled:
+            from evolvmem.experience_v2.control.agent_identity import get_active_attribution
+            from evolvmem.experience_v2.mcp_tools import call_pg_experience_recall
+            try:
+                source = self._manual_experience_source()
+            except manual_experience_mcp.ManualMcpError as exc:
+                return {"error": str(exc)}
+            return call_pg_experience_recall(args, owner_id=source['user_id'], attribution=get_active_attribution())
+        if not isinstance(args, dict) or set(args) - {"project", "query", "constraints", "workstream_id", "mode"}:
             return self._context_error("invalid_arguments")
         error = self._context_gate_error()
         if error is not None:
             return error
         try:
-            return self.context_service.experiences().recall(
+            return (self.context_service if service is None else service).experiences().recall(
                 project=args.get("project", ""), query=args.get("query"),
-                constraints=args.get("constraints"), workstream_id=args.get("workstream_id"))
+                constraints=args.get("constraints"), workstream_id=args.get("workstream_id"),
+                mode=args.get("mode", "full"))
         except (ValueError, TypeError, ContextValidationError):
             return self._context_error("invalid_arguments")
         except ContextServiceError as exc:
@@ -915,6 +1179,9 @@ class MemoryMCPServer:
         Existing generator coverage deduplicates the LLM work. Generation is
         best effort after the evidence commit; failure preserves saved cases.
         """
+        from evolvmem.product_policy import load_policy
+        if not load_policy().ai_processing_enabled:
+            return result
         core = self.context_service
         engine = core.embedding_engine
         if result.get('status') != 'active' or not getattr(engine, 'is_loaded', False):
@@ -1069,20 +1336,22 @@ class MemoryMCPServer:
             self._continuity_service = service
         return service
 
-    def _continuity_gate_error(self) -> dict | None:
+    def _continuity_gate_error(self, *, service=None) -> dict | None:
         """continuity 专用就绪检查：schema 表存在 + workspace key 可用。
 
         不复用 ``_context_gate_error``：续接不依赖 Core serving gate，
         compat/降级 primary 下续接仍可用，不得被 ``context_not_enabled``
         或 ``degraded_legacy`` 提前拒掉。
         """
-        service = self._continuity()
+        explicit = service is not None
+        service = service if explicit else self._continuity()
         if service is None:
             return self._context_error("continuity_not_ready")
         try:
             if not service._schema_ready():
                 return self._context_error("continuity_not_ready")
-            if self._workspace_identity().status().state != "ready":
+            identity = service._workspace_identity if explicit else self._workspace_identity()
+            if identity.status().state != "ready":
                 return self._context_error("continuity_not_ready")
         except Exception:
             return self._context_error("continuity_not_ready")
@@ -1159,7 +1428,7 @@ class MemoryMCPServer:
             "bound": result.bound,
         }
 
-    def _continuity_find(self, args: dict) -> dict:
+    def _continuity_find(self, args: dict, *, service=None) -> dict:
         if not isinstance(args, dict) or set(args) - self._FIND_FIELDS:
             return self._context_error("invalid_arguments")
         try:
@@ -1172,7 +1441,7 @@ class MemoryMCPServer:
             return self._context_error("invalid_arguments")
         # find 从通用目录也应可用：只要求 continuity schema，workspace key
         # 缺失时降级为“未核验工作区”，绝不因此隐藏 continuity 能力
-        service = self._continuity()
+        service = service if service is not None else self._continuity()
         if service is None:
             return self._context_error("continuity_not_ready")
         try:
@@ -1219,15 +1488,16 @@ class MemoryMCPServer:
             )
         return payload
 
-    def _continuity_resume(self, args: dict) -> dict:
+    def _continuity_resume(self, args: dict, *, service=None) -> dict:
         request = self._continuity_read_request(args)
         if isinstance(request, dict):
             return request
-        gate_error = self._continuity_gate_error()
+        service = service if service is not None else self._continuity()
+        gate_error = self._continuity_gate_error(service=service)
         if gate_error is not None:
             return gate_error
         try:
-            result = self._continuity().resume(request)
+            result = service.resume(request)
         except ContinuityError as exc:
             # resume 设计上对数据不抛错；边界处仍做稳定映射兜底
             return self._context_error(exc.code)
@@ -1258,15 +1528,16 @@ class MemoryMCPServer:
             )
         return payload
 
-    def _continuity_list(self, args: dict) -> dict:
+    def _continuity_list(self, args: dict, *, service=None) -> dict:
         request = self._continuity_read_request(args)
         if isinstance(request, dict):
             return request
-        gate_error = self._continuity_gate_error()
+        service = service if service is not None else self._continuity()
+        gate_error = self._continuity_gate_error(service=service)
         if gate_error is not None:
             return gate_error
         try:
-            summaries = self._continuity().list_open(request)
+            summaries = service.list_open(request)
         except ContinuityError as exc:
             return self._context_error(exc.code)
         except Exception:
@@ -1450,25 +1721,18 @@ class MemoryMCPServer:
     # ---- mode/health views and mutation boundary helpers ----
 
     def _live_status(self):
-        """已初始化服务的健康快照；不可用返回 None。
+        from evolvmem.request_health import current_status
+        return current_status(self, self._evaluate_live_status)
 
-        PRIMARY 每次调用都用与设计门禁相同的评估器重新复查，服务在
-        早前 tools/list 之后降级也不能凭旧健康结论继续服务。
-        """
+    def _evaluate_live_status(self):
+        """Evaluate one complete snapshot; reuse is guarded by request_health."""
         service = getattr(self, "context_service", None)
         if service is None:
             return None
         try:
-            status = service.status()
+            return service.evaluated_status()
         except Exception:
             return None
-        if status.mode is ContextMode.PRIMARY:
-            try:
-                service._refresh_health()  # 与正式门禁同一评估器，按次复查
-                status = service.status()
-            except Exception:
-                return None
-        return status
 
     def _contract_view(self):
         """(adapter, mode, health) 三元组，喂给单一工具注册表。"""
@@ -1659,6 +1923,9 @@ class MemoryMCPServer:
         self._dbg("run() entered")
         self._start_init_thread()
 
+        from evolvmem.experience_v2.delivery import TransportReceipts
+        from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings
+        deliveries = TransportReceipts(self.config.data_dir / "stdio-delivery-receipts", load_pg_experience_settings)
         stdin_fd = sys.stdin.fileno()
         pending = b""
         while True:
@@ -1697,8 +1964,19 @@ class MemoryMCPServer:
             try:
                 response = self._handle_request(request)
                 if response is not None:
+                    receipt = None
+                    params = request.get("params") or {}
+                    if request.get("method") == "tools/call" and params.get("name") == "experience_recall":
+                        arguments = params.get("arguments") or {}
+                        if arguments.get("mode") != "hook" and arguments.get("session_id") and load_policy().experience_v2_enabled:
+                            body = response.get("result", {}).get("content") or []
+                            hits = json.loads(body[0]["text"]).get("results") if body else []
+                            if hits:
+                                receipt = deliveries.prepare(self._manual_experience_source()["user_id"], arguments["session_id"], hits)
                     sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                     sys.stdout.flush()
+                    if receipt:
+                        deliveries.sent(receipt)
                     self._dbg(f"responded to id={request.get('id')} method={request.get('method')}")
             except Exception:
                 self._log("Request handling error")
@@ -1730,6 +2008,22 @@ class MemoryMCPServer:
 
         if method == "initialize":
             params = request.get("params") or {}
+            from evolvmem.experience_v2.control.agent_identity import resolve_mcp_client_info
+            actor_val = self._actor_id or "local"
+            client_info = params.get("clientInfo")
+            meta_info = params.get("_meta")
+            if self._agent_registry is not None:
+                attr = self._agent_registry.record_seen(
+                    actor=actor_val, client_info=client_info, device_id=self._device_id,
+                    default_client=self.adapter or "unknown", meta=meta_info,
+                )
+            else:
+                attr = resolve_mcp_client_info(
+                    client_info, actor=actor_val, device_id=self._device_id,
+                    default_client=self.adapter or "unknown", meta=meta_info,
+                )
+            with self._attribution_lock:
+                self._current_attribution = attr
             protocol_version = params.get("protocolVersion", "2024-11-05")
             result = {
                 "protocolVersion": protocol_version,
@@ -1760,47 +2054,85 @@ class MemoryMCPServer:
 
         elif method == "tools/list":
             adapter, mode, health = self._contract_view()
+            tools = [
+                {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "inputSchema": spec.input_schema,
+                    "annotations": spec.annotations,
+                }
+                for spec in tool_specs(adapter=adapter, mode=mode, health=health)
+            ]
+            try:
+                self._manual_experience_source()
+            except manual_experience_mcp.ManualMcpError:
+                pass
+            else:
+                tools.extend(deepcopy(list(manual_experience_mcp.MANUAL_EXPERIENCE_SPECS.values())))
+                if load_policy().experience_v2_enabled:
+                    from evolvmem.experience_v2.mcp_tools import EXPERIENCE_V2_MCP_SPECS
+                    tools.extend(deepcopy(list(EXPERIENCE_V2_MCP_SPECS.values())))
+                    from evolvmem.experience_v2.mcp_tools import EXPERIENCE_RECALL_SPEC
+                    from evolvmem.experience_v2.delivery import ACK_SPEC, LIST_SPEC
+                    tools = [tool for tool in tools if tool["name"] != "experience_recall"]
+                    tools.extend(deepcopy([EXPERIENCE_RECALL_SPEC, ACK_SPEC, LIST_SPEC]))
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "tools": [
-                        {
-                            "name": spec.name,
-                            "description": spec.description,
-                            "inputSchema": spec.input_schema,
-                            "annotations": spec.annotations,
-                        }
-                        for spec in tool_specs(
-                            adapter=adapter, mode=mode, health=health
-                        )
-                    ]
-                },
+                "result": {"tools": tools},
             }
 
         elif method == "tools/call":
+            from evolvmem.experience_v2.control.agent_identity import (
+                bind_active_attribution,
+                resolve_mcp_client_info,
+            )
             params = request.get("params", {})
             tool_name = params.get("name", "")
             tool_args = params.get("arguments", {})
-            adapter, mode, health = self._contract_view()
-            exposed = {
-                spec.name
-                for spec in tool_specs(adapter=adapter, mode=mode, health=health)
-            }
-            if tool_name not in exposed:
-                # 与 tools/list 同一注册表：隐藏工具不能被调用；
-                # 未知工具也无需等待初始化门闩
-                result = {"error": f"Unknown tool: {tool_name}"}
-            elif tool_name.startswith(("context_", "continuity_", "project_board_")):
-                # context_*/continuity_* 不等重初始化门闩：服务未就绪即返回
-                # 各自的稳定错误（continuity_not_ready / context_* gate）
-                result = self.handle_tool_call(tool_name, tool_args)
-            else:
-                gate_error = self._init_gate_error()
-                if gate_error is not None:
-                    result = {"error": gate_error}
-                else:
+            active_attr = self.current_attribution()
+            if active_attr is None:
+                active_attr = resolve_mcp_client_info(
+                    None,
+                    actor=self._actor_id or "local",
+                    device_id=self._device_id,
+                    default_client=self.adapter or "unknown",
+                )
+            with bind_active_attribution(active_attr):
+                from evolvmem.experience_v2.mcp_tools import EXPERIENCE_V2_MCP_SPECS
+                if tool_name in ("experience_delivery_confirm", "experience_delivery_list") and load_policy().experience_v2_enabled:
+                    from evolvmem.experience_v2.delivery import confirm, list_deliveries
+                    from evolvmem.experience_v2.pg_experience_store import open_experience_conn
+                    try:
+                        source = self._manual_experience_source()
+                        listing = tool_name == "experience_delivery_list"
+                        with open_experience_conn(role="reader" if listing else "coordinator") as conn:
+                            result = (list_deliveries if listing else confirm)(conn, source["user_id"], tool_args)
+                    except (ValueError, manual_experience_mcp.ManualMcpError):
+                        result = {"error": "invalid_arguments"}
+                elif isinstance(tool_name, str) and (
+                    tool_name in manual_experience_mcp.MANUAL_EXPERIENCE_SPECS
+                    or tool_name in EXPERIENCE_V2_MCP_SPECS
+                    or (tool_name == "experience_recall" and load_policy().experience_v2_enabled)
+                ):
                     result = self.handle_tool_call(tool_name, tool_args)
+                else:
+                    adapter, mode, health = self._contract_view()
+                    exposed = {spec.name for spec in tool_specs(adapter=adapter, mode=mode, health=health)}
+                    if tool_name not in exposed:
+                        # 与 tools/list 同一注册表：隐藏工具不能被调用；
+                        # 未知工具也无需等待初始化门闩
+                        result = {"error": f"Unknown tool: {tool_name}"}
+                    elif tool_name.startswith(("context_", "continuity_", "project_board_")):
+                        # context_*/continuity_* 不等重初始化门闩：服务未就绪即返回
+                        # 各自的稳定错误（continuity_not_ready / context_* gate）
+                        result = self.handle_tool_call(tool_name, tool_args)
+                    else:
+                        gate_error = self._init_gate_error()
+                        if gate_error is not None:
+                            result = {"error": gate_error}
+                        else:
+                            result = self.handle_tool_call(tool_name, tool_args)
             response_result = {
                 "content": [
                     {

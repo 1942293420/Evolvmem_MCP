@@ -1,0 +1,101 @@
+/* Current product architecture; history capture and manual experience stay separate. */
+(() => {
+  'use strict';
+  window.EvolvMemPrinciples = {
+    render(policy) {
+      return `<header class="page-head"><div><p class="eyebrow">EVOLVMEM / 工作原理</p><h1>每个人的知识，分成历史与经验</h1><p class="muted">历史保存原文与项目进展；经验由你选定，按三类持续维护。</p></div></header>
+<div class="diagram-flow" role="img" aria-label="飞书登录确定当前账号，从用户知识库选择查看对象，检查有向权限后读取该用户的历史或经验">
+  <div class="diagram-node"><strong>1 · 确定登录账号</strong><small>固定 8 小时登录，服务重启保留</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+  <div class="diagram-node"><strong>2 · 用户知识库</strong><small>统一选择查看对象；登录账号不变</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+  <div class="diagram-node"><strong>3 · 检查访问权限</strong><small>普通浏览逐方向授权；管理员查看为只读</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+  <div class="diagram-node"><strong>4 · 历史 / 经验</strong><small>列表、详情和图片均检查权限；仅本人可管理</small></div>
+</div>
+<div class="principle-grid">
+  <section class="panel"><h2>历史</h2><ol><li><b>项目摘要：</b>项目用途、环境与必要信息。</li><li><b>简短历史：</b>按时间查看做过的事项。</li><li><b>事项详情：</b>用户的问题、AI 的回答、解决方法和结果。</li></ol><p class="muted">未归属会话先按块保存。缺失原文会明确显示；图片只有能读取时才展示。删除进入回收站，原始资料保留。</p>
+    <h3>原文阅读与文件夹管理</h3><p>先选择用户库和文件夹，再选择当前文件夹或所有文件夹搜索。日期筛选按北京时间的会话最近记录日，包含起止日；打开匹配项后仍可读取完整会话。消息按真实角色显示，保留段落与代码；系统注入默认折叠，可展开核对原文。长对话分批加载并显示已读数量，读取失败保留已显示内容。宽屏上列表与正文分别滚动。</p>
+    <div class="diagram-flow" role="img" aria-label="选择有权访问的用户库和搜索范围，分页读取原文，按真实角色显示并折叠系统注入；文件夹回收前确认名称和影响数量">
+      <div class="diagram-node"><strong>选择范围</strong><small>文件夹、关键词及最近记录日</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>分页阅读原文</strong><small>真实角色、段落、代码与注入折叠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>确认文件夹管理</strong><small>影响整个分组，核对完整数量后确认</small></div>
+    </div><p class="muted">标题清理和正文排版只改变展示，不改写归档内容。来源信息展示真实归档指针与时间，不把未提供的评分包装成已核验结果。</p>
+    <h3>Codex 分支和图片怎样显示</h3><div class="diagram-flow" role="img" aria-label="核对会话来源，读取用户提问，打开有权查看的图片">
+      <div class="diagram-node"><strong>识别分支</strong><small>按 Codex 的父会话记录关联手动分支，普通列表隐藏后台子代理</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>阅读提问</strong><small>用实际问题作标题，在分支中查看新增消息</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>查看图片</strong><small>核对知识库权限，从这条消息的归档读取原图</small></div>
+    </div>
+    <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="筛选经验、写出完整内容、核对交付回执">
+      <div class="diagram-node"><strong>选中候选</strong><small>记录来源、会话、顺位和得分</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>写出完整经验</strong><small>保留最终进入响应或 Hook 上下文的条目</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>确认曝光</strong><small>按交付回执去重，可按会话核查</small></div></div>
+    <h3>经验送出后，怎样判断有没有用</h3>
+    <div class="diagram-flow" role="img" aria-label="确认经验交付、核对同次任务的测试或用户反馈、保存结果和原文依据">
+      <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>核对实际使用</strong><small>核对具体测试、同一校验命令的失败与恢复，或用户明确反馈</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>保存证据</strong><small>记录采用情况、成功或失败、归档版本与行号；证据不足时保留未知</small></div></div>
+    <h3>可信反馈怎样影响主动推荐</h3>
+    <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
+      <div class="diagram-node"><strong>核对结果</strong><small>有归档依据的成功或失败，同一会话最多一票</small></div><span class="diagram-arrow">→</span>
+      <div class="diagram-node"><strong>更新分数</strong><small>置信度为（成功数＋1）÷（成功数＋失败数＋2）。稳定度自最近一次可信交付起每 90 天减半。</small></div><span class="diagram-arrow">→</span>
+      <div class="diagram-node"><strong>休眠与唤醒</strong><small>至少三个会话有可信结果且稳定度低于 45% 才自动休眠，置顶条目豁免。本人可在经验库搜索休眠经验，唤醒后重新计分。</small></div>
+    </div>
+    <h3>候选入库的人工审核比例</h3><p>每个用户按新会话、历史回填以及四类经验分成八组。系统把明确的入库建议与你在审阅箱的决定逐条比较。累计可比样本达到 20 条、累计一致率达到 80%、最近 20 条达到 75%，该组可升为部分自动。达到 50 条、90%、85% 后可再升为自动处理。跌破当前档位门槛就退回人工审核。</p>
+    <p>部分自动可放行高置信的新经验或合并高度相似的证据，两种自动档都保留约十分之一的人工抽查。进化工坊的「按类别自动晋升与回退」列出各组样本、档位和变更原因。</p>
+    <p>在进化工坊打开「查看曝光与采用记录」，可逐次核对采用情况和效果，点击问题标题可阅读经验库原文。</p>
+    <h3>常驻手册怎样发布</h3>
+    <div class="diagram-flow" role="img" aria-label="按本人项目筛选来源、预览变更、由本人确认发布">
+      <div class="diagram-node"><strong>选取来源</strong><small>本项目已生效的个人习惯，以及在不同会话反复验证成功的经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>核对草稿和差异</strong><small>预览受管段的增删及来源，最多 1,500 tokens</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>本人确认发布</strong><small>写入所选 Linux 项目的 AGENTS.md 或 CLAUDE.md，保留手写内容，记录发布版本</small></div></div>
+    <h3>工具报错时怎样提醒</h3>
+    <div class="diagram-flow" role="img" aria-label="核对工具失败、按报错和适用条件匹配、最多发送一条">
+      <div class="diagram-node"><strong>核实失败</strong><small>从一次工具调用取得失败证据，提取可识别的错误特征</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>筛选避坑经验</strong><small>核对阅读权限、项目、环境和同一错误特征</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>最多提醒一条</strong><small>匹配充分才发出，实际交付后按回执记录曝光</small></div></div>
+    <h3>效果面板的数字从哪里来</h3>
+    <p>进化工坊按新会话、历史回填分别统计最近 30 天的数据。展开指标可核对数据库来源、分子、分母和时间范围。展示内容包括重复纠正率、重复踩坑率、注入使用率、单条入库的 token 成本和模型通过率。</p>
+    <p>本人可以把全部类别切到人工审核。恢复按规则评估后，从人工档重新累计晋升所需的新增样本。</p>
+    <h3>桌面会话如何保存</h3><p>Codex 和 DSH 在本机保存原文，后台定时上传。启用增量归档的 Codex 会话从服务器已确认的位置续传。服务器按内容复用数据块，压缩并加密保存，核对完整长度和摘要后登记版本。断网后从已确认位置恢复。历史页按需加载消息和图片，本人可按版本导出原始记录，其中保留工具调用和返回。</p>
+    <div class="diagram-flow" role="img" aria-label="桌面聊天先落盘，本机加密保存待传内容，后台上传并核对完整归档回执，再按需整理项目历史；自动整理暂停不影响原文上传">
+      <div class="diagram-node"><strong>聊天落盘</strong><small>Codex / DSH 原生会话</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>本机待传</strong><small>加密保存，失败后继续补传</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>确认已归档</strong><small>核对服务器回执与完整内容</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>读取最新聊天</strong><small>按项目查最近会话，核对归档版本，读取末尾原文</small></div>
+    </div><p class="muted">能读取记忆不代表聊天已同步。后台任务被禁用、上传失败或来源格式不支持时，应分别显示原因。AI 自动整理暂停不影响原文上传；明确要求“记住”的经验单独保存。</p>
+    <h3>任务续接核验</h3><p>切换会话前，保存 DSH 完整原生会话，并核对项目摘要是否包含该来源。需要整理时，由本人明确授权仅处理这份原文和指定项目；核验只读取现有证据，缺项时显示原因。全局后台暂停与历史积压不受影响。</p>
+    <div class="diagram-flow" role="img" aria-label="确认当前原文完整归档，核对已完成的项目历史来源，再确认当前摘要包含该来源；缺项或暂停时停止续接">
+      <div class="diagram-node"><strong>当前原文</strong><small>完整原生归档与所属项目</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>项目历史</strong><small>仅本份原文获授权，整理已完成</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>摘要核验</strong><small>包含该来源后才可续接</small></div>
+    </div>
+  </section>
+  <section class="panel"><h2>经验</h2><ol><li><b>前端经验：</b>界面、交互与页面开发中的做法。</li><li><b>业务经验：</b>业务规则、流程与计算中的做法。</li><li><b>系统环境经验：</b>部署、运行环境与服务配置中的做法。</li><li><b>数据经验：</b>字段口径、清洗去重和跨表核对中的做法。</li></ol><p>每条填写<b>问题、解决办法、可复用经验</b>。你可以在网页新增，也可以在会话中明确要求助手记住一条，再到网页查看和编辑。</p><p class="muted">会话中的明确指令由助手判断后逐条写入。旧提取稿保留，自动提取保持停止。</p>
+    <div class="diagram-flow" role="img" aria-label="通过网页或当前会话的明确记忆指令，选择前端经验、业务经验、系统环境经验或数据经验，保存问题、解决办法和可复用经验。本人可管理，其他用户按授权阅读">
+      <div class="diagram-node"><strong>选择分类</strong><small>前端 / 业务 / 系统环境 / 数据</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>整理一条经验</strong><small>网页新增或编辑，或在会话中明确要求记住</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>保存和维护</strong><small>正文和向量一同保存；失败保留输入，他人按授权只读</small></div>
+    </div>
+    <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="系统建议、人工决定与最终写入">
+      <div class="diagram-node"><strong>系统给建议</strong><small>从实际对话定位原话，跳过自动附带的规则和审批材料。检查提案和正式经验，把适用条件、动作和例外一致的新增规则归在一起。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>人工作决定</strong><small>审阅箱只列需要你判断的规则。按组查看依据，采纳、编辑采纳或驳回。编辑采纳时以最终文字核对已有经验和新候选，条件不同的规则分别保留。系统拦截项可单独查看和救回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>执行写入</strong><small>按最终裁决处理，保留每条来源。新增副本随同一规则处理；历史积压先出明细，经确认后归并。</small></div>
+    </div>
+    <h3>查找经验</h3><p>搜索会在获授权的完整经验库中匹配关键词，并由常驻中文模型查找相似问题。先核对适用范围和相似程度，再合并结果；没有合适经验时可以为空。向量服务暂不可用时仍可查关键词。</p>
+    <div class="diagram-flow" role="img" aria-label="选择获授权的经验库，输入关键词或问题，合并原文和语义结果，再按分类展示">
+      <div class="diagram-node"><strong>确定经验库</strong><small>按用户授权读取当前经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>关键词＋语义</strong><small>匹配原文并查找相似问题</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>浏览搜索结果</strong><small>按分类查看，切换条目时列表保留原位</small></div>
+    </div>
+  </section>
+  <section class="panel"><h2>用户与交叉访问</h2><p>登录从登录时起固定 8 小时；主动退出或停用账号会立即撤销。重新启用后需再次登录。</p><p>A → B 和 B → A 是两个设置；历史与经验也分别授权。默认只可读取自己的知识。</p><p class="muted">普通浏览包括管理员也遵循授权。“用户知识库”是选择查看对象的统一入口。自己的资料可正常管理；查看其他用户时为只读，不能替他人新增、编辑或删除经验。停用用户后，后续读取会被拒绝。</p></section>
+  <section class="panel"><h2>Skill 库</h2><p>管理员可以联合用途分类、关键词与来源筛选 Skill，以宫格卡片浏览中文说明，并展开查看原始文件。分类数量随搜索和来源更新，一项 Skill 可归入多个用途。分类和中文说明独立保存；原文更新后需重新核对，尚未分类的条目仍保留在“待分类”中。</p>
+    <div class="diagram-flow" role="img" aria-label="官方来源定时更新 EvolvMem，Windows Skill 单向同步到 EvolvMem 和集成平台">
+      <div class="diagram-node"><strong>官方 / Windows</strong><small>分别定时读取来源</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>EvolvMem Skill 库</strong><small>保留原文＋独立中文说明</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>集成平台</strong><small>只接收 Windows 版本及展示说明</small></div>
+    </div>
+  </section>
+  <section class="panel"><h2>当前运行范围</h2><p>旧项目库与旧资料整理入口${policy.legacy_web_enabled === false ? '已关闭' : '状态以当前策略为准'}；AI 自动整理${policy.ai_processing_enabled === false ? '已暂停' : '状态以当前策略为准'}。</p><p class="muted">经验采用手动维护，自动提取保持停止。原文上传、项目归档与任务续接保留；这与经验提取是两条独立流程。原数据库和旧提取稿未删除。历史与经验页显示当前查看对象；用户管理和工作原理属于全局页面，不显示个人库归属。新建网页账号不代表已经创建 CLI 凭证或接入历史数据。</p></section>
+</div>`;
+    }
+  };
+})();

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import time
 
-from evolvmem.codex_transcript import parse_transcript, same_client_workspace, workspace_details
+from evolvmem.codex_transcript import parse_transcript_events, same_client_workspace, workspace_details
 from evolvmem.continuity_backfill import (
     _ParsedSession, _parse_events, _checkpoint_fields, _objective_matched_workstream,
     deterministic_workstream_id, MAX_LINE_BYTES,
@@ -14,11 +14,16 @@ from evolvmem.lan_context import remote_context, validate_snapshot
 
 
 def _import(capture, row):
+    if dict(row).get('source_format') == 'dsh-session-jsonl-v1':
+        # Native DSH task windows save explicit continuity checkpoints. Never
+        # feed their events through the Codex-specific recovery projection.
+        return dict(code='skipped', reason='native_continuity_managed_by_client')
     payload = capture.archiver.read_payload(row['archive_id'])
     if payload is None:
         return dict(code='candidate', reason='archive_payload_unavailable')
     raw = json.loads(payload)['transcript'].encode('utf-8')
-    rows, _ = parse_transcript(raw, row['session_id'])
+    rows, events = parse_transcript_events(raw, row['session_id'], max_line_bytes=MAX_LINE_BYTES)
+    del payload, raw
     details = workspace_details(rows)
     reason = details['attribution_reason']
     if details['subagent']:
@@ -26,9 +31,8 @@ def _import(capture, row):
     if reason or not row['project']:
         return dict(code='candidate', reason=reason or 'project_unassigned')
     parsed = _ParsedSession(row['session_id'], '', [], {}, 0)
-    events = [(i, json.loads(line)) for i, line in enumerate(raw.splitlines(), 1)
-              if line.strip() and len(line) <= MAX_LINE_BYTES]
     _parse_events(Path('.'), parsed, events, same_workspace=same_client_workspace)
+    del rows, events
     if not parsed.users:
         return dict(code='skipped', reason='no_objective')
     with remote_context(capture.server, row['device_id'], validate_snapshot(None)) as provider:
@@ -67,20 +71,18 @@ def _import(capture, row):
 
 
 def process_backfill(capture, *, now=None):
-    """One latest snapshot, idle for >=30 minutes. Caller holds dispatch lock."""
-    row = capture.conn.execute('''SELECT a.* FROM lan_session_uploads a
-        WHERE a.archive_id IS NOT NULL AND a.backfill_status='pending' AND a.received_at<=?
-        AND NOT EXISTS (SELECT 1 FROM lan_session_uploads b WHERE b.device_id=a.device_id
-            AND b.session_id=a.session_id AND b.archive_id IS NOT NULL AND b.total_bytes>a.total_bytes)
-        ORDER BY a.rowid LIMIT 1''', ((time.time() if now is None else now) - 1800,)).fetchone()
+    """One current-snapshot version, idle for >=30 minutes. Caller holds dispatch lock."""
+    row = capture.backfill_candidate(before=(time.time() if now is None else now) - 1800)
     if row is None:
         return 0
     try:
         result = _import(capture, row)
     except Exception:
         result = dict(code='candidate', reason='backfill_unavailable')
+    # A verified system sub-session may never become backfill work.
+    status = 'excluded' if result.get('reason') == 'subagent_session' else result['code']
     with capture.store.transaction():
         capture.conn.execute('''UPDATE lan_session_uploads SET backfill_status=?,backfill_result=?
             WHERE device_id=? AND session_id=? AND sha256=?''',
-            (result['code'], json.dumps(result), row['device_id'], row['session_id'], row['sha256']))
+            (status, json.dumps(result), row['device_id'], row['session_id'], row['sha256']))
     return 1

@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import sqlite3
 import pytest
 
 from tests.test_lan_sharing import lan
@@ -249,6 +250,33 @@ def test_extraction_provider_failure_is_distinct_from_archive_success(lan):
     assert status['processing_error'] == 'extraction_provider_unavailable'
 
 
+def test_unexpected_extraction_error_records_its_type_without_content(lan, monkeypatch):
+    """A non-LanError failure must stay diagnosable without leaking its message."""
+    from evolvmem import session_extraction
+
+    runtime, adapter = lan
+    credentials = runtime.settings.owner_data_dir / 'llm_credentials.json'
+    credentials.parent.mkdir(parents=True, exist_ok=True)
+    credentials.write_text(json.dumps({'provider': 'deepseek', 'api_key': 'fixture-only'}))
+    secret = '客户确认保留完整会话归档和任务断点。'
+    saved = upload(adapter, transcript(text=secret), extract=True)
+    assert saved['extraction_status'] == 'pending'
+
+    def exploding_prepare(*_args, **_kwargs):
+        raise sqlite3.IntegrityError(
+            'UNIQUE constraint failed: context_items.identity_key, '
+            'context_items.project, context_items.scope | ' + secret
+        )
+
+    monkeypatch.setattr(session_extraction, 'prepare_extraction', exploding_prepare)
+    assert adapter.process_pending() == 1
+    status = adapter.call_tool('jiangli', 'session_archive_status', {
+        'device_id': 'windows-main', 'session_id': 'session-1'})
+    assert status['extraction_status'] == 'failed'
+    assert status['processing_error'] == 'extraction_failed:IntegrityError'
+    assert secret not in json.dumps(status, ensure_ascii=False)
+
+
 def test_memory_revision_changes_on_native_write_but_not_repeated_reads(lan):
     runtime, adapter = lan
     before = adapter.call_tool('jiangli', 'memory_status', {})['memory_revision']
@@ -328,3 +356,93 @@ def test_unbound_archive_backfill_stays_candidate(lan):
         'device_id': 'windows-main', 'session_id': 'session-1'})
     assert status['backfill']['code'] == 'candidate'
     assert status['backfill']['reason'] == 'workspace_unbound'
+
+
+def forked_transcript(session_id='child-1', parent_id='parent-1',
+                      text='子代理继承父会话历史后继续归档。'):
+    """Real Codex Desktop 0.155 fork/subagent shape.
+
+    The rollout leads with the child's own ``session_meta`` (carrying
+    ``forked_from_id``/``parent_thread_id`` plus a ``subagent`` source) and then
+    repeats the parent thread's ``session_meta`` as lineage metadata.
+    """
+    rows = [
+        {'type': 'session_meta', 'payload': {
+            'id': session_id, 'session_id': session_id, 'forked_from_id': parent_id,
+            'parent_thread_id': parent_id, 'cwd': r'C:\work\demo',
+            'originator': 'Codex Desktop', 'cli_version': '0.155.0-alpha.9.2',
+            'source': {'subagent': {'other': 'review'}}}},
+        {'type': 'session_meta', 'payload': {
+            'id': parent_id, 'session_id': parent_id, 'cwd': r'C:\work\demo',
+            'originator': 'Codex Desktop', 'cli_version': '0.155.0-alpha.9.2',
+            'source': 'cli'}},
+        {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+         'content': [{'type': 'input_text', 'text': text}]}},
+    ]
+    return ('\n'.join(json.dumps(row, ensure_ascii=False) for row in rows) + '\n').encode()
+
+
+def test_forked_rollout_lineage_meta_is_not_a_session_mismatch(lan):
+    from evolvmem.codex_transcript import parse_transcript, workspace_details
+
+    raw = forked_transcript()
+    rows, messages = parse_transcript(raw, 'child-1')
+    assert messages == [{'role': 'user', 'content': '子代理继承父会话历史后继续归档。'}]
+    details = workspace_details(rows)
+    assert details['cwd'] == r'C:\work\demo'
+    assert details['parent_session_id'] == 'parent-1'
+    assert details['subagent'] is True
+    # A native ``source={"subagent": ...}`` session is now marked for exclusion
+    # from automatic organization instead of looking like an ordinary archive.
+    assert details['attribution_reason'] == 'subagent_session'
+    assert details['native_subagent'] is True
+
+
+def test_forked_rollout_archives_and_a_parent_still_cannot_claim_it(lan):
+    runtime, adapter = lan
+    raw = forked_transcript()
+
+    saved = upload(adapter, raw, session='child-1')
+
+    assert saved.get('status') == 'archived', saved
+    assert saved['source_sha256'] == hashlib.sha256(raw).hexdigest()
+    assert saved['total_bytes'] == len(raw)
+    archiver = SessionArchiver(runtime.server_for('jiangli').config,
+                               runtime.server_for('jiangli').context_service.store)
+    assert json.loads(archiver.read_payload(saved['archive_id']))['transcript'] == raw.decode()
+    # The documented rule is unchanged: a parent may never register the child's
+    # file, because that file's first session_meta carries the child's id.
+    assert upload(adapter, raw, session='parent-1')['error'] == 'session_id_mismatch'
+    assert runtime.server_for('jiangli').context_service.store._connection().execute(
+        'SELECT COUNT(*) FROM session_archives').fetchone()[0] == 1
+
+
+def test_confirmed_cleaning_reaches_worker_and_keeps_original_quotes(lan, monkeypatch):
+    from evolvmem import kimi_hooks
+    from evolvmem.knowledge_api import dispatch
+    runtime, adapter = lan
+    raw = transcript() + b'{"type":"turn_context","payload":{"cwd":"D:\\\\other"}}\n'
+    saved = upload(adapter, raw, extract=True)
+    assert saved['extraction_status'] == 'unassigned'
+    service = runtime.server_for('jiangli').context_service
+    service.knowledge().save_project({'project': 'demo', 'display_name': '演示项目'})
+    row = dispatch(service, 'GET', 'cleaning')['items'][0]
+    approved = '人工确认保留：完整会话归档；仅整理这一主题。'
+    assert dispatch(service, 'POST', 'cleaning/save', {'items': [{**row, 'cleaned_text': approved, 'category': 'task_requirement'}]})['succeeded'] == 1
+    row = dispatch(service, 'GET', 'history/organization')['items'][0]
+    assigned = dispatch(service, 'POST', 'history/organization/save', {'items': [{**row, 'project': 'demo'}]})
+    assert assigned['succeeded'] == 1, assigned
+    prompts = []
+    def model(prompt, *args, **kwargs):
+        prompts.append(prompt)
+        return json.dumps({'memories': [{'key': 'SESSION_SUMMARY', 'value': '本次确认保留完整会话归档，正在核验清洗稿与原话分别保存。'}]})
+    monkeypatch.setattr(kimi_hooks, '_call_llm_with_retry', model)
+    (runtime.settings.owner_data_dir / 'llm_credentials.json').write_text(json.dumps({'provider': 'deepseek', 'api_key': 'fixture-only'}))
+    assert adapter.process_pending() == 1
+    status = adapter.call_tool('jiangli', 'session_archive_status', {'device_id': 'windows-main', 'session_id': 'session-1'})
+    assert status['extraction_status'] == 'extracted', status
+    assert approved in prompts[0]
+    assert '客户确认保留完整会话归档和任务断点。' in prompts[0]
+    history = dispatch(service, 'GET', f"conversations/{saved['archive_id']}", {'project': 'demo'})
+    assert history['cleaning']['text'] == approved
+    assert '客户确认保留完整会话归档和任务断点。' in history['text']
