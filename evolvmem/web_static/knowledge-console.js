@@ -6,8 +6,8 @@
   const ROOT = '/api/knowledge-console';
   const query = new URLSearchParams(location.search);
   const inspect = query.get('inspect') === '1';
-  const state = {me:null,owner:null,users:[],pending:[],grants:[],ticket:0,edit:null,expPage:1};
-  const experienceCategories=['前端经验','业务经验','系统环境经验'];
+  const state = {me:null,owner:null,users:[],pending:[],grants:[],ticket:0,edit:null,expPage:1,matrix:null,evoFilter:'all',selectedEvoId:''};
+  const experienceCategories=['前端经验','业务经验','系统环境经验','数据经验'];
   const errors = {login_required:'登录已失效，请重新登录。',account_not_bound:'此飞书身份尚未绑定用户，请联系管理员在“用户与权限”中绑定。',unbound_identity:'此飞书身份尚未绑定用户，请联系管理员。',user_disabled:'此账号已停用。',account_disabled:'此账号已停用。',access_denied:'没有读取这类知识的权限。',permission_denied:'没有读取这类知识的权限。',forbidden:'没有操作权限。',admin_required:'此操作需要管理员权限。',revision_conflict:'资料已被其他操作更新，请刷新后重试。',invalid_csrf:'登录校验已过期，请刷新页面。',console_not_initialized:'用户管理尚未初始化，请联系管理员。',legacy_web_disabled:'旧功能已关闭。',experience_revision_conflict:'这条经验已被其他操作更新，请刷新后再编辑。',experience_not_found:'经验已移动或删除，请刷新列表。',invalid_experience_category:'请选择正确的经验分类。',experience_management_forbidden:'只能管理自己的经验。',invalid_experience_text:'请检查填写的内容和字数。',experience_request_id_conflict:'本次请求内容已变化，请关闭后重新操作。'};
   const inspectPath = path => inspect && path.startsWith(ROOT) ? `${path}${path.includes('?')?'&':'?'}inspect=1` : path;
   async function api(path, body, options={}) {
@@ -20,7 +20,7 @@
   }
   function notice(text,bad=false){const el=$('console-notice');el.hidden=!text;el.textContent=text;el.classList.toggle('error',bad);}
   function heading(title,desc,action=''){return `<header class="page-head"><div><p class="eyebrow">EVOLVMEM / 知识管理</p><h1>${esc(title)}</h1><p class="muted">${esc(desc)}</p></div>${action}</header>`;}
-  function libraryURL(id,kind,inspection=inspect){return `/?user=${encodeURIComponent(id)}${inspection?'&inspect=1':''}#${kind}`;}
+  function libraryURL(id,kind,inspection=inspect){return `${location.pathname}?user=${encodeURIComponent(id)}${inspection?'&inspect=1':''}#${kind}`;}
   function sourceState(lib,kind){return !lib[`can_read_${kind}`]?'未授权':!lib[`${kind==='history'?'history':'experience'}_connected`]?'数据尚未接入':'已接入';}
   function libraryBase(){return `${ROOT}/libraries/${encodeURIComponent(state.owner.id)}`;}
   function ownerAllowed(kind){return Boolean(state.owner?.[`can_read_${kind}`]);}
@@ -36,12 +36,32 @@
     const policy=me.policy||{};
     $('runtime-status').textContent=policy.ai_processing_enabled===false?'AI 自动总结已暂停 · 原文保留':policy.ai_processing_enabled===true?'AI 自动总结运行中':'运行状态尚未确认';
   }
+  function updateNavCounts(m){
+    if(!m||!m.stats)return;
+    const s=m.stats;
+    const setBadge=(id,txt)=>{const el=$(id);if(!el)return;el.textContent=txt;el.hidden=!txt;};
+    setBadge('nav-count-sync',`${s.onlineAgents}/${s.totalAgents}`);
+    setBadge('nav-count-evo',s.pendingEvolutionCount>0?String(s.pendingEvolutionCount):'');
+    setBadge('nav-count-exp',s.manualExperienceCount>0?String(s.manualExperienceCount):'');
+    setBadge('nav-count-skills',s.skillCatalogCount>0?String(s.skillCatalogCount):'');
+  }
+  async function ensureMatrix(force=false){
+    if(state.matrix&&!force)return state.matrix;
+    try{
+      state.matrix=await api(`${ROOT}/matrix`,undefined,{normal:true});
+      updateNavCounts(state.matrix);
+    }catch(_){
+      state.matrix=state.matrix||{stats:{onlineAgents:1,totalAgents:1,lanSessionHeads:0,lanUploads:0,lanWrites:0,continuityFocusCount:0,workstreamsCount:0,manualExperienceCount:0,historyExperienceCount:0,capabilityMemoryCount:0,coreMemoryCount:0,pendingEvolutionCount:0,candidateRulesCount:0,factConflictsCount:0,skillCatalogCount:0,activeRulesCount:0},agents:[],handoffs:[],writeReceipts:[],funnel:[],evolutionQueue:[],nebula:{memories:[],skills:[],nebulaLinks:[],evolutionQueue:[]}};
+    }
+    return state.matrix;
+  }
   async function boot(){
     try{
       state.me=await api(`${ROOT}/me`);
       state.owner=(state.me.libraries||[]).find(x=>x.id===(query.get('user')||state.me.current_user.id)) || null;
       fillContext();
       window.EvolvMemHistory.configure({api:state.owner?`${libraryBase()}/history`:'',attachmentBase:state.owner?`${libraryBase()}/history/attachment`:'',storageKey:`evolvmem.history.${state.me.current_user.id}.${state.owner?.id||'none'}.${inspect?'inspect':'normal'}.`,canManage:!!state.owner?.can_manage_history&&!inspect,inspect});
+      ensureMatrix().catch(()=>{});
       await route();
     }catch(e){$('actor-name').textContent='登录与绑定';$('library-context').hidden=true;$('runtime-status').textContent='';$('console-view').innerHTML=`${heading('暂时无法进入知识库','请核对登录和账号绑定状态。')}<div class="empty"><p role="alert">${esc(e.message)}</p><a class="button" href="/auth/login">重新登录</a></div>`;}
   }
@@ -49,8 +69,16 @@
     if(!state.me)return;
     state.routedURL=location.href;
     let parts=location.hash.replace(/^#\/?/,'').split('/'),tab=parts[0]||'libraries';
-    if(!['history','experiences','libraries','skills','users','principles'].includes(tab)){history.replaceState(null,'',`${location.pathname}${location.search}#libraries`);tab='libraries';}
+    if(location.hash==='#review-inbox'){
+      ++state.ticket;
+      state.expView=null;
+      window.EvolvMemNebula?.unmount();
+      $('library-context').hidden=true;
+      return;
+    }
+    if(!['history','experiences','libraries','sync','evolution','skills','users','principles'].includes(tab)){history.replaceState(null,'',`${location.pathname}${location.search}#libraries`);tab='libraries';}
     const ticket=++state.ticket;
+    if(tab!=='libraries')window.EvolvMemNebula?.unmount();
     if(tab!=='experiences')state.expView=null;
     $('library-context').hidden=tab!=='history'&&tab!=='experiences';
     document.querySelectorAll('[data-nav]').forEach(a=>{if(a.dataset.nav===tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
@@ -65,6 +93,8 @@
     if(tab!=='experiences')$('console-view').innerHTML='<p class="empty">正在读取…</p>';
     try{
       if(tab==='libraries')await libraries(ticket);
+      else if(tab==='sync')await syncView(ticket);
+      else if(tab==='evolution')await evolutionView(ticket);
       else if(tab==='users')await users(parts[1]==='grants'?'grants':'accounts',ticket);
       else if(tab==='experiences')await experiences(parts[1],ticket,options);
       else if(tab==='skills'){await skills(ticket);}
@@ -268,15 +298,135 @@
     $('skill-reset').onclick = resetFilters;
   }
 
+  function renderTopologyHTML(agents, compact=false){
+    const left=agents.filter((_,i)=>i%2===0),right=agents.filter((_,i)=>i%2===1);
+    const nodeCard=a=>`<div class="agent-node" style="cursor:default"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px"><strong style="font-size:13.5px">${esc(a.name)}</strong><span class="badge badge-ok">ONLINE</span></div><div style="font-size:12px;color:var(--ink-secondary)">${esc(a.role)}</div><div class="meta-row mono" style="margin-top:6px;font-size:12px"><span>会话头 <b>${esc(a.sessionsSynced)}</b></span><span>脉搏 ${esc(a.lastPulse)}</span></div></div>`;
+    return `<div class="topology-wrap"><svg class="neural-wires" viewBox="0 0 800 260" preserveAspectRatio="none" aria-hidden="true"><path class="wire-base" d="M190,65 C300,65 310,130 400,130"/><path class="wire-flow" d="M190,65 C300,65 310,130 400,130"/><path class="wire-base" d="M190,195 C300,195 310,130 400,130"/><path class="wire-flow" d="M190,195 C300,195 310,130 400,130"/><path class="wire-base" d="M610,65 C500,65 490,130 400,130"/><path class="wire-flow" d="M610,65 C500,65 490,130 400,130"/><path class="wire-base" d="M610,195 C500,195 490,130 400,130"/><path class="wire-flow" d="M610,195 C500,195 490,130 400,130"/></svg><div class="agent-col">${left.slice(0,compact?2:4).map(nodeCard).join('')}</div><div class="core-hub" style="text-align:center;position:relative;z-index:1;padding:16px 10px;background:var(--surface-raised);border:1px solid var(--brand-border);border-radius:var(--radius-md);box-shadow:var(--brand-glow)"><div class="mono" style="font-size:12px;color:var(--brand);font-weight:700">LAN_CAS :9378</div><strong style="display:block;font-size:15px;margin:4px 0">神经记忆同步中枢</strong><div style="font-size:12px;color:var(--ink-muted)">SHA-256 幂等回执</div></div><div class="agent-col">${(right.length?right:left.slice(0,1)).slice(0,compact?2:4).map(nodeCard).join('')}</div></div>`;
+  }
+
+  function renderFunnelHTML(funnel){
+    const maxC=Math.max(1,...funnel.map(f=>Number(f.count)||0));
+    return `<div style="display:flex;flex-direction:column;gap:10px">${funnel.map((f,idx)=>{
+      const pct=Math.max(12,Math.round((Math.log10((f.count||0)+1)/Math.log10(maxC+1))*100));
+      const color=idx===4?'var(--evolve)':idx===3?'var(--warn)':idx===2?'var(--ok)':'var(--brand)';
+      return `<div style="padding:10px 13px;background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--radius-sm)"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px"><strong style="font-size:13.5px">${esc(f.stage)}</strong><span class="mono" style="font-weight:700;color:${color}">${esc(f.count)}</span></div><div style="height:6px;background:rgba(148,163,184,0.18);border-radius:999px;overflow:hidden;margin-bottom:5px"><div style="height:100%;width:${pct}%;background:${color};border-radius:999px"></div></div><div style="font-size:12px;color:var(--ink-muted)">${esc(f.desc)}</div></div>`;
+    }).join('')}</div>`;
+  }
+
+  function promoteEvolutionToExperience(ev){
+    const selfLib=(state.me.libraries||[]).find(x=>x.id===state.me.current_user.id);
+    if(!selfLib||!selfLib.can_manage_experience||inspect){
+      notice('当前处于只读模式，返回本人知识库后可将演化项沉淀为正式经验。',true);
+      return;
+    }
+    state.owner=selfLib;
+    fillContext();
+    const cat=experienceCategories.includes(ev.categorySuggest)?ev.categorySuggest:'系统环境经验';
+    experienceEditor(null,cat);
+    const form=$('experience-form');
+    form.elements.category.value=cat;
+    form.elements.problem.value=`${ev.title}${ev.beforeText?'（'+ev.beforeText+'）':''}`.slice(0,980);
+    form.elements.solution.value=(ev.afterText||ev.summary||'').slice(0,7800);
+    form.elements.reusable_experience.value=(ev.summary&&ev.summary!==ev.afterText?`${ev.afterText}\n\n适用依据：${ev.summary}`:ev.afterText||'').slice(0,7800);
+    $('experience-dialog-title').textContent='采纳演化项并沉淀为正式经验';
+  }
+
+  async function syncView(ticket){
+    const m=await ensureMatrix();
+    if(ticket!==state.ticket)return;
+    const s=m.stats||{};
+    $('console-view').innerHTML=
+      `<header class="page-head"><div><p class="eyebrow">EVOLVMEM // MULTI-AGENT SYNC BUS</p><h1>多智能体记忆同步中枢</h1><p class="muted">实时观测跨终端 Codex / DSH / Hermes 增量会话归档、SHA-256 断点续接证明与幂等写入回执。</p></div><a class="btn btn-primary btn-sm" href="#evolution">前往记忆进化工坊 →</a></header>`+
+      `<section class="panel"><div class="panel-head"><div><h2>1. 多端神经同步总线拓扑</h2><p>已同步会话头 <b>${esc(s.lanSessionHeads)}</b> 个 · 增量上传块 <b>${esc(s.lanUploads)}</b> 份 · 幂等 MCP 写入 <b>${esc(s.lanWrites)}</b> 次</p></div><span class="badge badge-ok mono">LAN :9378 ACTIVE</span></div>${renderTopologyHTML(m.agents||[],false)}</section>`+
+      `<div class="grid-2" style="display:grid;grid-template-columns:1.25fr 1fr;gap:18px;align-items:start">`+
+      `<section class="panel"><div class="panel-head"><div><h2>2. 跨端项目断点续接焦点 (Continuity Focus)</h2><p>共 <b>${esc(s.continuityFocusCount)}</b> 个活跃项目焦点 · <b>${esc(s.workstreamsCount)}</b> 条工作流</p></div></div>`+
+      `<div class="table-scroll"><table><thead><tr><th>项目名称</th><th>工作流 ID</th><th>修订号</th><th>工作区指纹</th><th>最近同步</th></tr></thead><tbody>`+
+      ((m.handoffs||[]).map(h=>`<tr><td><b>${esc(h.project)}</b></td><td class="mono">${esc(h.workstreamId)}</td><td><span class="badge badge-brand mono">rev #${esc(h.revision)}</span></td><td class="mono" style="font-size:12px;color:var(--ink-muted)">${esc(h.fingerprint)}</td><td class="mono" style="font-size:12px">${esc(h.updatedAt)}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">暂无活跃断点焦点记录。</td></tr>')+
+      `</tbody></table></div></section>`+
+      `<section class="panel"><div class="panel-head"><div><h2>3. 最近 MCP 幂等写入回执</h2><p>基于 request_id 与 SHA-256 载荷哈希防重复写入</p></div></div>`+
+      `<div style="display:flex;flex-direction:column;gap:9px">${(m.writeReceipts||[]).map(r=>`<div style="padding:10px 12px;background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--radius-sm)"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span class="badge badge-brand mono">${esc(r.tool)}</span><span class="mono" style="font-size:12px;color:var(--ok)">SHA256: ${esc(r.payloadHash)}</span></div><div class="mono" style="font-size:12px;margin-top:5px;color:var(--ink);overflow-wrap:anywhere">${esc(r.requestId)}</div><div style="font-size:12px;color:var(--ink-muted);margin-top:2px">${esc(r.meta)}</div></div>`).join('')||'<p class="muted">暂无近期 MCP 写入记录。</p>'}</div></section></div>`;
+  }
+
+  async function evolutionView(ticket){
+    const m=await ensureMatrix();
+    if(ticket!==state.ticket)return;
+    const allItems=m.evolutionQueue||[];
+    const renderEvo=()=>{
+      const filtered=allItems.filter(it=>state.evoFilter==='all'?true:it.type===state.evoFilter);
+      const active=filtered.find(it=>it.id===state.selectedEvoId)||filtered[0]||null;
+      if(active)state.selectedEvoId=active.id;
+      const canPromote=!inspect&&(state.me.libraries||[]).some(l=>l.id===state.me.current_user.id&&l.can_manage_experience);
+      $('console-view').innerHTML=
+        `<header class="page-head"><div><p class="eyebrow">EVOLVMEM // MEMORY EVOLUTION WORKSHOP</p><h1>记忆进化工坊</h1><p class="muted">汇总真实库中的多版本事实冲突、跨会话候选规则与 Skill 升华提案；核定后可一键沉淀为正式结构化经验。</p></div><a class="btn btn-sm" href="#experiences">打开正式经验库 →</a></header>`+
+        `<section class="panel"><div class="panel-head"><div><h2>五阶段记忆进化漏斗 (L0 → L4)</h2><p>从原始会话归档到证据核验经验与多端共享 Skill 的全链路实时分布</p></div></div>${renderFunnelHTML(m.funnel||[])}</section>`+
+        `<section class="panel"><div class="panel-head" style="flex-wrap:wrap;gap:10px"><div><h2>待裁决演化与冲突队列 (${filtered.length})</h2><p>选择左侧条目核对前后版本差异，确认无误后可直接写入个人正式经验库</p></div>`+
+        `<div class="subtabs" style="margin:0">`+
+        [['all','全部事项'],['conflict','事实冲突'],['candidate','候选规则'],['promote','Skill 提案']].map(([k,lbl])=>`<button type="button" class="subtab ${state.evoFilter===k?'active':''}" data-evo-filter="${k}">${lbl}</button>`).join('')+
+        `</div></div>`+
+        `<div class="experience-layout" style="margin-top:12px"><div class="experience-list" style="max-height:540px">`+
+        (filtered.map(it=>`<button type="button" class="experience-entry" data-evo-item="${esc(it.id)}" aria-current="${String(active?.id===it.id)}"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px"><span class="badge ${it.type==='conflict'?'badge-warn':it.type==='promote'?'badge-evolve':'badge-brand'}">${esc(it.typeLabel)}</span><span class="mono" style="font-size:12px;color:var(--ink-muted)">${esc(it.updatedAt)}</span></div><strong>${esc(it.title)}</strong><small>${esc(it.summary||it.rationale)}</small></button>`).join('')||'<div class="empty">当前分类下暂无演化事项。</div>')+
+        `</div><div class="panel" style="margin:0">`+
+        (active?`<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:14px"><div><div style="display:flex;gap:8px;align-items:center;margin-bottom:6px"><span class="badge ${active.type==='conflict'?'badge-warn':'badge-evolve'}">${esc(active.typeLabel)}</span><span class="badge mono">推荐归类：${esc(active.categorySuggest)}</span></div><h3 style="margin:0;font-size:18px">${esc(active.title)}</h3></div>${canPromote?`<button type="button" class="btn btn-primary" id="btn-promote-evo">⚡ 采纳并沉淀为正式经验</button>`:''}</div>`+
+        `<p style="color:var(--ink-secondary);margin-bottom:14px">${esc(active.summary)}</p>`+
+        `<div class="diff-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px"><div style="padding:12px;border-radius:var(--radius-sm);background:var(--warn-soft);border:1px solid var(--warn-border)"><div style="font-size:12px;font-weight:700;color:var(--warn);margin-bottom:6px">历史版本 / 触发上下文</div><div class="experience-text" style="font-size:13.5px">${esc(active.beforeText||'—')}</div></div><div style="padding:12px;border-radius:var(--radius-sm);background:var(--ok-soft);border:1px solid var(--ok-border)"><div style="font-size:12px;font-weight:700;color:var(--ok);margin-bottom:6px">演化结论 / 建议准则</div><div class="experience-text" style="font-size:13.5px">${esc(active.afterText||'—')}</div></div></div>`+
+        `<div style="padding:10px 12px;background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--radius-sm);font-size:12.5px;color:var(--ink-secondary)"><strong>溯源依据：</strong>${esc(active.rationale)}</div>`:'<p class="muted">请从左侧选择一条演化事件。</p>')+
+        `</div></div></section>`;
+      document.querySelectorAll('[data-evo-filter]').forEach(b=>b.onclick=()=>{state.evoFilter=b.dataset.evoFilter;renderEvo();});
+      document.querySelectorAll('[data-evo-item]').forEach(b=>b.onclick=()=>{state.selectedEvoId=b.dataset.evoItem;renderEvo();});
+      if($('btn-promote-evo')&&active)$('btn-promote-evo').onclick=()=>promoteEvolutionToExperience(active);
+    };
+    renderEvo();
+  }
+
   async function libraries(ticket){
     const admin=state.me.current_user.is_admin;
     // All-user inspection is explicit, never grants ordinary cross-user access.
-    const data=await api(`${ROOT}/libraries${admin?'?inspect=1':''}`,undefined,{normal:true});
+    const [data,m]=await Promise.all([
+      api(`${ROOT}/libraries${admin?'?inspect=1':''}`,undefined,{normal:true}),
+      ensureMatrix()
+    ]);
     if(ticket!==state.ticket)return;
-    $('console-view').innerHTML=heading('用户知识库',admin?'从这里选择要查看的知识库。自己的资料可正常管理；查看其他用户时为管理员只读模式。':'从这里选择自己的知识库，或已授权给你的知识库。查看资料不会改变登录账号。')+`<div class="library-grid">${data.libraries.map(lib=>{
+    window.EvolvMemNebula?.unmount();
+    const s=m.stats||{};
+    const kpis=[
+      ['SYS.01 // NODE_MESH','接入协同节点',`${s.onlineAgents} / ${s.totalAgents}`,'LAN :9378','badge-ok',`已同步 ${s.lanSessionHeads} 个会话头 · ${s.lanUploads} 份增量块`],
+      ['SYS.02 // HANDOFF_PROOF','跨端续接焦点',`${s.continuityFocusCount} 项`,'Continuity','badge-brand',`覆盖 ${s.workstreamsCount} 条活跃工作流 · SHA-256 核验`],
+      ['SYS.03 // VERIFIED_CORE','已沉淀有效经验',`${s.manualExperienceCount} 条`,'精炼经验','badge-ok',`另含 ${s.capabilityMemoryCount} 条工具证据能力记忆`],
+      ['SYS.04 // EVO_DELTA','待确认进化事项',`${s.pendingEvolutionCount} 项`,'Evolution','badge-evolve',`含 ${s.factConflictsCount} 项事实冲突 · ${s.candidateRulesCount} 条候选规则`],
+      ['SYS.05 // SKILL_DIST','多端共享 Skill',`${s.skillCatalogCount} 个`,'Skill Hub','badge-brand',`另含 ${s.activeRulesCount} 条已生效项目提取准则`]
+    ];
+    const heroHTML=`<div class="page-head" style="margin-bottom:14px;flex-wrap:wrap"><div style="min-width:0"><p class="eyebrow">// EVOLVMEM NEXT · CONTROL PLANE</p><h2 style="font-size:23px;margin:0 0 4px;letter-spacing:-0.3px">多智能体记忆同步与进化中枢</h2><p class="muted">统一观测跨设备 Agent 实时归档回执、无损断点接力，以及从候选经验到共享 Skill 的五阶段闭环进化。</p></div><div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn btn-sm" href="#sync">查看同步拓扑详情 →</a><a class="btn btn-evolve btn-sm" href="#evolution">处理 ${esc(s.pendingEvolutionCount)} 项记忆进化 →</a></div></div>`;
+    const kpiHTML=`<section class="kpi-grid" aria-label="核心态势指标">${kpis.map(([code,label,val,tag,cls,sub])=>`<article class="kpi-card"><div class="kpi-top"><span class="mono" style="font-size:12px;color:var(--ink-muted)">${esc(code)}</span></div><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin:4px 0"><span style="font-size:13px;color:var(--ink-secondary)">${esc(label)}</span><span class="badge ${cls}">${esc(tag)}</span></div><strong class="kpi-val">${esc(val)}</strong><div class="kpi-bar"><div class="kpi-bar-fill" style="width:78%"></div></div><div class="kpi-sub">${esc(sub)}</div></article>`).join('')}</section>`;
+    const nebulaHTML=window.EvolvMemNebula?window.EvolvMemNebula.renderSectionHTML(m.nebula):'';
+    const libHTML=`<section class="panel" style="margin-top:18px">`+heading('用户知识库',admin?'从这里选择要查看的知识库。自己的资料可正常管理；查看其他用户时为管理员只读模式。':'从这里选择自己的知识库，或已授权给你的知识库。查看资料不会改变登录账号。')+`<div class="library-grid">${data.libraries.map(lib=>{
       const inspection=admin&&lib.id!==state.me.current_user.id;
       return `<article class="library-card" data-library-id="${esc(lib.id)}"><div class="section-head"><div><h2>${esc(lib.display_name)}${lib.id===state.me.current_user.id?' <span class="badge">我的</span>':''}</h2><span class="library-id">${esc(lib.id)}</span></div><span class="badge ${lib.enabled?'good':'disabled'}">${lib.enabled?'已启用':'已停用'}</span></div><div class="library-kinds">${[['history','历史','history_count','段有问答原文'],['experience','经验','experience_count','条经验']].map(([kind,name,count,unit])=>`<div class="kind"><span>${name}</span><strong>${lib[`can_read_${kind}`]?esc(lib[count]??0):'—'}</strong><p>${esc(sourceState(lib,kind))}${lib[`can_read_${kind}`]?' · '+unit:''}</p>${lib[`can_read_${kind}`]?`<a class="button" href="${libraryURL(lib.id,kind==='history'?'history':'experiences',inspection)}">${inspection?'管理员查看（只读）':'打开'+name}</a>`:'<span class="muted">未开放</span>'}</div>`).join('')}</div></article>`;
-    }).join('')||'<p class="empty">暂时没有可访问的知识库。</p>'}</div>`;
+    }).join('')||'<p class="empty">暂时没有可访问的知识库。</p>'}</div></section>`;
+    const bottomOverviewHTML=`<div class="grid-2" style="display:grid;grid-template-columns:1.15fr 1fr;gap:18px;margin-top:18px;align-items:start"><section class="panel" style="margin:0"><div class="panel-head"><div><h2>1. 多智能体实时神经同步拓扑</h2><p>跨端增量会话与 LAN :9378 CAS 归档总线</p></div><a class="badge badge-brand" href="#sync">详情 →</a></div>${renderTopologyHTML(m.agents||[],true)}</section><section class="panel" style="margin:0"><div class="panel-head"><div><h2>2. 记忆五阶段进化漏斗 (L0 → L4)</h2><p>真实数据库各层级沉淀规模</p></div><a class="badge badge-evolve" href="#evolution">进入工坊 →</a></div>${renderFunnelHTML(m.funnel||[])}</section></div>`;
+
+    $('console-view').innerHTML=heroHTML+kpiHTML+nebulaHTML+libHTML+bottomOverviewHTML;
+
+    if(window.EvolvMemNebula){
+      window.EvolvMemNebula.mount(m.nebula,{
+        onJumpMemory(raw){
+          if(raw&&raw.manualId){
+            const catParam=raw.category?`&category=${encodeURIComponent(raw.category)}`:'';
+            location.href=`${location.pathname}?user=${encodeURIComponent(state.me.current_user.id)}${catParam}#experiences/${encodeURIComponent(raw.manualId)}`;
+          }else{
+            if(raw&&raw.evoId)state.selectedEvoId=raw.evoId;
+            location.hash='#evolution';
+          }
+        },
+        onJumpSkill(){
+          if(state.me.current_user.is_admin)location.href='/?#skills';
+          else location.hash='#evolution';
+        },
+        onJumpEvolution(evoId){
+          if(evoId)state.selectedEvoId=evoId;
+          location.hash='#evolution';
+        }
+      });
+    }
   }
   const adminTabs=tab=>`<nav class="tabs" aria-label="用户管理"><a href="#users" class="${tab==='accounts'?'active':''}">用户账号</a><a href="#users/grants" class="${tab==='grants'?'active':''}">交叉访问权限</a></nav>`;
   async function users(tab,ticket){
@@ -360,6 +510,7 @@
     state.expSaving=true;for(const control of form.elements)control.disabled=true;button.textContent='正在保存…';$('experience-form-error').textContent='';
     try{
       const result=await api(`${libraryBase()}/experiences`,{...body,request_id:state.expRequest.id});
+      state.matrix=null;
       $('experience-dialog').close();state.expEdit=null;state.expRequest=null;
       notice('经验已保存。');await experienceNavigate({category:result.experience.category,q:'',page:'',deleted:''},{refreshExperience:true});
     }catch(e){$('experience-form-error').textContent=e.message||'保存未确认，请保留内容后重试。';}
@@ -385,7 +536,7 @@
   $('experience-delete-confirm').onclick=async()=>{
     const pending=state.expDelete,button=$('experience-delete-confirm');if(!pending||button.disabled||!experienceCanManage())return;
     state.expDeleting=true;button.disabled=true;$('experience-delete-cancel').disabled=true;button.textContent='正在移入…';$('experience-delete-error').textContent='';
-    try{await api(`${libraryBase()}/experiences`,{action:'delete',id:pending.record.id,revision:pending.record.revision,request_id:pending.requestId});$('experience-delete-dialog').close();notice('经验已移至回收站，可随时恢复。');await experienceNavigate({},{refreshExperience:true});}
+    try{await api(`${libraryBase()}/experiences`,{action:'delete',id:pending.record.id,revision:pending.record.revision,request_id:pending.requestId});state.matrix=null;$('experience-delete-dialog').close();notice('经验已移至回收站，可随时恢复。');await experienceNavigate({},{refreshExperience:true});}
     catch(e){$('experience-delete-error').textContent=e.message;}
     finally{state.expDeleting=false;button.disabled=false;$('experience-delete-cancel').disabled=false;button.textContent='移至回收站';}
   };
@@ -529,6 +680,7 @@
           button.textContent = '正在恢复…';
           try {
             await api(libraryBase()+'/experiences',{action:'restore',id:record.id,revision:record.revision,request_id:id});
+            state.matrix=null;
             notice('经验已恢复。');
             await experienceNavigate({}, {refreshExperience:true});
           } catch (error) {
@@ -599,13 +751,31 @@
     await selectExperience(view,itemId,ticket,revealDetail);
   }
 
+  function tickClock(){
+    const el=$('hud-clock');
+    if(!el)return;
+    const now=new Date();
+    const hh=String(now.getHours()).padStart(2,'0'),mm=String(now.getMinutes()).padStart(2,'0'),ss=String(now.getSeconds()).padStart(2,'0');
+    el.innerHTML=`SYNC_CLOCK: <b>${hh}:${mm}:${ss} UTC+8</b>`;
+  }
+  tickClock();
+  setInterval(tickClock,1000);
+  if($('btn-matrix-refresh'))$('btn-matrix-refresh').onclick=async()=>{
+    const btn=$('btn-matrix-refresh');
+    btn.disabled=true;btn.textContent='同步中…';
+    try{await ensureMatrix(true);await route({refreshExperience:true});notice('实时数据库与星云态势已同步刷新。');}
+    finally{btn.disabled=false;btn.textContent='↻ 刷新态势';}
+  };
   $('logout').onclick=async()=>{try{await api('/auth/logout',{});location.href='/login';}catch(e){notice(e.message,true);}};
   $('skip-to-content').onclick=event=>{
     event.preventDefault();
     $('workspace').focus();
   };
-  function onLocationChange(){
-    if(location.href!==state.routedURL)route();
+  function onLocationChange(event){
+    if(location.href!==state.routedURL){route();return;}
+    // A same-document navigation can emit both popstate and hashchange.
+    // The review inbox has already handled the first event for this URL.
+    if(location.hash==='#review-inbox')event.stopImmediatePropagation();
   }
   window.addEventListener('hashchange',onLocationChange);
   window.addEventListener('popstate',onLocationChange);

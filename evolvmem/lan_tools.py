@@ -5,6 +5,7 @@ from copy import deepcopy
 import logging
 import json
 import math
+import os
 import re
 import threading
 import uuid
@@ -18,10 +19,11 @@ from evolvmem.mcp_contract import tool_specs
 from evolvmem.lan_context import remote_context, validate_snapshot, prepare_bindings, bind_workspace, prepare_memory_revision
 from evolvmem.lan_capture import CAPTURE_TOOLS, LanCapture, capture_specs
 from evolvmem import manual_experience_mcp
+from evolvmem.product_policy import load_policy
 from evolvmem.request_health import request_health_scope, background_read_scope, BackgroundReadDenied
 from evolvmem.request_trace import traced_tool, traced_rpc, timed_lock, stage, failure
 
-PROTOCOLS = ('2025-11-25', '2025-03-26')
+PROTOCOLS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
 SEARCH = frozenset({'memory_search', 'context_search', 'experience_recall'})
 PUBLIC_TOOLS = frozenset({'memory_publish', 'memory_update_public', 'memory_unpublish'})
 CONTINUITY_TOOLS = frozenset({'continuity_begin', 'continuity_find', 'continuity_resume',
@@ -118,26 +120,34 @@ def _schema_valid(value, schema):
 
 
 class LanTools:
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, agent_registry=None, device_resolver=None):
         self.runtime = runtime
+        self._agent_registry = agent_registry
+        self._device_resolver = device_resolver
+        self._attribution_lock = threading.RLock()
+        self._attributions = {}
+        self._latest_user_attribution = {}
         # Share the same lock even when more than one HTTP/direct adapter wraps
         # this runtime. Runtime creation itself precedes serving requests.
         if not hasattr(runtime, '_lan_dispatch_lock'):
             runtime._lan_dispatch_lock = threading.RLock()
         self.lock = runtime._lan_dispatch_lock
         self.captures = getattr(runtime, '_lan_captures', None)
+        users = runtime.users
+        owner_user = runtime.owner_user
         with self.lock:
             self.sharing = LanSharing(runtime)
-            for user in ('jiangli', 'kane'):
+            for user in users:
                 prepare_bindings(runtime.server_for(user))
                 prepare_memory_revision(runtime.server_for(user))
-            prepare_memory_revision(runtime.server_for('jiangli', 'public'))
+            prepare_memory_revision(runtime.server_for(owner_user, 'public'))
             if self.captures is None:
-                self.captures = {u: LanCapture(runtime.server_for(u)) for u in ('jiangli', 'kane')}
+                self.captures = {u: LanCapture(runtime.server_for(u)) for u in users}
+                for cap in self.captures.values():
+                    cap.owner_user = owner_user
                 runtime._lan_captures = self.captures
                 for capture in self.captures.values():
                     with capture.store.transaction():
-                        from evolvmem.product_policy import load_policy
                         if load_policy().ai_processing_enabled:
                             capture.conn.execute("UPDATE lan_session_uploads SET extraction_status='failed',error='extraction_interrupted' WHERE extraction_status='processing'")
                         else:
@@ -145,10 +155,12 @@ class LanTools:
             # This owner-only table must exist before schema-bound health is
             # prepared. No request may introduce DDL behind that baseline.
             from evolvmem.task_history_processing import prepare_schema as prepare_task_history_schema
-            prepare_task_history_schema(self.captures['jiangli'])
+            self.captures[owner_user].owner_user = owner_user
+            prepare_task_history_schema(self.captures[owner_user])
             from evolvmem.health_generation import prepare as prepare_health_generation
-            for user, space in (('jiangli', 'personal'), ('kane', 'personal'), ('jiangli', 'public')):
-                prepare_health_generation(runtime.server_for(user, space).context_service.store)
+            for user in users:
+                prepare_health_generation(runtime.server_for(user, 'personal').context_service.store)
+            prepare_health_generation(runtime.server_for(owner_user, 'public').context_service.store)
 
         # Explicit startup preparation, after the revision schema exists and
         # before this adapter is published to the HTTP server. No request calls
@@ -159,18 +171,17 @@ class LanTools:
         self._experience_reader = ExperienceReader(runtime,self.sharing)
         if not hasattr(runtime, '_background_health'):
             from evolvmem.background_health import BackgroundHealth
-            runtime._background_health = BackgroundHealth({
-                'jiangli': runtime.server_for('jiangli'),
-                'kane': runtime.server_for('kane'),
-                'public': runtime.server_for('jiangli', 'public'),
-            }, start=False)
+            health_servers = {u: runtime.server_for(u) for u in users}
+            health_servers['public'] = runtime.server_for(owner_user, 'public')
+            runtime._background_health = BackgroundHealth(health_servers, start=False)
 
         # Clients may cache tools/list for the entire session. Discovery must
         # describe supported schemas, never fluctuate with lock/readiness state.
         # Business calls retain live gates; capability uses its explicit hard baseline and current candidate proofs.
+        v2_on = bool(load_policy().experience_v2_enabled)
         self._catalog_specs = {
-            (user, owner): self._specs(user, owner=owner, catalog=True)
-            for user in ('jiangli', 'kane') for owner in (False, True)
+            (user, owner, v2_on): self._specs(user, owner=owner, catalog=True)
+            for user in users for owner in (False, True)
         }
 
     def _memory_revision(self, user):
@@ -178,7 +189,6 @@ class LanTools:
             'SELECT revision FROM lan_memory_revision WHERE id=1').fetchone()[0]) for space in ('personal', 'public'))
 
     def capture_local_sources(self):
-        from evolvmem.product_policy import load_policy
         if not load_policy().console_enabled:
             return 0
         from evolvmem.local_codex_capture import capture_once
@@ -186,7 +196,7 @@ class LanTools:
             state = getattr(self, '_local_capture_state', None)
             if state is None:
                 self._local_capture_state = state = {}
-            return capture_once(self.runtime.server_for('jiangli').context_service, state,
+            return capture_once(self.runtime.server_for(self.runtime.owner_user).context_service, state,
                                 arrival_required=False)
 
     def process_backfills(self, *, now=None):
@@ -196,7 +206,7 @@ class LanTools:
 
     def process_pending(self):
         """Process one durable extraction job; no model work in the upload hook."""
-        from evolvmem.product_policy import load_policy, AIProcessingDisabled
+        from evolvmem.product_policy import AIProcessingDisabled
         if not load_policy().ai_processing_enabled:
             return 0
         from evolvmem import kimi_hooks
@@ -319,11 +329,11 @@ class LanTools:
             if name != 'memory_unpublish':
                 props.update(title={'type': 'string', 'minLength': 1, 'maxLength': 200}, summary={'type': 'string', 'minLength': 1, 'maxLength': 4000})
             required = [k for k in props if k != 'project']
-            result[name] = {'name': name, 'description': 'Explicit curated public sharing; author or jiangli maintainer may update/withdraw.',
+            result[name] = {'name': name, 'description': 'Explicit curated public sharing; author or owner maintainer may update/withdraw.',
                             'inputSchema': {'type': 'object', 'properties': props, 'required': required, 'additionalProperties': False}, 'annotations': {}}
         result['continuity_bind'] = {'name': 'continuity_bind', 'description': 'Bind this device to the selected task workspace, preserving its existing focus. Inspect target_focused and focused_workstream_id; when needed use the returned continuity_checkpoint switch_focus CAS step before resuming the selected task.', 'annotations': {}, 'inputSchema': {'type': 'object', 'additionalProperties': False, 'properties': {k: {'type': 'string'} for k in ('workspace_path', 'device_id', 'project', 'workstream_id', 'request_id')} | {'repo_snapshot': {'type': 'object'}}, 'required': ['workspace_path', 'device_id', 'project', 'workstream_id', 'request_id', 'repo_snapshot']}}
         result.update(capture_specs())
-        if not owner or user != 'jiangli':
+        if not owner or user != self.runtime.owner_user:
             result.pop('session_archive_process_history', None)
         if owner:
             result.pop('continuity_bind', None)
@@ -334,7 +344,33 @@ class LanTools:
                 schema['properties']['request_id'] = {'type': 'string', 'maxLength': 128}
                 schema['required'] = [k for k in schema.get('required', []) if k != 'request_id']
         result.update(deepcopy(manual_experience_mcp.MANUAL_EXPERIENCE_SPECS))
+        if load_policy().experience_v2_enabled:
+            from evolvmem.experience_v2.mcp_tools import EXPERIENCE_V2_MCP_SPECS
+            result.update(deepcopy(EXPERIENCE_V2_MCP_SPECS))
         return result
+
+    def _experience_v2(self, user, name, args):
+        from evolvmem.experience_v2 import mcp_tools as exp_v2_mcp
+        from evolvmem.experience_v2.control.agent_identity import get_active_attribution, resolve_mcp_client_info
+        attr = get_active_attribution() or self.attribution_for(user) or resolve_mcp_client_info(None, actor=user, default_client='unknown')
+        req_args = dict(args)
+        if name in ('experience_changes_since', 'experience_feedback_report'):
+            req_args.pop('request_id', None)
+        if name == 'experience_propose':
+            validate_request_id(req_args.get('request_id'))
+            if self.runtime.settings.authenticate(req_args.get('request_id')) is not None:
+                raise LanError('invalid_request_id')
+        try:
+            return exp_v2_mcp.call_experience_v2_tool(
+                name, req_args, owner_id=user, actor_id=user, attribution=attr,
+                history_db_paths=(
+                    self.runtime._namespace_for(user, 'personal') / 'memory.db',
+                    os.environ.get('EVOLVMEM_HISTORY_CANDIDATE_DB') or '',
+                ),
+                embedder=getattr(self.runtime, '_shared_engine', None),
+            )
+        except manual_experience_mcp.ManualMcpError as exc:
+            raise LanError(str(exc)) from None
 
     def _manual_experience(self, user, name, args):
         space = args.pop('space', 'personal')
@@ -342,7 +378,7 @@ class LanTools:
             raise LanError('public_write_forbidden')
         if space != 'personal':
             raise LanError('invalid_space')
-        if name == 'manual_experience_save':
+        if name in ('manual_experience_save', 'manual_experience_update'):
             request_id = args.get('request_id')
             validate_request_id(request_id)
             if self.runtime.settings.authenticate(request_id) is not None:
@@ -372,7 +408,7 @@ class LanTools:
                        and arguments.get('detail') == 'health')
         continuity_read = isinstance(name,str) and name in CONTINUITY_READS
         capability_read = name == 'capability_search' and self.runtime._background_health.active
-        experience_read = name == 'experience_recall' and self.runtime._background_health.active
+        experience_read = name == 'experience_recall' and self.runtime._background_health.active and not load_policy().experience_v2_enabled
         # These fixed reads use owned connections and never enter mutable
         # request identity or resident SQLite transactions.
         with (nullcontext() if revision_only or health_only or continuity_read or capability_read or experience_read else timed_lock(self.lock)), request_health_scope():
@@ -401,9 +437,9 @@ class LanTools:
                 return {'error': 'request_indeterminate' if isinstance(arguments, dict) and arguments.get('request_id') else 'remote_tool_failed'}
 
     def _call_tool(self, user, name, arguments, *, owner=False, independent_capability=False, independent_experience=False):
-        if owner and user != "jiangli":
-            raise LanError("owner_forbidden")
-        if user not in ('jiangli', 'kane'):
+        if owner and user != self.runtime.owner_user:
+            raise LanError('owner_forbidden')
+        if user not in self.runtime.users:
             raise LanError('unauthorized')
         if not isinstance(arguments, dict) or not isinstance(name, str):
             raise LanError('invalid_arguments')
@@ -412,6 +448,9 @@ class LanTools:
             raise LanError('identity_override_forbidden')
         if name in manual_experience_mcp.MANUAL_EXPERIENCE_SPECS:
             return self._manual_experience(user, name, args)
+        from evolvmem.experience_v2 import mcp_tools as exp_v2_mcp
+        if name in exp_v2_mcp.EXPERIENCE_V2_MCP_SPECS:
+            return self._experience_v2(user, name, args)
         space = args.pop('space', 'both' if name in SEARCH else 'personal')
         if space not in ('personal', 'public', 'both') or (space == 'both' and name not in SEARCH):
             raise LanError('invalid_space')
@@ -433,8 +472,8 @@ class LanTools:
         revision_only = name == 'memory_status' and args.get('detail') == 'revision'
         health_only = name == 'memory_status' and args.get('detail') == 'health'
         background_capability = independent_capability or (name == 'capability_search' and self.runtime._background_health.active)
-        background_experience = independent_experience or (name == 'experience_recall' and self.runtime._background_health.active)
-        specs = (self._catalog_specs[(user, owner)] if revision_only or health_only or background_capability or background_experience or name in CONTINUITY_READS else
+        background_experience = independent_experience or (name == 'experience_recall' and self.runtime._background_health.active and not load_policy().experience_v2_enabled)
+        specs = (self._catalog_specs.setdefault((user, owner, bool(load_policy().experience_v2_enabled)), self._specs(user, owner=owner, catalog=True)) if revision_only or health_only or background_capability or background_experience or name in CONTINUITY_READS else
                  self._specs(user, owner=owner, capture_only=name in CAPTURE_TOOLS,
                              continuity_only=name in CONTINUITY_TOOLS))
         if name not in specs:
@@ -479,7 +518,8 @@ class LanTools:
                 from evolvmem.task_history_processing import process_history
                 return process_history(capture, args, request_id, authenticated_user=user, owner=owner)
             action = {'session_archive_upload': capture.upload, 'session_archive_status': capture.status,
-                      'session_archive_retry': capture.retry, 'session_archive_assign': capture.assign}[name]
+                      'session_archive_retry': capture.retry, 'session_archive_assign': capture.assign,
+                      'session_archive_title_sync': capture.sync_titles}[name]
             if name in ('session_archive_retry', 'session_archive_assign'):
                 return self.sharing.execute_once(user, name, request_id, args, lambda: action(args))
             return action(args)
@@ -596,6 +636,8 @@ class LanTools:
             return self.sharing.status()
         if name == 'experience_recall':
             result = server.handle_tool_call(name, args) if space != 'public' else {'cases': [], 'methods': []}
+            if space != 'public' and isinstance(result, dict) and result.get('error') == 'pg_experience_unavailable':
+                raise LanError('pg_experience_unavailable')
             result = self._qualify(self._sanitize(result), 'personal', name)
             result['shared_knowledge'] = self.sharing.search({k: v for k, v in args.items() if k in ('query', 'project')}) if space != 'personal' else []
             return result
@@ -692,9 +734,59 @@ class LanTools:
             result['space'] = space
         return result
 
+    def attribution_for(self, user, *, session_id=None):
+        with self._attribution_lock:
+            if session_id is not None:
+                return self._attributions.get((user, str(session_id)))
+            return self._attributions.get((user, '__default__')) or self._latest_user_attribution.get(user)
+
+    def _merge_client_info(self, raw_info, client_hint):
+        merged = dict(raw_info) if isinstance(raw_info, dict) else {}
+        if isinstance(client_hint, dict):
+            for k in ('name', 'model'):
+                if not merged.get(k) and client_hint.get(k):
+                    merged[k] = client_hint[k]
+        return merged or None
+
+    def _resolve_or_record_attr(self, user, client_info, *, meta=None):
+        from evolvmem.experience_v2.control.agent_identity import resolve_mcp_client_info
+        dev_id = self._device_resolver(user) if callable(self._device_resolver) else None
+        if self._agent_registry is not None:
+            return self._agent_registry.record_seen(actor=user, client_info=client_info, device_id=dev_id, meta=meta)
+        return resolve_mcp_client_info(client_info, actor=user, device_id=dev_id, meta=meta)
+
+    def _record_initialize_client(self, user, params, *, session_id=None, client_hint=None):
+        raw_info = params.get('clientInfo') if isinstance(params, dict) else None
+        meta_info = params.get('_meta') if isinstance(params, dict) else None
+        attr = self._resolve_or_record_attr(user, self._merge_client_info(raw_info, client_hint), meta=meta_info)
+        sess_key = str(session_id) if session_id else '__default__'
+        with self._attribution_lock:
+            if len(self._attributions) >= 4096:
+                self._attributions.pop(next(iter(self._attributions)))
+            self._attributions[(user, sess_key)] = attr
+            self._latest_user_attribution[user] = attr
+        return attr
+
+    def _active_tool_attribution(self, user, *, session_id=None, client_hint=None):
+        if session_id is not None:
+            with self._attribution_lock:
+                found = self._attributions.get((user, str(session_id)))
+            if found is not None:
+                return found
+        if isinstance(client_hint, dict) and (client_hint.get('name') or client_hint.get('model')):
+            attr = self._resolve_or_record_attr(user, client_hint)
+            if session_id is not None:
+                with self._attribution_lock:
+                    self._attributions[(user, str(session_id))] = attr
+            return attr
+        existing = self.attribution_for(user)
+        if existing is not None:
+            return existing
+        return self._resolve_or_record_attr(user, None)
+
     @traced_rpc
-    def handle_request(self, user, request, *, owner=False):
-        if user not in ('jiangli', 'kane'):
+    def handle_request(self, user, request, *, owner=False, session_id=None, client_hint=None):
+        if user not in self.runtime.users:
             return self._rpc_error(None, -32600, 'Unauthorized')
         if (not isinstance(request, dict) or request.get('jsonrpc') != '2.0'
                 or not isinstance(request.get('method'), str)
@@ -709,6 +801,7 @@ class LanTools:
         if IDENTITY_FIELDS.intersection(params):
             return self._rpc_error(ident, -32600, 'Identity override forbidden')
         if method == 'initialize' and not owner:
+            self._record_initialize_client(user, params, session_id=session_id, client_hint=client_hint)
             requested = params.get('protocolVersion')
             result = {'protocolVersion': requested if requested in PROTOCOLS else PROTOCOLS[0],
                       'capabilities': {'tools': {}}, 'serverInfo': {'name': 'evolvmem-lan', 'version': '0.1.0'},
@@ -716,9 +809,15 @@ class LanTools:
         elif method == 'ping':
             result = {}
         elif method == 'tools/list':
-            specs = deepcopy(self._catalog_specs[(user, owner)])
+            v2_on = bool(load_policy().experience_v2_enabled)
+            cached_specs = self._catalog_specs.get((user, owner, v2_on))
+            if cached_specs is None:
+                cached_specs = self._specs(user, owner=owner, catalog=True)
+                self._catalog_specs[(user, owner, v2_on)] = cached_specs
+            specs = deepcopy(cached_specs)
             result = {'tools': list(specs.values())}
         elif method == 'initialize':
+            self._record_initialize_client(user, params, session_id=session_id, client_hint=client_hint)
             # Owner instructions derive from live Context readiness, unlike
             # remote transport negotiation. Keep their store access serialized.
             with timed_lock(self.lock):
@@ -728,7 +827,10 @@ class LanTools:
                 result['serverInfo']['name'] = 'evolvmem-lan'
                 result['instructions'] = result.get('instructions', '') + '\nSearch defaults to personal plus curated public summaries. Use memory_publish to explicitly share.'
         elif method == 'tools/call':
-            data = self.call_tool(user, params.get('name'), params.get('arguments', {}), owner=owner)
+            from evolvmem.experience_v2.control.agent_identity import bind_active_attribution
+            active_attr = self._active_tool_attribution(user, session_id=session_id, client_hint=client_hint)
+            with bind_active_attribution(active_attr):
+                data = self.call_tool(user, params.get('name'), params.get('arguments', {}), owner=owner)
             result = {'content': [{'type': 'text', 'text': json.dumps(data, ensure_ascii=False)}], 'isError': 'error' in data}
         else:
             return self._rpc_error(ident, -32601, 'Method not found')

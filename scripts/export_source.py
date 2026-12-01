@@ -18,7 +18,8 @@ PUBLIC_DIRECTORIES = (
 )
 PUBLIC_DOCS = (
     "context-core.md", "codex-context-core-runbook.md", "github-sharing.md",
-    "windows-codex.md", "windows-desktop-archive.md", "lan-revision-read.md", "lan-background-health.md", "recall-read-scope.md",
+    "company-sso-web-access.md",
+    "windows-codex.md", "lan-revision-read.md", "lan-background-health.md", "recall-read-scope.md",
     "lan-continuity-reads.md", "experience-background-admission.md", "recall-memory-pressure.md",
     "lan-capability-reads.md",
     "health-budget-isolation.md", "lan-physical-scan-budget.md",
@@ -30,6 +31,15 @@ PUBLIC_DOCS = (
     "2026-10-04-memory-learning.md",
     "2026-10-13-task-organization.md",
     "2026-10-31-memory-governance.md",
+    "2026-11-17-console-data-truth.md",
+    "2026-11-17-history-project-picker.md",
+    "2026-11-17-history-workspace-folders.md",
+    "2026-11-17-history-scroll-stability.md",
+    "2026-11-17-history-record-times.md",
+    "2026-11-17-hybrid-experience-retrieval.md",
+    "2026-11-18-web-manual-experience-edit.md",
+    "2026-11-18-history-reader.md",
+    "2026-11-18-workbench-ui.md",
 )
 EXCLUDED_DIRECTORIES = {
     ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",

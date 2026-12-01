@@ -271,3 +271,4 @@ def search(reader, params):
             row['match'] = match(hit['block_id'], hit)
     return {'ok': True, 'items': selected, 'total': total,
             'page': page, 'pages': pages, 'q': query, 'scope': scope}
+

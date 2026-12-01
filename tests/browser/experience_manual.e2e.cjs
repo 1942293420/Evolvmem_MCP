@@ -8,17 +8,17 @@ const output=process.env.EVOLVMEM_SCREENSHOTS||'/tmp/evolvmem-manual-screenshots
  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,headless:true,args:['--no-sandbox','--no-proxy-server','--host-resolver-rules=MAP knowledge-console.test 127.0.0.1']});
  const context=await browser.newContext({viewport:{width:1440,height:1050}});await context.addCookies([{name:'evolvmem_session',value:'test-owner-cookie',url:base}]);
  const page=await context.newPage(),checks=[],errors=[],calls=[];page.setDefaultTimeout(9000);page.on('pageerror',e=>errors.push(e.message));page.on('request',r=>calls.push(r.url()));
- const go=async(suffix='')=>{await page.goto(base+'/'+suffix+'#experiences');await page.waitForSelector('#experience-filters');};
+ const go=async(suffix='')=>{await page.goto(base+'/v1'+suffix+'#experiences');await page.waitForSelector('#experience-filters');};
  const shot=async name=>page.screenshot({path:path.join(output,name+'.png'),fullPage:true});
  const fill=async(category,problem,solution,reusable)=>{const f=page.locator('#experience-form');await f.locator('[name=category]').selectOption(category);await f.locator('[name=problem]').fill(problem);await f.locator('[name=solution]').fill(solution);await f.locator('[name=reusable_experience]').fill(reusable);};
  const save=async()=>{await page.locator('#experience-form [type=submit]').click();await page.waitForSelector('#experience-dialog',{state:'hidden'});};
  try{
   await go('?origin=history&review=accepted');
-  assert.deepEqual(await page.locator('[data-experience-category] .experience-category-name').allTextContents(),['前端经验','业务经验','系统环境经验']);
+  assert.deepEqual(await page.locator('[data-experience-category] .experience-category-name').allTextContents(),['前端经验','业务经验','系统环境经验','数据经验']);
   assert.equal(await page.locator('#experience-new').count(),1);
   assert.equal(await page.locator('.experience-progress,[name=origin],[name=review],[name=status]').count(),0);
   assert.equal(await page.locator('.experience-entry').count(),0);assert.equal(await page.evaluate(()=>isSecureContext),false);
-  checks.push('three manual categories; old extraction/Core excluded; ordinary HTTP');await shot('01-empty-desktop');
+  checks.push('four manual categories; old extraction/Core excluded; ordinary HTTP');await shot('01-empty-desktop');
   await page.locator('#experience-new').click();assert.equal(await page.locator('#experience-form [name=title]').count(),0);
   await fill('前端经验','窗口缩放后弹层超出边界 <img src=x onerror=alert(1)>','按可用视口重新计算弹层位置。','页面缩放和窗口尺寸变化后重新定位。');
   const mutationUrl=base+'/api/knowledge-console/libraries/jiangli/experiences';const requestIds=[];

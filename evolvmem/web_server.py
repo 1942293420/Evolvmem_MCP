@@ -1263,44 +1263,129 @@ def make_handler(service: ContextService):
     """Build the handler owning a ContextService compatibility facade."""
     facade = service.legacy_facade()
     store = service.store
-    auth = WebAuth(AuthSettings.load(service.config.data_dir))
+    company_sso = os.environ.get('EVOLVMEM_COMPANY_SSO', '') == '1'
+    if company_sso:
+        from evolvmem.company_sso import CompanyAuth
+        auth = CompanyAuth(AuthSettings.load(service.config.data_dir))
+    else:
+        auth = WebAuth(AuthSettings.load(service.config.data_dir))
     views = TrustViews(service)
     from evolvmem.product_policy import load_policy
-    from evolvmem.knowledge_console import ConsoleService
+    from evolvmem.console_access import configured_console, configured_session_store, is_pg_control_configured
+    from evolvmem.knowledge_console import ConsoleError, ConsoleService
     from evolvmem.manual_experience_search import configured_search
-    console = ConsoleService(
-        os.environ.get('EVOLVMEM_CONSOLE_REGISTRY', str(Path.home()/'.config/evolvmem-console/users.db')),
-        os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID', 'jiangli'), service.config.data_dir,
-        os.environ.get('EVOLVMEM_LAN_DATA_DIR', str(Path.home()/'.local/share/evolvmem-lan')),
-        dict(os.environ), experience_search=configured_search(service.config))
-    def observe_console_login(open_id, name):
-        if load_policy().console_enabled:
-            console.observe_login(open_id, name)
-    auth.login_observer = observe_console_login
     from evolvmem.web_sessions import PersistentSessions, SessionStoreError
+    import getpass
+    pg_mode = is_pg_control_configured()
     console_sessions = load_policy().console_enabled
-    def session_identity_allowed(open_id):
-        try:
-            if load_policy().console_enabled != console_sessions:
-                raise SessionStoreError()
-            return console.login_allowed(open_id) if console_sessions else True
-        except Exception:
-            raise SessionStoreError() from None
-    def session_write_allowed(conn, open_id):
-        if load_policy().console_enabled != console_sessions:
-            raise SessionStoreError()
-        return console.login_allowed_in_transaction(conn, open_id) if console_sessions else True
-    auth.session_validator = session_identity_allowed
-    auth.session_write_validator = session_write_allowed
-    if auth.enabled:
-        session_path = console.registry_path if console_sessions else service.config.data_dir/'web-sessions.db'
-        auth.enable_persistence(PersistentSessions(session_path, auth.persistence_scope(),
-                                                  require_existing=console_sessions))
+    if company_sso and (not pg_mode or not console_sessions):
+        raise ValueError('company_sso_requires_pg_console_control')
     # Browser preconnects may open a socket without sending an HTTP request.
     # Parse those sockets independently, but retain serialized use of this
     # service's shared SQLite connections and transaction state.
     business_lock = threading.RLock()
     auth_lock = threading.RLock()
+    console = None
+    persistence_ready = company_sso or not auth.enabled
+    enabling_persistence = False
+
+    def ensure_control_plane_ready():
+        nonlocal console, persistence_ready, enabling_persistence
+        if console is not None and (persistence_ready or enabling_persistence):
+            return console
+        with auth_lock:
+            if console is None:
+                try:
+                    if pg_mode:
+                        console = configured_console(
+                            owner_data_dir=service.config.data_dir,
+                            history_environ=dict(os.environ),
+                            experience_search=configured_search(service.config),
+                        )
+                    else:
+                        console = ConsoleService(
+                            os.environ.get('EVOLVMEM_CONSOLE_REGISTRY', str(Path.home()/'.config/evolvmem-console/users.db')),
+                            (os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID') or '').strip() or getpass.getuser(),
+                            service.config.data_dir,
+                            os.environ.get('EVOLVMEM_LAN_DATA_DIR', str(Path.home()/'.local/share/evolvmem-lan')),
+                            dict(os.environ), experience_search=configured_search(service.config))
+                except ConsoleError as exc:
+                    if pg_mode or exc.code == 'pg_control_unavailable':
+                        raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+                    raise
+            if not persistence_ready and not enabling_persistence:
+                enabling_persistence = True
+                try:
+                    store_obj = configured_session_store(
+                        console, auth.persistence_scope(),
+                        console_sessions=console_sessions,
+                        fallback_sqlite_path=service.config.data_dir/'web-sessions.db',
+                    )
+                    auth.enable_persistence(store_obj)
+                    persistence_ready = True
+                except SessionStoreError as exc:
+                    if pg_mode or exc.code == 'pg_control_unavailable':
+                        if pg_mode:
+                            console = None
+                        raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+                    raise
+                finally:
+                    enabling_persistence = False
+            elif pg_mode and load_policy().console_enabled and not enabling_persistence:
+                try:
+                    if not console.registry_ready():
+                        console = None
+                        raise SessionStoreError('pg_control_unavailable', message='PG 不可用')
+                except ConsoleError:
+                    console = None
+                    raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+            return console
+
+    def observe_console_login(open_id, name):
+        if load_policy().console_enabled:
+            ensure_control_plane_ready().observe_login(open_id, name)
+    auth.login_observer = observe_console_login
+    def session_identity_allowed(open_id):
+        try:
+            if load_policy().console_enabled != console_sessions:
+                raise SessionStoreError()
+            return ensure_control_plane_ready().login_allowed(open_id) if console_sessions else True
+        except SessionStoreError:
+            raise
+        except ConsoleError as exc:
+            if pg_mode or exc.code == 'pg_control_unavailable':
+                raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+            raise SessionStoreError() from None
+        except Exception:
+            if pg_mode:
+                raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+            raise SessionStoreError() from None
+    def session_write_allowed(conn, open_id):
+        if load_policy().console_enabled != console_sessions:
+            raise SessionStoreError()
+        return ensure_control_plane_ready().login_allowed_in_transaction(conn, open_id) if console_sessions else True
+    auth.session_validator = session_identity_allowed
+    auth.session_write_validator = session_write_allowed
+    if company_sso:
+        def native_account_status(open_id):
+            try:
+                current = ensure_control_plane_ready()
+                actor = current._pg_store.actor_by_open_id(current._expected_owner_id, open_id)
+                if actor is None:
+                    return 'pending'
+                return 'ready' if actor['enabled'] else 'disabled'
+            except SessionStoreError:
+                raise
+            except Exception:
+                raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+        auth.native_status = native_account_status
+    try:
+        ensure_control_plane_ready()
+    except SessionStoreError as exc:
+        if pg_mode and exc.code == 'pg_control_unavailable':
+            _LOG.warning('PostgreSQL control plane unavailable at startup; requests will fail closed (503) and retry automatically')
+        else:
+            raise
 
     def serialized(method):
         @wraps(method)
@@ -1308,7 +1393,16 @@ def make_handler(service: ContextService):
             self._parsed_body = None
             self.prepared_extraction = None
             parsed = urlparse(self.path)
+            if company_sso and auth.admit(self, parsed):
+                return
             policy = load_policy()
+            if parsed.path == '/v2' or parsed.path.startswith(('/v2/', '/api/console-v2')):
+                from evolvmem.web_v2.http_router import handle_web_v2_request
+                if handle_web_v2_request(
+                    self, parsed=parsed, policy=policy, auth=auth,
+                    auth_lock=auth_lock, ensure_control_plane_ready=ensure_control_plane_ready,
+                ):
+                    return
             console_path = parsed.path == '/api/knowledge-console' or parsed.path.startswith('/api/knowledge-console/')
             if console_path:
                 if self.command == 'GET':
@@ -1344,8 +1438,14 @@ def make_handler(service: ContextService):
                             return
                         body = {**body, 'inspect':'1'}
                     params = body
-                status, content_type, body = console.dispatch(self.command,
-                    unquote(parsed.path[len('/api/knowledge-console'):] or '/'), params, session)
+                rel_console_path = unquote(parsed.path[len('/api/knowledge-console'):] or '/')
+                if rel_console_path == '/review-inbox' or rel_console_path.startswith('/review-inbox/'):
+                    from evolvmem.experience_v2.gate.review_http import dispatch_review_inbox
+                    status, content_type, body = dispatch_review_inbox(
+                        ensure_control_plane_ready(), policy, self.command, rel_console_path, params, session)
+                else:
+                    status, content_type, body = ensure_control_plane_ready().dispatch(
+                        self.command, rel_console_path, params, session)
                 if isinstance(body, dict):
                     if parsed.path.endswith('/me') and status == 200:
                         body['policy'] = {**body.get('policy', {}), **policy.as_dict()}
@@ -1363,10 +1463,14 @@ def make_handler(service: ContextService):
                 with auth_lock:
                     if auth.handle_get(self, parsed): return
                 if policy.console_enabled:
-                    if parsed.path in ('/', '/index.html', '/designs/signal.html'):
+                    if parsed.path in ('/', '/index.html'):
+                        from evolvmem.web_v2.http_router import serve_v2_index
+                        serve_v2_index(self)
+                        return
+                    if parsed.path in ('/v1', '/v1/', '/designs/signal.html'):
                         self._send_html((_STATIC_INDEX.parent/'knowledge-console.html').read_text(encoding='utf-8'))
                         return
-                    if parsed.path in ('/knowledge-console.js','/knowledge-console.css','/history-library.js','/history-library.css','/principles.js'):
+                    if parsed.path in ('/knowledge-console.js','/knowledge-console.css','/history-library.js','/history-library.css','/principles.js','/nebula.js','/review-inbox.js','/review-inbox.css'):
                         asset=_STATIC_INDEX.parent/parsed.path.lstrip('/')
                         data=asset.read_bytes()
                         self.send_response(200)
@@ -1461,18 +1565,30 @@ def make_handler(service: ContextService):
         @wraps(method)
         def guarded_call(self, *args, **kwargs):
             try:
+                if pg_mode and not company_sso:
+                    ensure_control_plane_ready()
                 return call(self, *args, **kwargs)
-            except SessionStoreError:
+            except SessionStoreError as exc:
                 self.close_connection = True
-                self._send_json({'ok': False, 'error': 'session_store_unavailable'}, 503)
+                if exc.code == 'pg_control_unavailable':
+                    self._send_json({'ok': False, 'error': 'pg_control_unavailable', 'message': 'PG 不可用', **({'central_sso': True} if company_sso else {})}, 503)
+                else:
+                    self._send_json({'ok': False, 'error': 'session_store_unavailable', **({'central_sso': True} if company_sso else {})}, 503)
         return guarded_call
 
     class MemoryWebHandler(BaseHTTPRequestHandler):
         server_version = "EvolvMemWeb/1.0"
         timeout = 10
 
+        def send_header(self, keyword, value):
+            if company_sso and keyword.lower() == 'cache-control':
+                value = 'private, no-store'
+            super().send_header(keyword, value)
+
         def end_headers(self):
             self.send_header("Referrer-Policy", "no-referrer")
+            if company_sso:
+                self.send_header('Vary', 'Cookie')
             super().end_headers()
 
         def _send_json(self, payload, status=200, headers=()):
@@ -1570,6 +1686,40 @@ def make_handler(service: ContextService):
                     status = 404 if str(exc) == 'project_not_registered' else 409 if str(exc) == 'project_ambiguous' else 400
                     self._send_json({'ok': False, 'error': str(exc)}, status)
                 return
+            if path.startswith('/api/history-candidate/') or path == '/history' or path.startswith('/history/'):
+                # Additive read-only history candidate: owner-session HTML entry
+                # plus the headless JSON/token fallback. Existing routes and all
+                # write paths are untouched. Fail-closed when auth is disabled.
+                from evolvmem.history_candidate_web import dispatch as history_json_dispatch
+                from evolvmem.history_candidate_view import handle as history_view_handle
+                params = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                session = auth.session(self) if auth.enabled else None
+                owner_verified = bool(auth.enabled and session and auth.can_write(session))
+                if path.startswith('/api/history-candidate/'):
+                    try:
+                        status, payload = history_json_dispatch(
+                            'GET', path, params, self.headers, owner_verified=owner_verified)
+                    except Exception:
+                        status, payload = 500, {'ok': False, 'error': 'history_candidate_internal_error'}
+                    self._send_json(payload, status)
+                else:
+                    try:
+                        status, content_type, body = history_view_handle(
+                            'GET', path, params, owner_verified=owner_verified,
+                            auth_enabled=auth.enabled)
+                    except Exception:
+                        status, content_type, body = 500, 'text/html; charset=utf-8', 'history error'
+                    if isinstance(body, dict):
+                        self._send_json(body, status)
+                    else:
+                        data = body.encode('utf-8') if isinstance(body, str) else body
+                        self.send_response(status)
+                        self.send_header('Content-Type', content_type)
+                        self.send_header('Content-Length', str(len(data)))
+                        self.send_header('Cache-Control', 'no-store')
+                        self.end_headers()
+                        self.wfile.write(data)
+                return
             if path.startswith('/api/knowledge/'):
                 self._knowledge('GET', path, {k: v[0] for k, v in parse_qs(parsed.query).items()})
                 return
@@ -1582,7 +1732,7 @@ def make_handler(service: ContextService):
                 except Exception as exc:  # bounded surface, no internal detail
                     self._send_json({"ok": False, "error": _bounded_error(exc)}, 500)
                 return
-            if path in ('/ui-feedback.js', '/knowledge.css', '/knowledge.js', '/learning.js', '/extraction.js', '/memory.js', '/projects.js', '/pipeline.js', '/principles.js', '/history-organization.js', '/cleaning.js', '/organization.js', '/knowledge-facts.js', '/project-knowledge.js', '/review-groups.js', '/knowledge-equivalence.js', '/project-review.js', '/organization-metrics.js', '/workflow.css', '/workflow-overview.js', '/capabilities.js', '/project-archives.js', '/project-library.css', '/refresh.css', '/refresh.js'):
+            if path in ('/ui-feedback.js', '/history-library.js', '/history-library.css', '/knowledge.css', '/knowledge.js', '/learning.js', '/extraction.js', '/memory.js', '/projects.js', '/pipeline.js', '/principles.js', '/history-organization.js', '/cleaning.js', '/organization.js', '/knowledge-facts.js', '/project-knowledge.js', '/review-groups.js', '/knowledge-equivalence.js', '/project-review.js', '/organization-metrics.js', '/workflow.css', '/workflow-overview.js', '/capabilities.js', '/project-archives.js', '/project-library.css', '/refresh.css', '/refresh.js'):
                 asset = _STATIC_INDEX.parent / path.lstrip('/')
                 data = asset.read_bytes()
                 self.send_response(200)
@@ -1767,6 +1917,21 @@ def make_handler(service: ContextService):
         def do_POST(self):
             read_service = getattr(self, 'read_service', None) or service
             path = urlparse(self.path).path
+            if path.startswith('/api/history-candidate/') or path == '/history' or path.startswith('/history/'):
+                if path in ('/api/history-candidate/management/delete', '/api/history-candidate/management/restore'):
+                    session = auth.session(self) if auth.enabled else None
+                    if not (auth.enabled and session and auth.can_write(session)):
+                        self._send_json({'ok': False, 'error': 'history_management_forbidden'}, 403)
+                        return
+                    body, failed = self._read_body()
+                    if failed:
+                        return
+                    from evolvmem.history_candidate_web import dispatch as history_dispatch
+                    status, payload = history_dispatch('POST', path, body, self.headers, owner_verified=True)
+                    self._send_json(payload, status)
+                    return
+                self._send_json({'ok': False, 'error': 'history_candidate_method_not_allowed'}, 405)
+                return
             if path.startswith('/api/knowledge/'):
                 body, failed = self._read_body()
                 if not failed:
@@ -1840,6 +2005,8 @@ def make_handler(service: ContextService):
                     self._send_json({"ok": False, "error": _bounded_error(exc)},
                                     500)
                     return
+                if result.get("ok"):
+                    _read_cache_clear()
                 self._send_json(result, 200 if result.get("ok") else 400)
                 return
             self._send_json({"ok": False,
@@ -1850,6 +2017,9 @@ def make_handler(service: ContextService):
             self._send_json({"ok": False, "error": "method_not_allowed"}, 405)
 
         do_PUT = do_PATCH = do_DELETE = _unsupported_write
+
+        if company_sso:
+            do_HEAD = do_OPTIONS = _unsupported_write
 
         def _handle_memory_action(self, mem_id: int, action: str):
             body = {}
@@ -1914,6 +2084,8 @@ def make_handler(service: ContextService):
                 self._send_json({"ok": False, "error": _bounded_error(exc)},
                                 500)
                 return
+            if result.get("ok"):
+                _read_cache_clear()
             self._send_json(result,
                             200 if result.get("ok") else 400)
 

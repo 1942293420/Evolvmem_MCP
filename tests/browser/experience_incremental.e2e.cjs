@@ -9,8 +9,8 @@ if(!base||!process.env.EVOLVMEM_SYNTHETIC_FIXTURE)throw new Error('Synthetic fix
  const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
  try{
   for(const old of ['?origin=history&review=accepted','?origin=core&status=verified','?category='+encodeURIComponent('后端与接口')]){
-   await page.goto(base+'/'+old+'#experiences');await page.waitForSelector('#experience-filters');
-   assert.equal(await page.locator('[data-experience-category]').count(),3);assert.equal(await page.locator('.experience-entry').count(),0);
+   await page.goto(base+'/v1'+old+'#experiences');await page.waitForSelector('#experience-filters');
+   assert.equal(await page.locator('[data-experience-category]').count(),4);assert.equal(await page.locator('.experience-entry').count(),0);
    assert.equal(await page.locator('[name=origin],[name=review],[name=status],.experience-progress').count(),0);
   }
   checks.push('old extraction/Core URL parameters cannot reopen removed interfaces');

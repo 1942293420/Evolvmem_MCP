@@ -1,0 +1,158 @@
+[
+  {
+    "id": "q01-ozon-ziniao-close",
+    "expected_id": "exp-01m7sygn3qc56pqpw8gcqwvx9g",
+    "is_ozon": true,
+    "query": "紫鸟浏览器用完Ozon店铺后台或者邮箱接码店铺怎么收尾才不会影响别的店"
+  },
+  {
+    "id": "q02-ozon-cpc-kzt",
+    "expected_id": "exp-3d7a5f6c0e1e11bdb14d2173e9",
+    "is_ozon": true,
+    "query": "Ozon推广费按哪类活动统计、坚戈货币汇率怎么折算、没拉到数的活动填零还是留空"
+  },
+  {
+    "id": "q03-ozon-stocks-api",
+    "expected_id": "exp-42cdc763bd71446540b760c8b4",
+    "is_ozon": true,
+    "query": "Ozon平台仓查剩余库存哪些能走官方接口、哪些计费和FBS退货必须保留在网页端看"
+  },
+  {
+    "id": "q04-ozon-cpo-split",
+    "expected_id": "exp-63ab07810c9dd656b5d55ffb86",
+    "is_ozon": true,
+    "query": "核对Ozon按成交付费广告费总额差异很大的时候明细表应该怎么拆开归因对账"
+  },
+  {
+    "id": "q05-ozon-ship-dedup",
+    "expected_id": "exp-6f55769bda3fef80af129d7413",
+    "is_ozon": true,
+    "query": "Ozon日常发货汇总统计用哪个交接时间分天、订单数量和包裹件数各自用什么字段去重"
+  },
+  {
+    "id": "q06-ozon-timezone-cost",
+    "expected_id": "exp-97c366408885b444d8749bb56c",
+    "is_ozon": true,
+    "query": "Ozon和XINYUE店计算发货毛利时当地时间加几个小时划日、缺少物流费和取消订单怎么处理"
+  },
+  {
+    "id": "q07-ozon-daily-profit-sync",
+    "expected_id": "exp-a3a842ce92cab8abe8dad344ea",
+    "is_ozon": true,
+    "query": "Ozon每天毛利表写入飞书时广告花销按什么维度分摊、收单和出入库操作费从哪套计算"
+  },
+  {
+    "id": "q08-ozon-seller-vs-perf-api",
+    "expected_id": "exp-a90437a83ac03864793aad0eae",
+    "is_ozon": true,
+    "query": "调Ozon推广后台费用报表能不能直接用Seller接口的密钥、与财务账单推广扣费怎样避免重复扣除"
+  },
+  {
+    "id": "q09-ozon-fbo-month-end",
+    "expected_id": "exp-ad039cbff4a916950438a7f0c9",
+    "is_ozon": true,
+    "query": "要导Ozon月底历史期末剩余库存在俄文后台哪张收发存菜单取数、实时库存能否改名顶替历史"
+  },
+  {
+    "id": "q10-ozon-fbp-endpoint",
+    "expected_id": "exp-d8ae58339de32826312dc73f67",
+    "is_ozon": true,
+    "query": "Ozon XY店铺FBP模式下订单抓回来数量缺很多该换哪个专门接口、旧已创建时间对应哪个字段"
+  },
+  {
+    "id": "q11-ozon-deprecated-api",
+    "expected_id": "exp-ecb91ae85598c96f15054241d4",
+    "is_ozon": true,
+    "query": "对接Ozon卖家后台接口时FBS货件列表、价格库存total字段和旧财务接口分别换成哪个新版本"
+  },
+  {
+    "id": "q12-pingpong-balance",
+    "expected_id": "exp-22744f192b6123feab8265a65a",
+    "is_ozon": true,
+    "query": "PingPong收款账户资金日报发现流水跟历史余额对不上如何单跑对账补漏回款"
+  },
+  {
+    "id": "q13-feishu-platform-col",
+    "expected_id": "exp-24f5db72253c57e81c25bab404",
+    "is_ozon": true,
+    "query": "飞书同步表补填所属平台字段时遇到没填店铺和MSKU的空白记录能不能顺延推算"
+  },
+  {
+    "id": "q14-multi-platform-excel",
+    "expected_id": "exp-34e41e4070f3c1d353d6710d12",
+    "is_ozon": true,
+    "query": "多平台库存在Excel里合完发现原始下载行数跟最终汇总数量不一致怎么按照MSKU去重核账"
+  },
+  {
+    "id": "q15-shared-wms-count",
+    "expected_id": "exp-43086c82b14d75e72500c5c242",
+    "is_ozon": true,
+    "query": "共用同一套第三方WMS仓库的多个跨境平台合并总库存时怎么划分统计维度防止重复算"
+  },
+  {
+    "id": "q16-seven-source-inventory",
+    "expected_id": "exp-6cad746dff217a762af62d6675",
+    "is_ozon": true,
+    "query": "美客多亚马逊WB和D1等七个地方抓来的库存传飞书前取哪一列、怎么按MSKU守恒核对"
+  },
+  {
+    "id": "q17-wb-moscow-ship",
+    "expected_id": "exp-b0891efd822aeb3dea50ff4775",
+    "is_ozon": true,
+    "query": "WB每天发货销量按莫斯科时间取漏斗下单还是实际交运量、多条售价和拒收怎么记"
+  },
+  {
+    "id": "q18-wb-ozon-warehouse-double",
+    "expected_id": "exp-b52764d3f3a1bd1d91db510e67",
+    "is_ozon": true,
+    "query": "导WB和Ozon双平台库存表怎样把真实分仓跟总在库汇总项隔开、没返回值标成零还是未知"
+  },
+  {
+    "id": "q19-ru-storage-double-fee",
+    "expected_id": "exp-e410006bb823206c71cc9f57bc",
+    "is_ozon": true,
+    "query": "俄区每日成本表既然取了当天NAS物流单价，还能不能再叠加月度分摊仓储费"
+  },
+  {
+    "id": "q20-ru-feishu-mentions",
+    "expected_id": "manual-648a14325e0946f1a7dfc40fdcccd51e",
+    "is_ozon": true,
+    "query": "俄罗斯路线遇到物流出错或者采购问题发群通知提醒时应该分别at哪个负责人"
+  },
+  {
+    "id": "q21-fk-product-id-trap",
+    "expected_id": "exp-21baed0da122028a8221406ae2",
+    "is_ozon": true,
+    "query": "重建六平台库存数据库关系表时哪些长得很像主键的id容易连错外键、对不上的映射咋办"
+  },
+  {
+    "id": "q22-jimy-serial-queue",
+    "expected_id": "exp-4496d521155875974bc8594212",
+    "is_ozon": true,
+    "query": "把美客多WB和三方仓抓数整到一个调度器后同一套客户端环境怎么排先后和离线复核"
+  },
+  {
+    "id": "q23-wb-excel-a1-range",
+    "expected_id": "exp-bce72df394ed991a16f5ba6cf8",
+    "is_ozon": true,
+    "query": "读取WB导出来的表格少了很多行并且接口查不到库存时要不要当成零库存"
+  },
+  {
+    "id": "q24-chrome-noderepl-reset",
+    "expected_id": "exp-01m7wqfvvy74gseqk417ff2dw5",
+    "is_ozon": false,
+    "query": "mac下用Codex扩展控制Chrome建新标签报错fetch request failed连接断开怎么恢复句柄"
+  },
+  {
+    "id": "q25-lingxing-account",
+    "expected_id": "manual-5a81bb8e817349619f992b2abe3999b8",
+    "is_ozon": false,
+    "query": "打开领星ERP网页拉数据发现少了店铺是哪个企业账号登错了"
+  },
+  {
+    "id": "q26-ime-enter-composition",
+    "expected_id": "manual-0317891ddca043a48359233678bfcee9",
+    "is_ozon": false,
+    "query": "中文输入法还在拼音选词敲回车的时候输入框直接就把搜索提交出去了怎么处理"
+  }
+]

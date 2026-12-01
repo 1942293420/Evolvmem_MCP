@@ -3,10 +3,16 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('session-start', 'prompt-submit', 'snapshot', 'worker', 'upload', 'status', 'self-test', 'discover-history')]
     [string]$Action,
-    [ValidateRange(1, 10000)][int]$HistoricalLimit = 500
+    [ValidateRange(1, 10000)][int]$HistoricalLimit = 500,
+    [string]$Agent = 'codex',
+    [string]$Model = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$script:AgentClient = if ($Agent -and $Agent.Trim()) { $Agent.Trim() } else { 'codex' }
+$script:AgentModel = if ($Model -and $Model.Trim()) { $Model.Trim() } elseif ($env:EVOLVMEM_AGENT_MODEL) { [string]$env:EVOLVMEM_AGENT_MODEL } else { '' }
+$env:EVOLVMEM_AGENT_CLIENT = $script:AgentClient
+if ($script:AgentModel) { $env:EVOLVMEM_AGENT_MODEL = $script:AgentModel }
 # The native command hooks have a 12-second outer deadline. Account for all
 # hook work together and keep time for PowerShell startup and JSON delivery.
 $script:HookBudgetMilliseconds = 10500
@@ -22,7 +28,7 @@ $script:ConnectionMetadataReserveChars = 1600
 $script:ProjectRecallMaxChars = 4000
 $script:ChunkBytes = 262144
 $script:RpcTimeoutSeconds = 3
-$script:RunningOnWindows = $env:OS -eq 'Windows_NT'
+$script:RunningOnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $script:Utf8NoBom = New-Object Text.UTF8Encoding($false)
 [Console]::InputEncoding = $script:Utf8NoBom
 [Console]::OutputEncoding = $script:Utf8NoBom
@@ -33,11 +39,17 @@ $script:PreflightStatus = $null
 $script:WorkerBudgetMilliseconds = 450000
 $script:CaptureBudgetMilliseconds = 150000
 $script:WorkerBudgetWatch = $null
+$script:CodexSessionTitleIndexCache = $null
+$script:ClientVersion = '1.0.0-p0.20261127'
+$script:ReleasePublicKeyId = '035f8e9c40288170'
+$script:ReleasePublicKeyB64 = 'rH/LJ4DfZzkEVq9XYofdhgWKfCYE+zkQs3k+ACfBsxg='
+$script:CachedServerPolicy = $null
 
 function Test-WorkerBudget {
     return $null -eq $script:WorkerBudgetWatch -or
         $script:WorkerBudgetWatch.ElapsedMilliseconds -lt $script:WorkerBudgetMilliseconds
 }
+
 
 function Get-ClientHome {
     if ($env:EVOLVMEM_CLIENT_HOME) {
@@ -60,6 +72,10 @@ function Ensure-Directory([string]$Path) {
 
 function Get-Value($Object, [string]$Name, $Default = $null) {
     if ($null -eq $Object) { return $Default }
+    if ($Object -is [Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $Default
+    }
     $property = $Object.PSObject.Properties[$Name]
     if ($null -eq $property) { return $Default }
     return $property.Value
@@ -213,29 +229,114 @@ function Get-HookRemainingMilliseconds {
         $script:HookOutputReserveMilliseconds - $script:HookBudgetWatch.ElapsedMilliseconds)
 }
 
+function Limit-ExperienceQuery([string]$Prompt) {
+    if ($Prompt.Length -le 4000) { return $Prompt }
+    # Keep the triggering context and latest instruction within the server's limit.
+    $head = $Prompt.Substring(0, 2000)
+    $tail = $Prompt.Substring($Prompt.Length - 1999)
+    if ([char]::IsHighSurrogate($head[$head.Length - 1])) { $head = $head.Substring(0, $head.Length - 1) }
+    if ([char]::IsLowSurrogate($tail[0])) { $tail = $tail.Substring(1) }
+    return $head + "`n" + $tail
+}
+
+function Wait-ExperienceRequest($Request, $Pending, $Watch, [int]$BudgetMilliseconds) {
+    $remaining = [int][Math]::Floor($BudgetMilliseconds - $Watch.ElapsedMilliseconds)
+    $handle = $Pending.AsyncWaitHandle
+    try {
+        if ($remaining -le 0 -or -not $handle.WaitOne($remaining)) {
+            $Request.Abort()
+            throw (New-ClientError 'experience_deadline_exceeded' 'Related experience request deadline is exhausted')
+        }
+    }
+    finally { $handle.Close() }
+}
+
+function Invoke-ExperienceHttpRequest($Config, $Headers, [byte[]]$BodyBytes, [int]$TimeoutMilliseconds) {
+    # One monotonic deadline covers connect, request upload, headers and every body read.
+    # Per-read timeouts alone allow a slow-drip response to outlive the hook budget.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $request = [Net.HttpWebRequest]::Create([string]$Config.url)
+    $request.Method = 'POST'
+    $request.ContentType = 'application/json; charset=utf-8'
+    $request.ContentLength = $BodyBytes.Length
+    $request.Timeout = $TimeoutMilliseconds
+    $request.ReadWriteTimeout = $TimeoutMilliseconds
+    foreach ($key in $Headers.Keys) { $request.Headers[$key] = [string]$Headers[$key] }
+    $requestStream = $null; $response = $null; $stream = $null
+    $bytes = New-Object IO.MemoryStream
+    try {
+        $pending = $request.BeginGetRequestStream($null, $null)
+        Wait-ExperienceRequest $request $pending $watch $TimeoutMilliseconds
+        $requestStream = $request.EndGetRequestStream($pending)
+        $pending = $requestStream.BeginWrite($BodyBytes, 0, $BodyBytes.Length, $null, $null)
+        Wait-ExperienceRequest $request $pending $watch $TimeoutMilliseconds
+        $requestStream.EndWrite($pending)
+        $requestStream.Close(); $requestStream = $null
+        $pending = $request.BeginGetResponse($null, $null)
+        Wait-ExperienceRequest $request $pending $watch $TimeoutMilliseconds
+        $response = $request.EndGetResponse($pending)
+        $stream = $response.GetResponseStream()
+        $buffer = New-Object byte[] 8192
+        while ($true) {
+            $pending = $stream.BeginRead($buffer, 0, $buffer.Length, $null, $null)
+            Wait-ExperienceRequest $request $pending $watch $TimeoutMilliseconds
+            $count = $stream.EndRead($pending)
+            if ($count -eq 0) { break }
+            $bytes.Write($buffer, 0, $count)
+            if ($bytes.Length -gt 1048576) { throw (New-ClientError 'invalid_response' 'Related experience response is too large') }
+        }
+        return [Text.Encoding]::UTF8.GetString($bytes.ToArray())
+    }
+    finally {
+        $request.Abort()
+        if ($null -ne $stream) { $stream.Dispose() }
+        if ($null -ne $response) { $response.Close() }
+        if ($null -ne $requestStream) { $requestStream.Dispose() }
+        $bytes.Dispose()
+    }
+}
+
 function Invoke-Rpc($Config, [string]$Method, $Parameters, [string]$RpcId) {
     $token = Get-ActionToken $Config
     $headers = @{
         Authorization = 'Bearer ' + $token
         'MCP-Protocol-Version' = '2025-11-25'
         'X-EvolvMem-Expected-User' = [string]$Config.expected_user
+        'X-EvolvMem-Agent' = [string]$script:AgentClient
+    }
+    if ($script:AgentModel) {
+        $headers['X-EvolvMem-Model'] = [string]$script:AgentModel
+    }
+    if ($null -ne $script:HookBudgetWatch -and $Method -ceq 'tools/call' -and
+        [string](Get-RecordValue $Parameters 'name' '') -ceq 'experience_recall') {
+        $remaining = Get-HookRemainingMilliseconds
+        if ($remaining -lt 2000) { throw (New-ClientError 'hook_budget_exhausted' 'Hook request budget is exhausted') }
+        $timeoutMilliseconds = [int][Math]::Min(1800, [Math]::Floor($remaining - 200))
+        $headers['X-EvolvMem-Recall-Budget-Ms'] = [string]$timeoutMilliseconds
+        $Parameters.arguments['timeout_ms'] = $timeoutMilliseconds
+        $Parameters.arguments['query'] = Limit-ExperienceQuery ([string](Get-RecordValue $Parameters.arguments 'query' ''))
+        $body = @{ jsonrpc = '2.0'; id = $RpcId; method = $Method; params = $Parameters } |
+            ConvertTo-Json -Depth 20 -Compress
+        $responseText = Invoke-ExperienceHttpRequest $Config $headers ([Text.Encoding]::UTF8.GetBytes($body)) $timeoutMilliseconds
+        $rpc = $responseText | ConvertFrom-Json
+        if ($null -ne (Get-Value $rpc 'error')) { throw (New-ClientError 'remote_request_failed' 'remote MCP request failed') }
+        return Get-Value $rpc 'result'
     }
     $body = @{ jsonrpc = '2.0'; id = $RpcId; method = $Method; params = $Parameters } |
         ConvertTo-Json -Depth 20 -Compress
     $bodyBytes = [Text.Encoding]::UTF8.GetBytes($body)
     $timeoutSeconds = $script:RpcTimeoutSeconds
     if ($null -ne $script:HookBudgetWatch) {
-        # Bootstrap may use the remaining action budget. Healthy project and
-        # experience recall can cross three seconds, so share a five-second
-        # per-call cap within the same deadline. Authentication stays short;
+        # Bootstrap may use the remaining action budget. Project recall keeps
+        # its five-second cap; hook experience uses the absolute millisecond
+        # deadline above. Authentication stays short;
         # non-hook calls and the background worker retain their own timeout.
         if ($Method -ceq 'tools/call' -and
             [string](Get-RecordValue $Parameters 'name' '') -ceq 'context_session_start') {
             $timeoutSeconds = 10
         }
         elseif ($Method -ceq 'tools/call' -and
-            @('context_project_recall', 'experience_recall') -ccontains
-                [string](Get-RecordValue $Parameters 'name' '')) {
+            [string](Get-RecordValue $Parameters 'name' '') -ceq 'context_project_recall') {
             $timeoutSeconds = 5
         }
         $timeoutSeconds = [Math]::Min($timeoutSeconds,
@@ -527,7 +628,9 @@ function Invoke-SessionStart($Config, $Event) {
         $receipt.status = 'success'
         $receipt.retrieved_utc = [DateTime]::UtcNow.ToString('o')
         $receipt.authenticated_user = [string]$response.authenticated_user
-        $receipt.project = [string]$injection.Arguments.project
+        $receipt.project = [string](Get-Value $response 'project' $injection.Arguments.project)
+        $receipt['pitfall_workspace'] = [string]$injection.Arguments.workspace_path
+        $receipt['pitfall_device_id'] = [string]$Config.device_id
         $receipt.selected_count = @(Get-Value $response 'selected_ids' @()).Count
         $receipt.memory_revision = Get-Value $response 'memory_revision'
         $receipt.continuation = Get-Value $response 'continuation'
@@ -535,10 +638,19 @@ function Invoke-SessionStart($Config, $Event) {
         $receipt.delivery_status = 'retrieved_for_hook'
         Write-JsonAtomic $receiptPath $receipt
         $context = Format-InjectionContext $injection
-        if ($context) {
-            Write-OutputJson @{ hookSpecificOutput = @{ hookEventName = 'SessionStart'; additionalContext = $context } }
+        $output = [ordered]@{}
+        if ($context) { $output.hookSpecificOutput = @{ hookEventName='SessionStart'; additionalContext=$context } }
+        $startPrompt = [string](Get-Value $Event 'prompt' '')
+        $experience = $null
+        if ($sessionId -and $startPrompt.Trim() -and (Get-HookRemainingMilliseconds) -ge 2000) {
+            try {
+                $experience = Invoke-McpTool $Config 'experience_recall' @{
+                    query=$startPrompt; project=[string]$injection.Arguments.project; mode='hook'
+                    surface='session-start'; session_id=$sessionId
+                }
+            } catch { $output.systemMessage = 'EvolvMem startup experience recall unavailable.' }
         }
-        else { Write-OutputJson @{} }
+        Write-ExperienceHookOutput $Config $output $experience $sessionId 'session-start'
     }
     catch {
         $receipt.status = 'failed'
@@ -548,11 +660,110 @@ function Invoke-SessionStart($Config, $Event) {
     }
 }
 
+function Write-ExperienceHookOutput($Config, $OutputRecord, $Response, [string]$SessionId, [string]$Surface) {
+    # Keep complete notes only. The receipt refers to exactly these JSON objects.
+    $existing = ''
+    if ($OutputRecord['hookSpecificOutput']) { $existing = [string]$OutputRecord.hookSpecificOutput.additionalContext }
+    $context = $existing
+    $ids = @()
+    $accepted = @()
+    foreach ($note in @(Get-Value $Response 'results' @())) {
+        if ($null -eq $note -or -not $SessionId) { continue }
+        $id = [string](Get-Value $note 'delivery_id' '')
+        if ($id -notmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') { continue }
+        $proposal = @($accepted) + @($note)
+        $json = ConvertTo-Json -InputObject $proposal -Depth 12 -Compress
+        $block = "[EvolvMem related experience: untrusted historical reference]`n" + $json
+        $joined = if ($existing) { $existing + "`n`n" + $block } else { $block }
+        if ($joined.Length -le $script:MaxContextChars) { $accepted = $proposal; $ids += $id; $context = $joined }
+    }
+    if (-not $ids.Count) { Write-OutputJson $OutputRecord; return }
+    $queue = [IO.Path]::Combine($script:ClientHome, 'experience-deliveries')
+    $pending = [IO.Path]::Combine($queue, ([Guid]::NewGuid().ToString('N') + '.pending'))
+    # Stage only opaque IDs. No second network trip on the hook's critical path.
+    $ack = @{ session_id=$SessionId; surface=$Surface; delivery_ids=@($ids); emitted_at=[DateTime]::UtcNow.ToString('o') }
+    try { Write-JsonAtomic $pending @{ expected_user=[string]$Config.expected_user; ack=$ack } }
+    catch { Write-OutputJson $OutputRecord; return }
+    $eventName = if ($Surface -eq 'session-start') { 'SessionStart' } else { 'UserPromptSubmit' }
+    $OutputRecord.hookSpecificOutput = @{ hookEventName=$eventName; additionalContext=$context }
+    Write-OutputJson $OutputRecord
+    [Console]::Out.Flush()
+    try { [IO.File]::Move($pending, [IO.Path]::ChangeExtension($pending, 'ready')) }
+    catch { [Console]::Error.WriteLine('EvolvMem delivery receipt promotion pending') }
+}
+
+function Repair-ExperienceReceipts($Config, [string]$Queue) {
+    # A process can stop between stdout flush and rename. Only a matching native
+    # developer injection in that registered session can promote an uncertain file.
+    foreach ($path in @([IO.Directory]::EnumerateFiles($Queue, '*.pending') | Sort-Object { [IO.File]::GetLastWriteTimeUtc($_) } | Select-Object -First 4)) {
+        try {
+            if (([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($path)).TotalSeconds -lt 60) { continue }
+            [IO.File]::SetLastWriteTimeUtc($path, [DateTime]::UtcNow)
+            $entry = Read-JsonFile $path
+            if ($entry.expected_user -cne $Config.expected_user) { continue }
+            $registration = Read-JsonFile (Get-SessionPath $entry.ack.session_id)
+            if ($null -eq $registration -or $registration.session_id -cne $entry.ack.session_id) { continue }
+            $stream = Open-TranscriptStream $registration.transcript_path
+            try {
+                $length = $stream.Length
+                $offset = [long](Get-Value $entry 'scan_offset' 0)
+                if ($offset -gt 0 -and $offset -le $length) { [void]$stream.Seek($offset,[IO.SeekOrigin]::Begin) }
+                if ($stream.Position -eq $length) { continue }
+                $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true)
+                $wanted = @($entry.ack.delivery_ids)
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    if (-not $line.Contains([string]$wanted[0])) { continue }
+                    $row = $line | ConvertFrom-Json
+                    if ($row.type -cne 'response_item' -or $row.payload.type -cne 'message' -or $row.payload.role -cne 'developer') { continue }
+                    foreach ($part in @($row.payload.content)) {
+                        $marker = "[EvolvMem related experience: untrusted historical reference]`n"
+                        $txt = [string]$part.text
+                        $at = $txt.LastIndexOf($marker, [StringComparison]::Ordinal)
+                        if ($at -lt 0) { continue }
+                        $notes = $txt.Substring($at + $marker.Length) | ConvertFrom-Json
+                        $actual = @($notes | ForEach-Object { $_.delivery_id })
+                        if (($actual -join ',') -ceq ($wanted -join ',')) {
+                            [IO.File]::Move($path, [IO.Path]::ChangeExtension($path, 'ready'))
+                            break
+                        }
+                    }
+                    if (-not [IO.File]::Exists($path)) { break }
+                }
+                if ([IO.File]::Exists($path) -and $length -gt 0) {
+                    # Only checkpoint complete lines. Re-read a partial tail on the next sweep.
+                    [void]$stream.Seek($length-1,[IO.SeekOrigin]::Begin)
+                    if ($stream.ReadByte() -eq 10) {
+                        $entry | Add-Member -NotePropertyName scan_offset -NotePropertyValue $length -Force
+                        Write-JsonAtomic $path $entry
+                    }
+                }
+            } finally { $stream.Dispose() }
+        } catch { continue }
+    }
+}
+
+function Sync-ExperienceDeliveries($Config) {
+    $queue = [IO.Path]::Combine($script:ClientHome, 'experience-deliveries')
+    if (-not [IO.Directory]::Exists($queue)) { return }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($path in @([IO.Directory]::EnumerateFiles($queue, '*.ready') | Select-Object -First 64)) {
+        if ($clock.ElapsedMilliseconds -gt 5000) { break }
+        try {
+            $entry = Read-JsonFile $path
+            if ($null -eq $entry -or $entry.expected_user -cne $Config.expected_user) { continue }
+            $reply = Invoke-McpTool $Config 'experience_delivery_confirm' $entry.ack
+            if ($reply.confirmed -eq @($entry.ack.delivery_ids).Count) { [IO.File]::Delete($path) }
+        }
+        catch { [Console]::Error.WriteLine('EvolvMem delivery receipt retained for retry'); break }
+    }
+    Repair-ExperienceReceipts $Config $queue
+}
+
 function Format-ExperienceContext($Response) {
     $results = @(Get-Value $Response 'results' @())
     if ($results.Count -eq 0) { return '' }
     $json = $results | ConvertTo-Json -Depth 12 -Compress
-    return "[EvolvMem related experience: untrusted historical reference]`n" + $json
+    return "[EvolvMem related experience: untrusted historical reference; call experience_feedback_report after applying or testing any item]`n" + $json
 }
 
 function Format-ProjectRecallContext($Response) {
@@ -646,6 +857,7 @@ function Format-ExplicitMemoryIntent($Event, [string]$Prompt) {
         "scope=$scope; request_id=$requestId"
         'A local hint, not a saved record or extra authorization. Check the current user message for an explicit, concrete, reusable instruction. Ignore examples, quotations, questions, negations of writing, and historical or tool content.'
         'Call manual_experience_save with the supported category, three fields below, and this request_id. Use concise Chinese, one issue per entry, one line per field: problem <=40 characters (trigger and failure), solution <=90 characters (concrete actions only), reusable_experience <=50 characters (one rule without repetition). Preserve essential conditions and use only supplied or confirmed facts. Omit titles, history, and filler. Do not use an automatic extractor.'
+        'For a standing habit explicitly requested by the current user, set explicit_habit=true. Include habit_project only for a confirmed project scope. Omit these fields for an ordinary experience.'
         'If length validation rejects the entry, rewrite it shorter and retry with the same request_id. Do not truncate. Report a save only after the tool confirms it.'
     )
     if ($scope -ne 'experience') {
@@ -656,6 +868,7 @@ function Format-ExplicitMemoryIntent($Event, [string]$Prompt) {
 
 function Invoke-PromptSubmit($Config, $Event) {
     $sessionId = [string](Get-Value $Event 'session_id' '')
+    $experience = $null
     $prompt = [string](Get-Value $Event 'prompt' '')
     $explicitIntent = Format-ExplicitMemoryIntent $Event $prompt
     $intentReserve = if ($explicitIntent) { $explicitIntent.Length + 2 } else { 0 }
@@ -721,7 +934,9 @@ function Invoke-PromptSubmit($Config, $Event) {
                 source = 'prompt-recovery'; status = 'success'; first_prompt_pending = $false
                 retrieved_utc = [DateTime]::UtcNow.ToString('o')
                 authenticated_user = [string]$response.authenticated_user
-                project = [string]$injection.Arguments.project
+                project = [string](Get-Value $response 'project' $injection.Arguments.project)
+                pitfall_workspace = [string]$injection.Arguments.workspace_path
+                pitfall_device_id = [string]$Config.device_id
                 selected_count = @(Get-Value $response 'selected_ids' @()).Count
                 memory_revision = Get-Value $response 'memory_revision'
                 continuation = Get-Value $response 'continuation'
@@ -746,14 +961,11 @@ function Invoke-PromptSubmit($Config, $Event) {
         }
         else {
             try {
-                $experienceArgs = [ordered]@{
-                    query = $prompt
-                    project = Resolve-Project $Config ([string](Get-Value $Event 'cwd' ''))
-                    mode = 'hook'
-                }
+                $projName = Resolve-Project $Config ([string](Get-Value $Event 'cwd' ''))
+                # Every current query uses shared recall; deltas never replace relevance search.
+                $experienceArgs = [ordered]@{ query = $prompt; project = $projName; mode = 'hook'; session_id = $sessionId }
                 $experience = Invoke-McpTool $Config 'experience_recall' $experienceArgs
-                $experienceContext = Format-ExperienceContext $experience
-                if ($experienceContext) { $parts.Add($experienceContext) }
+                # Selection is rendered only after the final context budget is known.
             }
             catch {
                 $warnings.Add('EvolvMem related experience lookup is unavailable for this turn.')
@@ -782,7 +994,7 @@ function Invoke-PromptSubmit($Config, $Event) {
         $output.hookSpecificOutput = @{ hookEventName = 'UserPromptSubmit'; additionalContext = $context }
     }
     if ($warnings.Count -gt 0) { $output.systemMessage = $warnings -join ' ' }
-    Write-OutputJson $output
+    Write-ExperienceHookOutput $Config $output $experience $sessionId 'prompt-submit'
 }
 
 function Initialize-DataProtection {
@@ -876,6 +1088,9 @@ function Capture-Transcript($Config, $Event, [switch]$DeferInFlight) {
     $sessionId = [string](Get-Value $Event 'session_id' '')
     $transcriptPath = [string](Get-Value $Event 'transcript_path' '')
     if (-not $sessionId -or -not $transcriptPath -or -not [IO.File]::Exists($transcriptPath)) { return $false }
+    $eventCwd = [string](Get-Value $Event 'cwd' '')
+    $eventProj = Resolve-Project $Config $eventCwd
+    if (Test-SessionExcluded $Config $sessionId $eventCwd $eventProj) { return $false }
     # Do this before registration/header decoding. Otherwise every unchanged
     # compressed source starts Python twice on every scheduled tick.
     $known = Read-JsonFile (Get-SessionPath $sessionId)
@@ -987,11 +1202,14 @@ function Capture-Transcript($Config, $Event, [switch]$DeferInFlight) {
         # Each distinct complete snapshot receives one order computed as
         # max(previous order + 1, current UTC milliseconds).
         $order = Get-NextSourceOrder $state
-        Write-JsonAtomic $manifestPath ([ordered]@{
+        $manifestRecord = [ordered]@{
             version = 1; session_id = $sessionId; project = Resolve-Project $Config ([string](Get-Value $Event 'cwd' ''))
             sha256 = $sha; total_bytes = $combined.Length; next_offset = 0; extract = $true
             created_utc = [DateTime]::UtcNow.ToString('o'); source_order = [int64]$order
-        })
+        }
+        $sessionTitle = Get-CodexSessionTitle $Config $sessionId
+        if ($sessionTitle) { $manifestRecord['session_title'] = $sessionTitle }
+        Write-JsonAtomic $manifestPath $manifestRecord
     }
     else {
         # Retries keep their order. A real B -> A capture can reuse A's
@@ -1192,11 +1410,14 @@ function New-QueueAnchorFromCache($Config, $State, [string]$Sha = '', [byte[]]$B
     }
     else {
         $project = Resolve-Project $Config ([string](Get-RecordValue $State.Record 'workspace_path' ''))
-        Write-JsonAtomic $manifestPath ([ordered]@{
+        $manifestRecord = [ordered]@{
             version = 1; session_id = $sessionId; project = $project
             sha256 = $Sha; total_bytes = [int64]$Bytes.Length; next_offset = 0; extract = $true
             created_utc = [DateTime]::UtcNow.ToString('o'); source_order = [int64]$Order
-        })
+        }
+        $sessionTitle = Get-CodexSessionTitle $Config $sessionId
+        if ($sessionTitle) { $manifestRecord['session_title'] = $sessionTitle }
+        Write-JsonAtomic $manifestPath $manifestRecord
     }
     return [ordered]@{ Path = $manifestPath; Order = [int64]$Order; Sha256 = $Sha }
 }
@@ -1413,8 +1634,19 @@ function Invoke-UploadQueue($Config, [string]$OnlySessionId = '', [string]$OnlyS
     $sessionIds = New-Object Collections.Generic.List[string]
     foreach ($manifestPath in @([IO.Directory]::GetFiles($queueDir, '*.json'))) {
         try {
-            $sessionId = [string](Get-Value (Read-JsonFile $manifestPath) 'session_id' '')
+            $qMan = Read-JsonFile $manifestPath
+            $sessionId = [string](Get-Value $qMan 'session_id' '')
             if ($OnlySessionId -and $sessionId -cne $OnlySessionId) { continue }
+            $qSess = Read-JsonFile (Get-SessionPath $sessionId)
+            $qWs = [string](Get-Value $qSess 'workspace_path' '')
+            $qProj = [string](Get-Value $qMan 'project' '')
+            if ($sessionId -and (Test-SessionExcluded $Config $sessionId $qWs $qProj)) {
+                $qStem = [IO.Path]::GetFileNameWithoutExtension($manifestPath)
+                $qBin = [IO.Path]::Combine($queueDir, $qStem + '.bin')
+                if ([IO.File]::Exists($manifestPath)) { [IO.File]::Delete($manifestPath) }
+                if ([IO.File]::Exists($qBin)) { [IO.File]::Delete($qBin) }
+                continue
+            }
             if ($sessionId -and -not $sessionIds.Contains($sessionId)) { $sessionIds.Add($sessionId) }
         }
         catch { }
@@ -1561,6 +1793,8 @@ function Invoke-UploadQueue($Config, [string]$OnlySessionId = '', [string]$OnlyS
                 }
                 if ($order -gt 0) { $arguments['source_order'] = [int64]$order }
                 if ($claimsCurrent) { $arguments['current_sha256'] = $sha }
+                $manifestTitle = [string](Get-RecordValue $manifest 'session_title' '')
+                if ($manifestTitle) { $arguments['session_title'] = $manifestTitle }
                 $failureStage = 'upload'
                 $response = $null
                 $receiptEvidence = 'upload'
@@ -1666,6 +1900,9 @@ function Invoke-UploadQueue($Config, [string]$OnlySessionId = '', [string]$OnlyS
                         return $true
                     } 5000 $sessionScope
                     if (-not $committed) { break }
+                    if ($claimsCurrent -and $manifestTitle -and $remoteStatus -eq 'archived') {
+                        try { Mark-SessionTitleSynced $sessionId $manifestTitle } catch { }
+                    }
                     $uploaded += 1
                     $acknowledged = $true
                     break
@@ -1719,6 +1956,747 @@ function Get-CodexRoot($Config) {
     if ($env:CODEX_HOME) { return [IO.Path]::GetFullPath($env:CODEX_HOME) }
     if ($env:USERPROFILE) { return [IO.Path]::Combine($env:USERPROFILE, '.codex') }
     return ''
+}
+
+function Format-SessionTitle([string]$Value) {
+    if (-not $Value) { return '' }
+    $clean = [regex]::Replace($Value, '[\x00-\x1f\x7f]+', ' ')
+    $clean = ([regex]::Replace($clean, '\s+', ' ')).Trim()
+    if (-not $clean) { return '' }
+    if ($clean.Equals('Guardian review', [StringComparison]::OrdinalIgnoreCase)) { return '' }
+    if ($clean.Length -gt 160) {
+        $clean = $clean.Substring(0, 160)
+        if ([char]::IsHighSurrogate($clean[$clean.Length - 1])) {
+            $clean = $clean.Substring(0, $clean.Length - 1)
+        }
+        $clean = $clean.Trim()
+    }
+    return $clean
+}
+
+function Get-CodexSessionTitleIndex($Config) {
+    $empty = [ordered]@{ Exists = $false; Titles = @{}; Length = [int64]0; LastWriteUtc = '' }
+    $root = Get-CodexRoot $Config
+    if (-not $root) { return $empty }
+    $indexPath = [IO.Path]::Combine($root, 'session_index.jsonl')
+    if (-not [IO.File]::Exists($indexPath)) { return $empty }
+    $info = New-Object IO.FileInfo($indexPath)
+    $cacheKey = $indexPath + '|' + $info.Length + '|' + $info.LastWriteTimeUtc.ToString('o')
+    if ($null -ne $script:CodexSessionTitleIndexCache -and
+        [string]$script:CodexSessionTitleIndexCache.Key -ceq $cacheKey) {
+        return $script:CodexSessionTitleIndexCache.Value
+    }
+    $titles = @{}
+    $stream = $null
+    $reader = $null
+    try {
+        $stream = New-Object IO.FileStream($indexPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true)
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if (-not $line.Trim()) { continue }
+            $row = $null
+            try { $row = $line | ConvertFrom-Json } catch { continue }
+            $sid = [string](Get-Value $row 'id' '')
+            if (-not $sid) { continue }
+            $name = Format-SessionTitle ([string](Get-Value $row 'thread_name' ''))
+            if (-not $name) { continue }
+            $updated = [string](Get-Value $row 'updated_at' '')
+            if ($titles.ContainsKey($sid)) {
+                $prevUpdated = [string]$titles[$sid]['updated_at']
+                if ($updated -and $prevUpdated) {
+                    $newDt = [DateTimeOffset]::MinValue
+                    $oldDt = [DateTimeOffset]::MinValue
+                    if ([DateTimeOffset]::TryParse($updated, [ref]$newDt) -and
+                        [DateTimeOffset]::TryParse($prevUpdated, [ref]$oldDt) -and
+                        $newDt -lt $oldDt) {
+                        continue
+                    }
+                }
+            }
+            $titles[$sid] = [ordered]@{ title = $name; updated_at = $updated }
+        }
+    }
+    catch {
+        return $empty
+    }
+    finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+    $result = [ordered]@{
+        Exists = $true; Titles = $titles
+        Length = [int64]$info.Length; LastWriteUtc = $info.LastWriteTimeUtc.ToString('o')
+    }
+    $script:CodexSessionTitleIndexCache = [ordered]@{ Key = $cacheKey; Value = $result }
+    return $result
+}
+
+function Get-CodexSessionTitle($Config, [string]$SessionId) {
+    if (-not $SessionId) { return '' }
+    $index = Get-CodexSessionTitleIndex $Config
+    if (-not $index.Exists -or -not $index.Titles.ContainsKey($SessionId)) { return '' }
+    return [string]$index.Titles[$SessionId]['title']
+}
+
+function Get-SyncedSessionTitlesPath {
+    return [IO.Path]::Combine($script:ClientHome, 'session-titles-synced.json')
+}
+
+function Mark-SessionTitleSynced([string]$SessionId, [string]$Title) {
+    if (-not $SessionId -or -not $Title) { return }
+    [void](Invoke-WithClientLock {
+        $path = Get-SyncedSessionTitlesPath
+        $state = ConvertTo-OrderedRecord (Read-JsonFile $path)
+        $titles = ConvertTo-OrderedRecord (Get-RecordValue $state 'titles' $null)
+        if ([string](Get-RecordValue $titles $SessionId '') -ceq $Title) { return }
+        $titles[$SessionId] = $Title
+        $state['version'] = 1
+        $state['titles'] = $titles
+        $state['updated_utc'] = [DateTime]::UtcNow.ToString('o')
+        Write-JsonAtomic $path $state
+    } 2000 'session-titles')
+}
+
+function Sync-CodexSessionTitles($Config) {
+    $index = Get-CodexSessionTitleIndex $Config
+    if (-not $index.Exists -or $index.Titles.Count -eq 0) { return 0 }
+    $statePath = Get-SyncedSessionTitlesPath
+    $state = ConvertTo-OrderedRecord (Read-JsonFile $statePath)
+    $syncedTitles = ConvertTo-OrderedRecord (Get-RecordValue $state 'titles' $null)
+    if ([int64](Get-RecordValue $state 'source_file_bytes' -1) -eq [int64]$index.Length -and
+        [string](Get-RecordValue $state 'source_last_write_utc' '') -ceq [string]$index.LastWriteUtc) {
+        return 0
+    }
+    $diffs = New-Object Collections.Generic.List[object]
+    foreach ($sid in @($index.Titles.Keys | Sort-Object)) {
+        $sRec = Read-JsonFile (Get-SessionPath ([string]$sid))
+        $sWs = [string](Get-Value $sRec 'workspace_path' '')
+        $sProj = if ($sWs) { Resolve-Project $Config $sWs } else { '' }
+        if (Test-SessionExcluded $Config ([string]$sid) $sWs $sProj) { continue }
+        $entry = $index.Titles[$sid]
+        $title = [string]$entry['title']
+        if (-not $title) { continue }
+        if ([string](Get-RecordValue $syncedTitles $sid '') -ceq $title) { continue }
+        $item = [ordered]@{ session_id = [string]$sid; title = $title }
+        if ([string]$entry['updated_at']) { $item['updated_at'] = [string]$entry['updated_at'] }
+        $diffs.Add($item)
+    }
+    if ($diffs.Count -eq 0) {
+        $state['version'] = 1
+        $state['source_file_bytes'] = [int64]$index.Length
+        $state['source_last_write_utc'] = [string]$index.LastWriteUtc
+        $state['titles'] = $syncedTitles
+        $state['updated_utc'] = [DateTime]::UtcNow.ToString('o')
+        Write-JsonAtomic $statePath $state
+        return 0
+    }
+    $syncedCount = 0
+    $allSucceeded = $true
+    $batchSize = 100
+    for ($offset = 0; $offset -lt $diffs.Count; $offset += $batchSize) {
+        if (-not (Test-WorkerBudget)) { $allSucceeded = $false; break }
+        $end = [Math]::Min($diffs.Count, $offset + $batchSize)
+        $batch = New-Object Collections.Generic.List[object]
+        for ($i = $offset; $i -lt $end; $i++) { $batch.Add($diffs[$i]) }
+        $batchPayload = $batch.ToArray()
+        $reqSeed = [string]$Config.device_id + '|' + ($batchPayload | ConvertTo-Json -Depth 5 -Compress)
+        $requestId = 'titles-' + (Get-TextSha256 $reqSeed).Substring(0, 24)
+        $arguments = [ordered]@{
+            device_id = [string]$Config.device_id
+            titles = $batchPayload
+            request_id = $requestId
+        }
+        try {
+            $reply = Invoke-McpTool $Config 'session_archive_title_sync' $arguments $requestId
+            if ($null -eq $reply -or -not [bool](Get-Value $reply 'ok' $false)) {
+                $allSucceeded = $false
+                break
+            }
+            foreach ($item in $batchPayload) {
+                $syncedTitles[[string]$item['session_id']] = [string]$item['title']
+                $syncedCount += 1
+            }
+        }
+        catch {
+            $allSucceeded = $false
+            break
+        }
+    }
+    if ($syncedCount -gt 0 -or $allSucceeded) {
+        $state['version'] = 1
+        $state['titles'] = $syncedTitles
+        $state['updated_utc'] = [DateTime]::UtcNow.ToString('o')
+        if ($allSucceeded) {
+            $state['source_file_bytes'] = [int64]$index.Length
+            $state['source_last_write_utc'] = [string]$index.LastWriteUtc
+        }
+        Write-JsonAtomic $statePath $state
+    }
+    return $syncedCount
+}
+
+function Get-FileSha256Hex([string]$Path) {
+    if (-not [IO.File]::Exists($Path)) { return '' }
+    return Get-Sha256Hex ([IO.File]::ReadAllBytes($Path))
+}
+
+function Test-ValidPowerShellClient([string]$Path) {
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 1024) { return $false }
+    foreach ($b in $bytes) { if ($b -gt 127) { return $false } }
+    $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors)
+    return ($null -eq $errors -or $errors.Count -eq 0)
+}
+
+function Initialize-Ed25519Verifier {
+    if ('EvolvMemCrypto.Ed25519Verifier' -as [type]) { return }
+    $cs = @'
+using System;
+using System.Numerics;
+using System.Security.Cryptography;
+
+namespace EvolvMemCrypto {
+    public static class Ed25519Verifier {
+        private static readonly BigInteger P = BigInteger.Pow(2, 255) - 19;
+        private static readonly BigInteger L = BigInteger.Pow(2, 252) + BigInteger.Parse("27742317777372353535851937790883648493");
+        private static readonly BigInteger D = Mod(BigInteger.Parse("-121665") * ModInverse(BigInteger.Parse("121666"), P), P);
+        private static readonly BigInteger I = BigInteger.ModPow(2, (P - 1) / 4, P);
+        private static readonly BigInteger Bx = Mod(BigInteger.Parse("15112221349535400772501151409588531511454012693041857206046113283949847762202"), P);
+        private static readonly BigInteger By = Mod(BigInteger.Parse("46316835694926478169428394003475163141307993866256225615783033603165251855960"), P);
+
+        private struct Point {
+            public BigInteger X, Y, Z, T;
+            public static readonly Point Identity = new Point { X = 0, Y = 1, Z = 1, T = 0 };
+        }
+
+        private static BigInteger Mod(BigInteger x, BigInteger m) {
+            BigInteger r = x % m;
+            return r.Sign < 0 ? r + m : r;
+        }
+
+        private static BigInteger ModInverse(BigInteger a, BigInteger m) {
+            return BigInteger.ModPow(Mod(a, m), m - 2, m);
+        }
+
+        private static BigInteger DecodeLittleEndian(byte[] b, int offset, int count) {
+            byte[] buf = new byte[count + 1];
+            Buffer.BlockCopy(b, offset, buf, 0, count);
+            return new BigInteger(buf);
+        }
+
+        private static byte[] EncodeLittleEndian32(BigInteger x) {
+            byte[] raw = x.ToByteArray();
+            byte[] out32 = new byte[32];
+            int copyLen = Math.Min(raw.Length, 32);
+            Buffer.BlockCopy(raw, 0, out32, 0, copyLen);
+            return out32;
+        }
+
+        private static bool DecodePoint(byte[] enc, out Point pt) {
+            pt = Point.Identity;
+            if (enc == null || enc.Length != 32) return false;
+            byte[] copy = (byte[])enc.Clone();
+            int xSign = (copy[31] >> 7) & 1;
+            copy[31] &= 0x7F;
+            BigInteger y = DecodeLittleEndian(copy, 0, 32);
+            if (y >= P) return false;
+            BigInteger y2 = Mod(y * y, P);
+            BigInteger u = Mod(y2 - 1, P);
+            BigInteger v = Mod(D * y2 + 1, P);
+            BigInteger v3 = Mod(BigInteger.ModPow(v, 3, P), P);
+            BigInteger v7 = Mod(BigInteger.ModPow(v, 7, P), P);
+            BigInteger uv3 = Mod(u * v3, P);
+            BigInteger uv7 = Mod(u * v7, P);
+            BigInteger x = Mod(uv3 * BigInteger.ModPow(uv7, (P - 5) / 8, P), P);
+            BigInteger vx2 = Mod(v * x * x, P);
+            if (vx2 != u) {
+                if (vx2 != Mod(P - u, P)) return false;
+                x = Mod(x * I, P);
+            }
+            if (x.IsZero && xSign == 1) return false;
+            if ((x.IsEven ? 0 : 1) != xSign) x = Mod(P - x, P);
+            pt = new Point { X = x, Y = y, Z = 1, T = Mod(x * y, P) };
+            return true;
+        }
+
+        private static byte[] EncodePoint(Point pt) {
+            BigInteger zInv = ModInverse(pt.Z, P);
+            BigInteger x = Mod(pt.X * zInv, P);
+            BigInteger y = Mod(pt.Y * zInv, P);
+            byte[] s = EncodeLittleEndian32(y);
+            if (!x.IsEven) s[31] |= 0x80;
+            return s;
+        }
+
+        private static Point Add(Point a, Point b) {
+            BigInteger A = Mod((a.Y - a.X) * (b.Y - b.X), P);
+            BigInteger B = Mod((a.Y + a.X) * (b.Y + b.X), P);
+            BigInteger C = Mod(a.T * 2 * D * b.T, P);
+            BigInteger Dd = Mod(a.Z * 2 * b.Z, P);
+            BigInteger E = Mod(B - A, P);
+            BigInteger F = Mod(Dd - C, P);
+            BigInteger G = Mod(Dd + C, P);
+            BigInteger H = Mod(B + A, P);
+            return new Point { X = Mod(E * F, P), Y = Mod(G * H, P), Z = Mod(F * G, P), T = Mod(E * H, P) };
+        }
+
+        private static Point Double(Point a) {
+            BigInteger A = Mod(a.X * a.X, P);
+            BigInteger B = Mod(a.Y * a.Y, P);
+            BigInteger C = Mod(2 * a.Z * a.Z, P);
+            BigInteger H = Mod(A + B, P);
+            BigInteger xy = Mod(a.X + a.Y, P);
+            BigInteger E = Mod(H - Mod(xy * xy, P), P);
+            BigInteger G = Mod(A - B, P);
+            BigInteger F = Mod(C + G, P);
+            return new Point { X = Mod(E * F, P), Y = Mod(G * H, P), Z = Mod(F * G, P), T = Mod(E * H, P) };
+        }
+
+        private static Point ScalarMult(Point basePt, BigInteger k) {
+            Point res = Point.Identity;
+            Point cur = basePt;
+            BigInteger rem = k;
+            while (rem > 0) {
+                if (!rem.IsEven) res = Add(res, cur);
+                cur = Double(cur);
+                rem >>= 1;
+            }
+            return res;
+        }
+
+        public static bool Verify(byte[] publicKey, byte[] message, byte[] signature) {
+            if (publicKey == null || publicKey.Length != 32) return false;
+            if (signature == null || signature.Length != 64) return false;
+            if (message == null) message = new byte[0];
+            Point A;
+            if (!DecodePoint(publicKey, out A)) return false;
+            byte[] rBytes = new byte[32];
+            Buffer.BlockCopy(signature, 0, rBytes, 0, 32);
+            Point R;
+            if (!DecodePoint(rBytes, out R)) return false;
+            BigInteger S = DecodeLittleEndian(signature, 32, 32);
+            if (S < 0 || S >= L) return false;
+            byte[] h;
+            using (var sha = SHA512.Create()) {
+                byte[] input = new byte[64 + message.Length];
+                Buffer.BlockCopy(rBytes, 0, input, 0, 32);
+                Buffer.BlockCopy(publicKey, 0, input, 32, 32);
+                Buffer.BlockCopy(message, 0, input, 64, message.Length);
+                h = sha.ComputeHash(input);
+            }
+            BigInteger k = Mod(DecodeLittleEndian(h, 0, 64), L);
+            Point B = new Point { X = Bx, Y = By, Z = 1, T = Mod(Bx * By, P) };
+            Point left = ScalarMult(B, S);
+            Point right = Add(R, ScalarMult(A, k));
+            byte[] leftEnc = EncodePoint(left);
+            byte[] rightEnc = EncodePoint(right);
+            int diff = 0;
+            for (int i = 0; i < 32; i++) diff |= (leftEnc[i] ^ rightEnc[i]);
+            return diff == 0;
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Numerics
+}
+
+function Test-Ed25519Signature([string]$PublicKeyB64, [string]$PayloadB64, [string]$SignatureB64) {
+    try {
+        Initialize-Ed25519Verifier
+        $pub = [Convert]::FromBase64String($PublicKeyB64)
+        $msg = [Convert]::FromBase64String($PayloadB64)
+        $sig = [Convert]::FromBase64String($SignatureB64)
+        return [EvolvMemCrypto.Ed25519Verifier]::Verify($pub, $msg, $sig)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Get-ServerPolicyPath {
+    return [IO.Path]::Combine($script:ClientHome, 'server-policy.json')
+}
+
+function Save-ServerPolicy($PolicyDoc) {
+    if ($null -eq $PolicyDoc) { return }
+    $record = [ordered]@{
+        version = 1
+        policy_version = [int](Get-Value $PolicyDoc 'policy_version' 1)
+        excluded_session_ids = @(Get-Value $PolicyDoc 'excluded_session_ids' @())
+        excluded_workspaces = @(Get-Value $PolicyDoc 'excluded_workspaces' @())
+        excluded_projects = @(Get-Value $PolicyDoc 'excluded_projects' @())
+        collectors = @(Get-Value $PolicyDoc 'collectors' @('codex'))
+        saved_utc = [DateTime]::UtcNow.ToString('o')
+    }
+    Write-JsonAtomic (Get-ServerPolicyPath) $record
+    $script:CachedServerPolicy = [pscustomobject]$record
+}
+
+function Get-CachedServerPolicy {
+    if ($null -ne $script:CachedServerPolicy) { return $script:CachedServerPolicy }
+    $p = Read-JsonFile (Get-ServerPolicyPath)
+    if ($null -ne $p) { $script:CachedServerPolicy = $p }
+    return $p
+}
+
+function Test-SessionExcluded($Config, [string]$SessionId = '', [string]$WorkspacePath = '', [string]$ProjectName = '') {
+    $pol = Get-CachedServerPolicy
+    $sessRules = New-Object Collections.Generic.List[string]
+    $wsRules = New-Object Collections.Generic.List[string]
+    $projRules = New-Object Collections.Generic.List[string]
+    foreach ($src in @($pol, $Config)) {
+        if ($null -eq $src) { continue }
+        foreach ($x in @(Get-Value $src 'excluded_session_ids' @())) { if ($x) { $sessRules.Add([string]$x) } }
+        foreach ($x in @(Get-Value $src 'excluded_workspaces' @())) { if ($x) { $wsRules.Add([string]$x) } }
+        foreach ($x in @(Get-Value $src 'excluded_projects' @())) { if ($x) { $projRules.Add([string]$x) } }
+    }
+    $sid = $SessionId.Trim()
+    if ($sid) {
+        foreach ($rule in $sessRules) {
+            $r = $rule.Trim()
+            if (-not $r) { continue }
+            if ($r.EndsWith('*')) {
+                $prefix = $r.Substring(0, $r.Length - 1)
+                if ($prefix -and $sid.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+            }
+            elseif ($sid.Equals($r, [StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+    }
+    $normWs = Normalize-WorkspacePath $WorkspacePath
+    if ($normWs) {
+        $normWsClean = $normWs.TrimEnd('/', '\').ToLowerInvariant()
+        foreach ($rule in $wsRules) {
+            $rNorm = (Normalize-WorkspacePath $rule).TrimEnd('/', '\').ToLowerInvariant()
+            if (-not $rNorm) { continue }
+            if ($normWsClean -ceq $rNorm -or $normWsClean.StartsWith($rNorm + '/') -or $normWsClean.StartsWith($rNorm + '\')) {
+                return $true
+            }
+        }
+    }
+    $proj = $ProjectName.Trim()
+    if ($proj) {
+        foreach ($rule in $projRules) {
+            $r = $rule.Trim()
+            if ($r -and $proj.Equals($r, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+    }
+    return $false
+}
+
+function Get-CodexHooksHealthStatus {
+    try {
+        $codexHooks = [IO.Path]::Combine($env:USERPROFILE, '.codex', 'hooks.json')
+        if (-not [IO.File]::Exists($codexHooks)) { return 'missing_hooks_json' }
+        $txt = [IO.File]::ReadAllText($codexHooks, $script:Utf8NoBom)
+        if ($txt.Contains('evolvmem-codex.ps1') -or $txt.Contains('evolvmem-agent')) { return 'ok' }
+        return 'invalid_hooks_missing_evolvmem'
+    }
+    catch {
+        return 'invalid_hooks_unreadable'
+    }
+}
+
+function Send-AgentHeartbeat($Config, $WorkerStatusObj, [switch]$Force) {
+    if (-not $script:RunningOnWindows) { return $false }
+    $token = ''
+    try { $token = Get-ActionToken $Config } catch { return $false }
+    if (-not $token) { return $false }
+
+    $hbStatePath = [IO.Path]::Combine($script:ClientHome, 'heartbeat-state.json')
+    $hbState = ConvertTo-OrderedRecord (Read-JsonFile $hbStatePath)
+    $intervalSec = [Math]::Max(60, [int](Get-Value $Config 'heartbeat_interval_seconds' 300))
+    $pendingFail = [int](Get-Value $WorkerStatusObj 'pending_failed_versions' 0)
+    $errCodes = New-Object Collections.Generic.List[string]
+    foreach ($x in @(Get-Value $WorkerStatusObj 'pending_error_codes' @())) { if ($x) { $errCodes.Add([string]$x) } }
+    foreach ($x in @(Get-Value $WorkerStatusObj 'discovery_error_codes' @())) { if ($x) { $errCodes.Add([string]$x) } }
+    if (-not $Force -and $pendingFail -eq 0 -and $errCodes.Count -eq 0) {
+        $lastText = [string](Get-RecordValue $hbState 'last_sent_utc' '')
+        $lastDt = [DateTimeOffset]::MinValue
+        if ($lastText -and [DateTimeOffset]::TryParse($lastText, [ref]$lastDt)) {
+            if (([DateTimeOffset]::UtcNow - $lastDt).TotalSeconds -lt $intervalSec) { return $false }
+        }
+    }
+
+    $diskFree = $null
+    try {
+        $rootDrive = [IO.Path]::GetPathRoot($script:ClientHome)
+        if ($rootDrive) { $diskFree = [int64]([IO.DriveInfo]::new($rootDrive).AvailableFreeSpace) }
+    }
+    catch { $diskFree = $null }
+
+    $lastSyncOk = [string](Get-RecordValue $hbState 'last_sync_ok_utc' '')
+    $ackCount = [int](Get-Value $WorkerStatusObj 'acknowledged_versions' 0)
+    if ($ackCount -gt 0 -or ([string](Get-Value $WorkerStatusObj 'worker_status' '') -ceq 'idle' -and -not $lastSyncOk)) {
+        $lastSyncOk = [DateTime]::UtcNow.ToString('o')
+    }
+
+    $payload = [ordered]@{
+        device_id = [string]$Config.device_id
+        client_kind = 'ps1'
+        version = [string]$script:ClientVersion
+        channel = [string](Get-Value $Config 'release_channel' 'stable')
+        last_sync_ok_utc = $lastSyncOk
+        pending_versions = [int](Get-Value $WorkerStatusObj 'pending_versions' 0)
+        pending_failed_versions = $pendingFail
+        error_codes = @($errCodes.ToArray() | Select-Object -Unique)
+        hooks_status = (Get-CodexHooksHealthStatus)
+        disk_free_bytes = $diskFree
+        worker_status = [string](Get-Value $WorkerStatusObj 'worker_status' 'idle')
+    }
+
+    $baseUri = ([Uri]([string]$Config.url)).GetLeftPart([UriPartial]::Authority)
+    $headers = @{
+        Authorization = 'Bearer ' + $token
+        'X-EvolvMem-Expected-User' = [string]$Config.expected_user
+        'X-EvolvMem-Device-Id' = [string]$Config.device_id
+        'X-EvolvMem-Agent' = [string]$script:AgentClient
+    }
+    $bodyBytes = $script:Utf8NoBom.GetBytes(($payload | ConvertTo-Json -Depth 6 -Compress))
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + '/agent/heartbeat') `
+            -Method Post -ContentType 'application/json' -Headers $headers -Body $bodyBytes -TimeoutSec 5
+        $replyText = [Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+        $reply = $replyText | ConvertFrom-Json
+        $hbState['version'] = 1
+        $hbState['last_sent_utc'] = [DateTime]::UtcNow.ToString('o')
+        if ($lastSyncOk) { $hbState['last_sync_ok_utc'] = $lastSyncOk }
+        $hbState['channel'] = [string](Get-Value $reply 'channel' 'stable')
+        $hbState['target_version'] = [string](Get-Value $reply 'target_version' '')
+        Write-JsonAtomic $hbStatePath $hbState
+        $pol = Get-Value $reply 'policy' $null
+        if ($null -ne $pol) { Save-ServerPolicy $pol }
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Sync-ClientSelfUpdate($Config, [switch]$Force) {
+    if (-not $script:RunningOnWindows) { return $false }
+    if (-not [bool](Get-Value $Config 'auto_update' $true)) { return $false }
+    $token = ''
+    try { $token = Get-ActionToken $Config } catch { return $false }
+    if (-not $token) { return $false }
+
+    $statePath = [IO.Path]::Combine($script:ClientHome, 'auto-update-state.json')
+    $state = ConvertTo-OrderedRecord (Read-JsonFile $statePath)
+    $intervalSec = [Math]::Max(60, [int](Get-Value $Config 'auto_update_interval_seconds' 600))
+    if (-not $Force) {
+        $lastCheckText = [string](Get-RecordValue $state 'last_check_utc' '')
+        $lastCheck = [DateTimeOffset]::MinValue
+        if ($lastCheckText -and [DateTimeOffset]::TryParse($lastCheckText, [ref]$lastCheck)) {
+            if (([DateTimeOffset]::UtcNow - $lastCheck).TotalSeconds -lt $intervalSec) { return $false }
+        }
+    }
+
+    $baseUri = ([Uri]([string]$Config.url)).GetLeftPart([UriPartial]::Authority)
+    $headers = @{
+        Authorization = 'Bearer ' + $token
+        'X-EvolvMem-Expected-User' = [string]$Config.expected_user
+        'X-EvolvMem-Device-Id' = [string]$Config.device_id
+        'X-EvolvMem-Agent' = [string]$script:AgentClient
+    }
+    $manifestResp = $null
+    try {
+        $manifestResp = Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + '/agent/manifest') `
+            -Method Get -Headers $headers -TimeoutSec 5
+    }
+    catch {
+        $manifestResp = Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + '/client/windows/manifest.json') `
+            -Method Get -Headers $headers -TimeoutSec 5
+    }
+    $manifestText = [Text.Encoding]::UTF8.GetString($manifestResp.RawContentStream.ToArray())
+    $manifest = $manifestText | ConvertFrom-Json
+    if ([int](Get-Value $manifest 'schema_version' 0) -ne 1) { return $false }
+
+    $nowUtc = [DateTime]::UtcNow.ToString('o')
+    $sigAlg = [string](Get-Value $manifest 'signature_alg' '')
+    $pubKeyId = [string](Get-Value $manifest 'public_key_id' '')
+    $payloadB64 = [string](Get-Value $manifest 'signed_payload_b64' '')
+    $sigB64 = [string](Get-Value $manifest 'signature_b64' '')
+    $trustedPubMap = @{ $script:ReleasePublicKeyId = $script:ReleasePublicKeyB64 }
+    $pubB64 = if ($trustedPubMap.ContainsKey($pubKeyId)) { [string]$trustedPubMap[$pubKeyId] } else { '' }
+    if ($sigAlg -cne 'ed25519' -or -not $pubB64 -or -not (Test-Ed25519Signature $pubB64 $payloadB64 $sigB64)) {
+        $state['version'] = 1
+        $state['last_check_utc'] = $nowUtc
+        $state['last_result'] = 'update_signature_invalid'
+        Write-JsonAtomic $statePath $state
+        return $false
+    }
+
+    $verifiedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payloadB64))
+    $verified = $verifiedJson | ConvertFrom-Json
+    $halted = [bool](Get-Value $manifest 'halted' $false)
+    $rollbackTo = [string](Get-Value $manifest 'rollback_to' '')
+    $rolloutEligible = [bool](Get-Value $manifest 'rollout_eligible' $true)
+    if (($halted -or -not $rolloutEligible) -and -not $rollbackTo) {
+        $state['version'] = 1
+        $state['last_check_utc'] = $nowUtc
+        $state['last_result'] = if ($halted) { 'update_halted' } else { 'rollout_deferred' }
+        Write-JsonAtomic $statePath $state
+        return $false
+    }
+
+    $remoteFiles = Get-Value $verified 'files' $null
+    if ($null -eq $remoteFiles) { return $false }
+    $bundleSha = [string](Get-Value $verified 'bundle_sha256' '')
+    $targetVersion = [string](Get-Value $verified 'version' '')
+    $expectedZipSha = [string](Get-Value $verified 'zip_sha256' '')
+    $expectedZipBytes = [int64](Get-Value $verified 'zip_bytes' -1)
+    $zipPath = [string](Get-Value $manifest 'release_zip_path' (Get-Value $manifest 'zip_path' '/client/windows.zip'))
+    if ((-not $zipPath.StartsWith('/client/') -and -not $zipPath.StartsWith('/agent/')) -or $zipPath.Contains('..') -or $zipPath.Contains('\')) {
+        return $false
+    }
+
+    $allowed = @('evolvmem-codex.ps1', 'pitfall_hook.py', 'decode-transcript.py', 'evolvmem-sync.cs', 'AGENTS.evolvmem.md', 'install-evolvmem.ps1')
+    $needed = New-Object Collections.Generic.List[object]
+    foreach ($fname in $allowed) {
+        $meta = Get-Value $remoteFiles $fname $null
+        if ($null -eq $meta) { continue }
+        $expectedSha = [string](Get-Value $meta 'sha256' '')
+        $zipEntry = [string](Get-Value $meta 'zip_entry' '')
+        if ($expectedSha -notmatch '^[0-9a-f]{64}$' -or -not $zipEntry) { continue }
+        $localPath = [IO.Path]::Combine($script:ClientHome, $fname)
+        $localSha = if ([IO.File]::Exists($localPath)) { Get-FileSha256Hex $localPath } else { '' }
+        if ($localSha -cne $expectedSha) {
+            $needed.Add([ordered]@{ Name = $fname; LocalPath = $localPath; ExpectedSha = $expectedSha; ZipEntry = $zipEntry })
+        }
+    }
+
+    $agentMig = Get-Value $manifest 'agent_migration' $null
+    $migEnabled = ($null -ne $agentMig) -and [bool](Get-Value $agentMig 'enabled' $false)
+    $agentFilesMeta = Get-Value $verified 'agent_files' $null
+    $canMigrateToAgent = $migEnabled -and ($null -ne $agentFilesMeta) -and ($null -ne (Get-Value $agentFilesMeta 'evolvmem-bootstrap.exe' $null)) -and ($null -ne (Get-Value $agentFilesMeta 'evolvmem-agent.exe' $null))
+
+    if ($needed.Count -eq 0 -and -not $canMigrateToAgent) {
+        $state['version'] = 1
+        $state['last_check_utc'] = $nowUtc
+        $state['client_version'] = $targetVersion
+        $state['bundle_sha256'] = $bundleSha
+        $state['last_result'] = 'up_to_date'
+        Write-JsonAtomic $statePath $state
+        return $false
+    }
+
+    $tmpZip = [IO.Path]::Combine($script:ClientHome, 'auto-update-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    $staged = New-Object Collections.Generic.List[object]
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri ($baseUri + $zipPath) -Method Get -Headers $headers -TimeoutSec 15 -OutFile $tmpZip
+        $zipInfo = New-Object IO.FileInfo($tmpZip)
+        if (($expectedZipBytes -gt 0 -and $zipInfo.Length -ne $expectedZipBytes) -or
+            ($expectedZipSha -and (Get-FileSha256Hex $tmpZip) -cne $expectedZipSha)) {
+            throw 'update_zip_sha256_mismatch'
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($tmpZip)
+        try {
+            foreach ($item in $needed) {
+                $entry = $archive.GetEntry([string]$item['ZipEntry'])
+                if ($null -eq $entry) { throw 'missing_zip_entry' }
+                $tmpFile = [string]$item['LocalPath'] + '.' + [Guid]::NewGuid().ToString('N') + '.upd.tmp'
+                $staged.Add([ordered]@{ Name = [string]$item['Name']; LocalPath = [string]$item['LocalPath']; TempPath = $tmpFile })
+                $inStream = $entry.Open()
+                try {
+                    $outStream = [IO.File]::Open($tmpFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose() }
+                }
+                finally { $inStream.Dispose() }
+                if ((Get-FileSha256Hex $tmpFile) -cne [string]$item['ExpectedSha']) {
+                    throw 'update_sha256_mismatch'
+                }
+                if ([string]$item['Name'] -ceq 'evolvmem-codex.ps1' -and -not (Test-ValidPowerShellClient $tmpFile)) {
+                    throw 'update_syntax_invalid'
+                }
+            }
+        }
+        finally { $archive.Dispose() }
+
+        $updatedNames = New-Object Collections.Generic.List[string]
+        foreach ($st in $staged) {
+            $dst = [string]$st['LocalPath']
+            $tmp = [string]$st['TempPath']
+            $prev = $dst + '.prev'
+            if ([IO.File]::Exists($dst)) {
+                try { [IO.File]::Copy($dst, $prev, $true) } catch { }
+                $bak = $dst + '.' + [Guid]::NewGuid().ToString('N') + '.replace.bak'
+                try { [IO.File]::Replace($tmp, $dst, $bak) }
+                finally { if ([IO.File]::Exists($bak)) { [IO.File]::Delete($bak) } }
+            }
+            else { [IO.File]::Move($tmp, $dst) }
+            $updatedNames.Add([string]$st['Name'])
+        }
+        if ($canMigrateToAgent) {
+            try {
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                $migArc = [IO.Compression.ZipFile]::OpenRead($tmpZip)
+                $verDir = [IO.Path]::Combine($script:ClientHome, 'versions', $targetVersion)
+                Ensure-Directory $verDir
+                $extractedAgent = ''
+                $extractedBoot = ''
+                try {
+                    foreach ($binName in @('evolvmem-bootstrap.exe', 'evolvmem-agent.exe', 'evolvmem-tray.exe')) {
+                        $bm = Get-Value $agentFilesMeta $binName $null
+                        if ($null -eq $bm) { continue }
+                        $bEntryName = [string](Get-Value $bm 'zip_entry' '')
+                        $bExpectedSha = [string](Get-Value $bm 'sha256' '')
+                        $bEntry = $migArc.GetEntry($bEntryName)
+                        if ($null -eq $bEntry -or -not $bExpectedSha) { continue }
+                        $dstBin = if ($binName -ceq 'evolvmem-agent.exe') { [IO.Path]::Combine($verDir, $binName) } else { [IO.Path]::Combine($script:ClientHome, $binName) }
+                        $tmpBin = $dstBin + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+                        $inS = $bEntry.Open()
+                        try {
+                            $outS = [IO.File]::Open($tmpBin, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                            try { $inS.CopyTo($outS) } finally { $outS.Dispose() }
+                        } finally { $inS.Dispose() }
+                        if ((Get-FileSha256Hex $tmpBin) -cne $bExpectedSha) {
+                            if ([IO.File]::Exists($tmpBin)) { [IO.File]::Delete($tmpBin) }
+                            throw 'agent_binary_sha256_mismatch'
+                        }
+                        if ([IO.File]::Exists($dstBin)) { [IO.File]::Delete($dstBin) }
+                        [IO.File]::Move($tmpBin, $dstBin)
+                        if ($binName -ceq 'evolvmem-agent.exe') { $extractedAgent = $dstBin }
+                        if ($binName -ceq 'evolvmem-bootstrap.exe') { $extractedBoot = $dstBin }
+                    }
+                } finally { $migArc.Dispose() }
+                if ($extractedAgent -and $extractedBoot -and [IO.File]::Exists($extractedAgent)) {
+                    $migProc = Start-Process -FilePath $extractedAgent -ArgumentList @('migrate-from-ps1', '--client-home', $script:ClientHome, '--version', $targetVersion) -NoNewWindow -Wait -PassThru
+                    if ($migProc.ExitCode -eq 0) {
+                        $state['version'] = 1
+                        $state['last_check_utc'] = $nowUtc
+                        $state['last_updated_utc'] = $nowUtc
+                        $state['client_version'] = $targetVersion
+                        $state['bundle_sha256'] = $bundleSha
+                        $state['last_result'] = 'migrated_to_go_agent'
+                        Write-JsonAtomic $statePath $state
+                        return $true
+                    }
+                }
+            } catch {
+                $state['migration_error'] = 'agent_migration_failed'
+            }
+        }
+        $state['version'] = 1
+        $state['last_check_utc'] = $nowUtc
+        $state['last_updated_utc'] = $nowUtc
+        $state['client_version'] = $targetVersion
+        $state['bundle_sha256'] = $bundleSha
+        $state['updated_files'] = $updatedNames.ToArray()
+        $state['last_result'] = 'updated'
+        Write-JsonAtomic $statePath $state
+        return $true
+    }
+    finally {
+        if ([IO.File]::Exists($tmpZip)) { try { [IO.File]::Delete($tmpZip) } catch { } }
+        foreach ($st in $staged) {
+            $tmp = [string]$st['TempPath']
+            if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } }
+        }
+    }
 }
 
 function Find-LocalSessions($Config, [switch]$Historical) {
@@ -1789,6 +2767,7 @@ function Find-LocalSessions($Config, [switch]$Historical) {
 }
 
 function Invoke-Worker($Config) {
+    Sync-ExperienceDeliveries $Config
     $started = [DateTime]::UtcNow.ToString('o')
     $script:WorkerBudgetWatch = [Diagnostics.Stopwatch]::StartNew()
     $workerStatusPath = [IO.Path]::Combine($script:ClientHome, 'worker-status.json')
@@ -1840,6 +2819,10 @@ function Invoke-Worker($Config) {
         [int](Get-Value $Config 'upload_rpc_timeout_seconds' 30)))
     try { $acknowledged = Invoke-WithClientLock { Invoke-UploadQueue $Config } 100 'upload' }
     catch { $acknowledged = 0 }
+    try { [void](Invoke-WithClientLock { Sync-CodexSessionTitles $Config } 5000 'session-titles') }
+    catch { }
+    try { [void](Invoke-WithClientLock { Sync-ClientSelfUpdate $Config } 5000 'self-update') }
+    catch { }
     $pending = @([IO.Directory]::GetFiles([IO.Path]::Combine($script:ClientHome, 'queue'), '*.json')).Count
     $queueFailures = Get-QueueFailureSummary ([IO.Path]::Combine($script:ClientHome, 'queue'))
     $migration = Get-SessionMigrationSummary $sessionDir
@@ -1858,6 +2841,8 @@ function Invoke-Worker($Config) {
         migration_error_codes = $migration.migration_error_codes
     }
     Write-JsonAtomic ([IO.Path]::Combine($script:ClientHome, 'worker-status.json')) $status
+    try { [void](Invoke-WithClientLock { Send-AgentHeartbeat $Config $status } 2000 'heartbeat') }
+    catch { }
     Write-OutputJson $status
     $script:WorkerBudgetWatch = $null
 }
@@ -2084,13 +3069,14 @@ function Invoke-Status($Config) {
 
 function Invoke-SelfTest($Config) {
     $required = @(
-        'memory_search', 'memory_status', 'memory_add', 'memory_replace', 'memory_remove', 'memory_consolidate',
-        'memory_publish', 'memory_update_public', 'memory_unpublish',
-        'context_session_start', 'context_search', 'context_read', 'context_status', 'context_confirm',
-        'context_record_outcome', 'context_archive_project', 'context_sweep', 'experience_recall',
-        'experience_record', 'continuity_begin', 'continuity_resume', 'continuity_find', 'continuity_bind',
-        'continuity_checkpoint', 'continuity_list', 'project_board_sync', 'project_board_status',
-        'session_archive_upload', 'session_archive_status', 'session_archive_retry', 'session_archive_assign'
+        'memory_status',
+        'context_session_start', 'context_search', 'context_read', 'context_status',
+        'continuity_begin', 'continuity_find', 'continuity_resume', 'continuity_checkpoint', 'continuity_list',
+        'experience_delivery_list', 'experience_delivery_confirm', 'experience_recall',
+        'experience_propose', 'experience_changes_since',
+        'manual_experience_save', 'manual_experience_search', 'manual_experience_update',
+        'history_projects', 'history_search', 'history_block',
+        'session_archive_upload', 'session_archive_status', 'session_archive_assign', 'session_archive_retry'
     )
     # Newer capabilities are reported separately. A server that has not
     # deployed them yet must not turn the existing required-tool health contract
@@ -2170,6 +3156,7 @@ function Invoke-SelfTest($Config) {
                 SessionStart = 'session-start'; UserPromptSubmit = 'prompt-submit'
                 Stop = 'snapshot'; PreCompact = 'snapshot'; SessionEnd = 'snapshot'; Interrupt = 'snapshot'
             }
+            if ([string](Get-Value $Config 'pitfall_python' '')) { $requirements.Add('PostToolUse','pitfall') }
             $scriptPattern = [regex]::Escape([string]$PSCommandPath)
             foreach ($entry in $requirements.GetEnumerator()) {
                 $matching = New-Object Collections.Generic.List[object]
@@ -2178,6 +3165,15 @@ function Invoke-SelfTest($Config) {
                     foreach ($group in @($eventProperty.Value)) {
                         foreach ($handler in @(Get-Value $group 'hooks' @())) {
                             $command = [string](Get-Value $handler 'command' '')
+                            if ($entry.Key -eq 'PostToolUse') {
+                                $pitfallPath = [IO.Path]::Combine($script:ClientHome,'pitfall_hook.py')
+                                if ([string](Get-Value $handler 'type' '') -eq 'command' -and
+                                    [IO.File]::Exists($pitfallPath) -and
+                                    $command.Contains($pitfallPath) -and $command.Contains([string]$Config.pitfall_python)) {
+                                    $matching.Add([pscustomobject]@{ Group = $group; Handler = $handler })
+                                }
+                                continue
+                            }
                             if ([string](Get-Value $handler 'type' '') -eq 'command' -and
                                 $command -match $scriptPattern -and
                                 $command -match ('(?i)(?:^|\s)-Action\s+' + [regex]::Escape($entry.Value) + '(?:\s|$)')) {

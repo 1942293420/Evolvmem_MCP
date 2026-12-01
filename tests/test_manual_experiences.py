@@ -9,7 +9,7 @@ from tests.test_knowledge_console import console, call, grant, OWNER, MEMBER
 
 
 BASE = '/libraries/jiangli/experiences'
-CATEGORIES = ('前端经验', '业务经验', '系统环境经验')
+CATEGORIES = ('前端经验', '业务经验', '系统环境经验', '数据经验')
 
 
 @pytest.fixture
@@ -122,17 +122,18 @@ def test_search_category_pagination_and_summary_do_not_count_legacy_material(con
     notes=[]
     for i,category in enumerate(CATEGORIES):
         notes.append(new(connected,request_id=f'create-summary-{i}',category=category,problem=f'Needle {i}')[1]['experience'])
-    mutation(connected,notes[-1],'delete','summary-delete-0001')
+    mutation(connected,notes[2],'delete','summary-delete-0001')
     status,data=call(connected,BASE,body={'origin':'manual','q':'needle','category':'前端经验','page_size':'1'})
     assert status==200 and data['total']==1 and len(data['rows'])==1
-    assert data['summary']=={'categories':{'前端经验':1,'业务经验':1,'系统环境经验':0},'total':2,'deleted_total':1}
-    assert call(connected,BASE,body={'origin':'manual','q':'Second step'})[1]['total']==2
+    assert data['summary']=={'categories':{'前端经验':1,'业务经验':1,'系统环境经验':0,'数据经验':1},'total':3,'deleted_total':1}
+    assert call(connected,BASE,body={'origin':'manual','q':'Second step'})[1]['total']==3
+    assert call(connected,BASE,body={'origin':'manual','category':'数据经验'})[1]['rows'][0]['id']==notes[3]['id']
     assert call(connected,BASE,body={'origin':'manual','q':'%'})[1]['total']==0
     assert call(connected,BASE,body={'origin':'manual','q':'_'})[1]['total']==0
     assert call(connected,BASE,body={'origin':'manual','page':'2','page_size':'1'})[1]['page']==2
     _,libraries=call(connected,'/libraries')
     own=next(x for x in libraries['libraries'] if x['id']=='jiangli')
-    assert own['experience_count']==2 and own['can_manage_experience'] is True
+    assert own['experience_count']==3 and own['can_manage_experience'] is True
 
 
 def test_cross_user_read_grant_does_not_allow_any_writes_and_revocation_is_immediate(connected):
@@ -261,7 +262,7 @@ def test_hybrid_search_ranks_literal_before_semantic_and_paginates(connected):
     assert status == 200
     assert first['search_mode'] == 'hybrid'
     assert first['total'] == 2
-    assert first['summary']['categories'] == {'前端经验': 2, '业务经验': 1, '系统环境经验': 0}
+    assert first['summary']['categories'] == {'前端经验': 2, '业务经验': 1, '系统环境经验': 0, '数据经验': 0}
     assert [row['id'] for row in first['rows']] == [literal['id']]
     _, second = call(connected, BASE, body={**query, 'page': '2'})
     assert [row['id'] for row in second['rows']] == [related['id']]

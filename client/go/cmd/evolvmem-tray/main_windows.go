@@ -1,0 +1,317 @@
+//go:build windows
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"evolvmem/agent/internal/collector"
+	"evolvmem/agent/internal/config"
+)
+
+var (
+	user32                  = syscall.NewLazyDLL("user32.dll")
+	shell32                 = syscall.NewLazyDLL("shell32.dll")
+	gdi32                   = syscall.NewLazyDLL("gdi32.dll")
+	kernel32                = syscall.NewLazyDLL("kernel32.dll")
+	procCreateMutexW        = kernel32.NewProc("CreateMutexW")
+	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
+	procGetMessageW         = user32.NewProc("GetMessageW")
+	procTranslateMessage    = user32.NewProc("TranslateMessage")
+	procDispatchMessageW    = user32.NewProc("DispatchMessageW")
+	procPostQuitMessage     = user32.NewProc("PostQuitMessage")
+	procSetTimer            = user32.NewProc("SetTimer")
+	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW         = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu         = user32.NewProc("DestroyMenu")
+	procGetCursorPos        = user32.NewProc("GetCursorPos")
+	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	procMessageBoxW         = user32.NewProc("MessageBoxW")
+	procCreateIconIndirect  = user32.NewProc("CreateIconIndirect")
+	procDestroyIcon         = user32.NewProc("DestroyIcon")
+	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
+	procCreateBitmap        = gdi32.NewProc("CreateBitmap")
+	procDeleteObject        = gdi32.NewProc("DeleteObject")
+)
+
+const (
+	wmDestroy     = 0x0002
+	wmCommand     = 0x0111
+	wmTimer       = 0x0113
+	wmTrayCallback = 0x8000 + 1
+	wmRButtonUp   = 0x0205
+	wmLButtonDbl  = 0x0203
+
+	nimAdd    = 0x00000000
+	nimModify = 0x00000001
+	nimDelete = 0x00000002
+	nifMsg    = 0x00000001
+	nifIcon   = 0x00000002
+	nifTip    = 0x00000004
+
+	mfString      = 0x00000000
+	mfSeparator   = 0x00000800
+	tpmReturnCmd  = 0x0100
+	tpmBottomAlign = 0x0020
+
+	idMenuStatus  = 1001
+	idMenuSyncNow = 1002
+	idMenuPause   = 1003
+	idMenuConsole = 1004
+	idMenuExit    = 1005
+)
+
+type wndClassExW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     uintptr
+	HIcon         uintptr
+	HCursor       uintptr
+	HbrBackground uintptr
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       uintptr
+}
+
+type notifyIconDataW struct {
+	CbSize           uint32
+	HWnd             uintptr
+	UID              uint32
+	UFlags           uint32
+	UCallbackMessage uint32
+	HIcon            uintptr
+	SzTip            [128]uint16
+}
+
+type iconInfo struct {
+	FIcon    int32
+	XHotspot uint32
+	YHotspot uint32
+	HbmMask  uintptr
+	HbmColor uintptr
+}
+
+type point struct{ X, Y int32 }
+type msg struct {
+	HWnd    uintptr
+	Message uint32
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	Pt      point
+}
+
+var (
+	clientHome   string
+	trayHwnd     uintptr
+	iconGreen    uintptr
+	iconYellow   uintptr
+	iconRed      uintptr
+	currentIcon  uintptr
+)
+
+func makeCircleIcon(r, g, b byte) uintptr {
+	const w, h = 16, 16
+	pixels := make([]byte, w*h*4)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			dx, dy := float64(x)-7.5, float64(y)-7.5
+			if dx*dx+dy*dy <= 46.0 {
+				off := (y*w + x) * 4
+				pixels[off] = b
+				pixels[off+1] = g
+				pixels[off+2] = r
+				pixels[off+3] = 255
+			}
+		}
+	}
+	hColor, _, _ := procCreateBitmap.Call(w, h, 1, 32, uintptr(unsafe.Pointer(&pixels[0])))
+	mask := make([]byte, w*h/8)
+	hMask, _, _ := procCreateBitmap.Call(w, h, 1, 1, uintptr(unsafe.Pointer(&mask[0])))
+	ii := iconInfo{FIcon: 1, HbmMask: hMask, HbmColor: hColor}
+	hIcon, _, _ := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
+	_, _, _ = procDeleteObject.Call(hColor)
+	_, _, _ = procDeleteObject.Call(hMask)
+	return hIcon
+}
+
+func updateTrayState(action uint32) {
+	var st struct {
+		Version       string `json:"version"`
+		Health        string `json:"health"`
+		Paused        bool   `json:"paused"`
+		HooksStatus   string `json:"hooks_status"`
+		LastSyncOKUTC string `json:"last_sync_ok_utc"`
+	}
+	_ = config.ReadJSONFile(filepath.Join(clientHome, "agent-status.json"), &st)
+	paused := collector.IsPaused(clientHome)
+	ic := iconGreen
+	label := "正常"
+	if paused {
+		ic = iconYellow
+		label = "已暂停"
+	} else if st.Health == "error" {
+		ic = iconRed
+		label = "故障"
+	} else if st.Health == "warning" || st.Health == "starting" || st.Health == "" {
+		ic = iconYellow
+		label = "同步中"
+	}
+	currentIcon = ic
+	tip := fmt.Sprintf("EvolvMem Agent %s (%s)", st.Version, label)
+	if len(tip) > 120 {
+		tip = tip[:120]
+	}
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.HWnd = trayHwnd
+	nid.UID = 1
+	nid.UFlags = nifMsg | nifIcon | nifTip
+	nid.UCallbackMessage = wmTrayCallback
+	nid.HIcon = currentIcon
+	u16, _ := syscall.UTF16FromString(tip)
+	copy(nid.SzTip[:], u16)
+	_, _, _ = procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
+}
+
+func showContextMenu(hwnd uintptr) {
+	menu, _, _ := procCreatePopupMenu.Call()
+	defer procDestroyMenu.Call(menu)
+	add := func(flags uintptr, id uintptr, text string) {
+		p, _ := syscall.UTF16PtrFromString(text)
+		_, _, _ = procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(p)))
+	}
+	add(mfString, idMenuStatus, "查看当前状态")
+	add(mfString, idMenuSyncNow, "立即同步")
+	if collector.IsPaused(clientHome) {
+		add(mfString, idMenuPause, "恢复同步")
+	} else {
+		add(mfString, idMenuPause, "暂停同步")
+	}
+	add(mfString, idMenuConsole, "打开 Web 控制台")
+	add(mfSeparator, 0, "")
+	add(mfString, idMenuExit, "退出托盘")
+
+	var pt point
+	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
+	cmdID, _, _ := procTrackPopupMenu.Call(menu, tpmReturnCmd|tpmBottomAlign, uintptr(pt.X), uintptr(pt.Y), 0, hwnd, 0)
+	handleMenuCommand(uintptr(cmdID))
+}
+
+func handleMenuCommand(id uintptr) {
+	bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
+	switch id {
+	case idMenuStatus:
+		var st map[string]any
+		_ = config.ReadJSONFile(filepath.Join(clientHome, "agent-status.json"), &st)
+		summary := fmt.Sprintf("版本: %v\n状态: %v\nHooks: %v\n最近同步: %v", st["version"], st["health"], st["hooks_status"], st["last_sync_ok_utc"])
+		tPtr, _ := syscall.UTF16PtrFromString("EvolvMem Agent 状态")
+		mPtr, _ := syscall.UTF16PtrFromString(summary)
+		_, _, _ = procMessageBoxW.Call(trayHwnd, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), 0x40)
+	case idMenuSyncNow:
+		cmd := exec.Command(bootExe, "sync-now")
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000, HideWindow: true}
+		_ = cmd.Start()
+	case idMenuPause:
+		arg := "pause"
+		if collector.IsPaused(clientHome) {
+			arg = "resume"
+		}
+		cmd := exec.Command(bootExe, arg)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000, HideWindow: true}
+		_ = cmd.Run()
+		updateTrayState(nimModify)
+	case idMenuConsole:
+		cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", "http://192.168.1.135")
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000, HideWindow: true}
+		_ = cmd.Start()
+	case idMenuExit:
+		_, _, _ = procPostQuitMessage.Call(0)
+	}
+}
+
+func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
+	switch umsg {
+	case wmTrayCallback:
+		if lParam == wmRButtonUp || lParam == wmLButtonDbl {
+			showContextMenu(hwnd)
+			return 0
+		}
+	case wmTimer:
+		updateTrayState(nimModify)
+		return 0
+	case wmCommand:
+		handleMenuCommand(wParam & 0xffff)
+		return 0
+	case wmDestroy:
+		_, _, _ = procPostQuitMessage.Call(0)
+		return 0
+	}
+	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(umsg), wParam, lParam)
+	return ret
+}
+
+func main() {
+	runtime.LockOSThread()
+	mName, _ := syscall.UTF16PtrFromString(`Local\EvolvMemTrayMutex`)
+	_, _, err := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(mName)))
+	if err == syscall.ERROR_ALREADY_EXISTS {
+		return
+	}
+
+	clientHome = config.ClientHome()
+	bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
+	if _, serr := os.Stat(bootExe); serr == nil {
+		bcmd := exec.Command(bootExe, "run-daemon")
+		bcmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000 | 0x00000008, HideWindow: true}
+		_ = bcmd.Start()
+	}
+	iconGreen = makeCircleIcon(34, 197, 94)
+	iconYellow = makeCircleIcon(234, 179, 8)
+	iconRed = makeCircleIcon(239, 68, 68)
+	defer procDestroyIcon.Call(iconGreen)
+	defer procDestroyIcon.Call(iconYellow)
+	defer procDestroyIcon.Call(iconRed)
+
+	clsName, _ := syscall.UTF16PtrFromString("EvolvMemTrayClass")
+	wc := wndClassExW{
+		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		LpfnWndProc:   syscall.NewCallback(wndProc),
+		LpszClassName: clsName,
+	}
+	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	trayHwnd, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(clsName)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	updateTrayState(nimAdd)
+	defer func() {
+		var nid notifyIconDataW
+		nid.CbSize = uint32(unsafe.Sizeof(nid))
+		nid.HWnd = trayHwnd
+		nid.UID = 1
+		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	}()
+
+	_, _, _ = procSetTimer.Call(trayHwnd, 1, uintptr((5*time.Second).Milliseconds()), 0)
+	var m msg
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+}

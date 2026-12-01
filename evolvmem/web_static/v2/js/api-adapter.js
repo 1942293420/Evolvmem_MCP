@@ -1,0 +1,1162 @@
+/* EvolvMem Web Console v2 — Dual-Mode Live HTTP (/api/console-v2/*) & Offline Sandbox Adapter */
+(function (root) {
+  const E = (root.EvolvMemV2 = root.EvolvMemV2 || {});
+
+  function canProbeServer() {
+    if (typeof root.fetch !== "function" || !root.location) return false;
+    return root.location.protocol === "http:" || root.location.protocol === "https:";
+  }
+
+  function qs(obj) {
+    const pairs = [];
+    Object.keys(obj || {}).forEach(function (k) {
+      const v = obj[k];
+      if (v !== undefined && v !== null && v !== "") {
+        pairs.push(encodeURIComponent(k) + "=" + encodeURIComponent(String(v)));
+      }
+    });
+    return pairs.length ? "?" + pairs.join("&") : "";
+  }
+
+  function viewKey() { return E.state.libraryCtx + ":" + (E.state.libraryEpoch || 0); }
+  let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0, evolutionEpoch = 0;
+  let inboxEpoch = 0;
+  const reviewSubmissions = new Map();
+  function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histGrouping,s.histIncludeChildren,s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
+  function historyDateQuery(){return {date_from:E.state.histDateFrom || "",date_to:E.state.histDateTo || ""};}
+  function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
+  function clearLiveData() {
+    inboxEpoch++;
+    E.state.inboxCursors = []; E.state.inboxNext = null; E.state.inboxView = "actionable"; E.state.revealedProposal = null;
+    E.state.expTotal = null; E.state.expCategoryCounts = null; E.state.expDiagnostics = null; E.state.expLoading = false; E.state.expOffset = 0;
+    E.state.overviewHoveredStarId = null; E.state.overviewNotes = []; E.state.overviewReputation = []; E.state.overviewCircuits = [];
+    E.state.histAttributionRules = null; E.state.attrSelectedKeys = []; E.state.attrPendingDrop = null;
+    E.state.attrScanData = null; E.state.histMemoriesData = null; E.state.teamAccess = null;
+    if (typeof E.clearLiveData === "function") { E.clearLiveData(); return; }
+    Object.keys(E.state).forEach(function (key) { if (Array.isArray(E.state[key]) && key !== "availableLibraries") E.state[key] = []; });
+    ["liveMetrics", "liveEvolution", "livePipeline", "liveHistory", "liveControl"].forEach(function (key) { E.state[key] = null; });
+  }
+  async function req(method, path, body, valid, options) {
+    const scope = requestContext();
+    const opts = { method: method, credentials: "same-origin", headers: {} };
+    if (method === "POST") {
+      opts.headers["Content-Type"] = "application/json";
+      if (E.state.csrfToken) opts.headers["X-CSRF-Token"] = E.state.csrfToken;
+      opts.body = JSON.stringify(body || {});
+    }
+    let result;
+    try {
+      if (E.session) result = await E.session.request(method, "/api/console-v2" + path, body, valid, options);
+      else {
+        const resp = await root.fetch("/api/console-v2" + path, opts);
+        let data;
+        try { data = await resp.json(); } catch (_e) { data = { ok: false, error: "invalid_json" }; }
+        result = { status: resp.status, data: data };
+      }
+    } catch (_err) { result = { status: 0, data: { ok: false, error: "network_unavailable" } }; }
+    if (!currentRequest(scope) || (valid && !valid())) return { status: 409, data: { ok: false, error: "stale_view" } };
+    if (!result || !result.data || typeof result.data !== "object") result = { status: result ? result.status : 0, data: { ok: false, error: "invalid_json" } };
+    if (result.status === 409 && ["stale_response", "stale_view", "session_not_ready"].includes(result.data.error)) return result;
+    if (method === "GET" && /^\/history(?:\?|$)/.test(path) && result.data.pg_connected === false) result = {status:503,data:{...result.data,ok:false,error:result.data.detail || "history_database_unavailable"}};
+    if (method === "GET" && (result.status !== 200 || !result.data.ok) &&
+        (!(options && options.preserveOnError) || [401,403].includes(result.status))) {
+      clearLiveData();
+      if (result.status === 401) { E.state.simMode = "sso_login"; E.state.csrfToken = ""; }
+      else E.state.apiError = "读取 " + path.split("?")[0] + " 失败（" + (result.data.error || result.status) + "）。请重新加载。";
+      E.renderAll();
+    }
+    return result;
+  }
+  function requestContext(){return {state:E.state,view:viewKey(),session:E.session || null,ticket:E.session?E.session.capture():null};}
+  function currentRequest(scope){return !!scope && scope.state===E.state && scope.view===viewKey() && (!scope.ticket || (scope.session===E.session && E.session.isCurrent(scope.ticket)));}
+  function pitfallRequest(method, params, valid) {
+    if (typeof valid !== 'function' || !valid()) return Promise.resolve({status:409,data:{ok:false,error:'stale_view'}});
+    if (method === 'GET') return req(method, '/pitfall-binding' + qs(params), undefined, valid, {preserveOnError:true});
+    return req(method, '/pitfall-binding', params, valid);
+  }
+
+  function historyRelations(block) {
+    const meta={};
+    if (typeof block.display_title==='string' && block.display_title.trim()) meta.displayTitle=block.display_title;
+    if (block.thread_kind) meta.threadKind=block.thread_kind;
+    if ('parent_block_id' in block) meta.parentBlockId=block.parent_block_id;
+    if (typeof block.native_session_id==='string') meta.nativeSessionId=block.native_session_id;
+    if (typeof block.parent_session_id==='string') meta.parentSessionId=block.parent_session_id;
+    if (Array.isArray(block.child_blocks)) {
+      const seen=new Set();
+      meta.children=block.child_blocks.filter(child=>{
+        if (!child || typeof child.block_id!=='string' || !child.block_id || seen.has(child.block_id)) return false;
+        seen.add(child.block_id); return true;
+      }).map(child=>({id:child.block_id,title:child.display_title || child.title || ''}));
+    }
+    return meta;
+  }
+  function historyMetadata(block) {
+    const count = value => Number.isInteger(value) && value >= 0 ? value : null;
+    return { firstAt: block.observed_first_at ?? null, lastAt: block.observed_last_at ?? null,
+      turns: count(block.turn_count), messageCount: count(block.message_count), timeBasis: block.time_basis || null, ...historyRelations(block) };
+  }
+
+  function normalizeExp(n) {
+    return {
+      id: n.id, category: n.category, kind: n.kind || "pitfall",
+      origin: n.origin || "manual", model: n.source_model || n.model || "unknown",
+      status: n.status || "active", revision: n.revision || 1,
+      problem: n.problem, solution: n.solution,
+      reusable: n.reusable_experience || n.reusable || "",
+      misbelief: n.misbelief || "", scope: n.scope || {},
+      evidence: n.evidence || [], evidenceCount: n.evidence_count || (n.evidence ? n.evidence.length : 0),
+      occurrenceCount: n.occurrence_count || 1, importance: n.importance || 5,
+      pinned: !!n.pinned, betaA: n.confidence_a == null ? null : n.confidence_a, betaB: n.confidence_b == null ? null : n.confidence_b,
+      stability: n.stability == null ? null : n.stability, updatedAt: (n.updated_at || "").slice(0, 16)
+    };
+  }
+
+  function normalizeProp(p) {
+    const ev = (p.evidence_preview && p.evidence_preview[0]) || {};
+    return {
+      uid: p.uid, groupSize: Number(p.group_size) || 1, track: p.source_track || "live", model: p.model || "unknown",
+      agent: p.agent_client || "pipeline", category: p.category, kind: p.kind || "pitfall",
+      problem: p.problem, solution: p.solution, reusable: p.reusable_experience || "",
+      misbelief: p.misbelief || "", scope: p.scope || {},
+      evidence: { ref: ev.ref || "", event: 0, snippet: ev.quote || "" },
+      op: p.op, gateVerdict: p.gate_verdict, gateReason: p.gate_reason || "",
+      confidence: p.gate_confidence ?? null,
+      gateChain: p.gate_chain || null, review: p.review || null,
+      l0Warnings: [], status: p.review ? (p.review.user_verdict === "reject" ? "rejected" : "approved")
+        : (p.state === "review" ? "pending" : p.state === "accepted" ? "approved" : "closed"),
+      rejectReason: p.review ? p.review.user_reason : null
+    };
+  }
+
+  E.api = {
+    async bootstrap(options) {
+      if (!canProbeServer()) return false;
+      let current = () => true;
+      try {
+        if (E.session && !(options && options.statusKnown) && !await E.session.check({resume:false})) return true;
+        const session = E.session, startup=session?session.capture(false):null;
+        const s = E.state, wantedLibrary = s.libraryCtx;
+        s.libraryEpoch = (s.libraryEpoch || 0) + 1;
+        const epoch = s.libraryEpoch;
+        current = () => s===E.state && s.libraryEpoch===epoch && (!startup || (session===E.session && session.isCurrent(startup)));
+        clearLiveData(); s.apiError = null; s.apiMode = "loading"; s.simMode = "normal";
+        if (session) { session.dataReady=false; session.syncHeader(); }
+        E.renderAll();
+        const res = await req("GET", "/me");
+        if(!current())return true;
+        if (res.status === 401) {
+          E.state.apiMode = "live";
+          E.state.simMode = "sso_login";
+          E.renderAll();
+          return true;
+        }
+        if (res.status !== 200 || !res.data.ok) {
+          if(res.status===409 && ["stale_response", "stale_view"].includes(res.data.error))return true;
+          if(E.session && E.session.isReady())E.session.block('unavailable');
+          else { s.apiMode="error"; E.renderAll(); }
+          return !!E.session;
+        }
+        s.apiMode = "live";
+        s.csrfToken = res.data.csrf_token || "";
+        s.currentUser = res.data.current_user || null;
+        s.ownerId = (res.data.current_user && res.data.current_user.id) || "";
+        s.livePolicy = res.data.policy || {};
+        s.policyLocks = Object.keys(s.livePolicy).map(function (key) { return { key: key, val: s.livePolicy[key], desc: key, locked: false }; });
+        s.availableLibraries = res.data.libraries || [];
+        if (!s.availableLibraries.some(function(lib){return lib.id===wantedLibrary;})) {
+          s.libraryCtx = s.ownerId;
+          if(E.session)E.session.discardDraft();
+        } else s.libraryCtx = wantedLibrary;
+        this.syncLibrarySelect();
+        await this.loadOverview();
+        if(!current())return true;
+        if (!s.apiError && s.simMode !== "sso_login") await this.loadTab(s.route);
+        if(!current())return true;
+        if (s.apiError || s.simMode === "sso_login") {
+          if (E.session && E.session.isReady()) E.session.block('unavailable');
+          return !!E.session;
+        }
+        if(E.session && !E.session.isReady())return true;
+        if(E.session){E.session.dataReady=true;E.session.syncHeader();}
+        E.renderAll();
+        if(E.session)E.session.restoreDraft();
+        return true;
+      } catch (_err) {
+        if (!current()) return true;
+        if(E.session){E.session.block('unavailable');return true;}
+        E.state.apiMode = "error";
+        E.state.apiError = "页面数据加载失败，请重新加载。";
+        E.renderAll();
+        return false;
+      }
+    },
+
+    async switchLibrary(library, targetRoute) {
+      if (E.session && !E.session.switchLibrary(library)) return false;
+      const s = E.state;
+      s.libraryCtx = library;
+      s.libraryEpoch = (s.libraryEpoch || 0) + 1;
+      const targetLib = (s.availableLibraries || []).find(function (lib) { return lib.id === library; }) || null;
+      if (targetRoute) {
+        s.route = targetRoute;
+      } else if (library !== s.ownerId && targetLib) {
+        const expOnly = ["experiences", "evolution", "skills", "delivery"];
+        const histOnly = ["history", "projects", "attribution"];
+        const ownerOps = ["review-inbox", "pipelines"];
+        const canOps = !!(s.currentUser && s.currentUser.is_admin === true && targetLib.can_read_experience);
+        let routeOk = true;
+        if (ownerOps.indexOf(s.route) >= 0 && !canOps) routeOk = false;
+        else if (expOnly.indexOf(s.route) >= 0 && !targetLib.can_read_experience) routeOk = false;
+        else if (histOnly.indexOf(s.route) >= 0 && !targetLib.can_read_history) routeOk = false;
+        if (!routeOk) {
+          s.route = targetLib.can_read_history ? "history" : (targetLib.can_read_experience ? "experiences" : "overview");
+        }
+      }
+      const scope = requestContext();
+      clearLiveData(); s.apiError = null; s.pageLoading = true; E.renderAll();
+      E.closeDrawer();
+      await this.loadOverview();
+      if (!currentRequest(scope)) return false;
+      if (!s.apiError && s.simMode !== "sso_login") await this.loadTab(s.route);
+      if (!currentRequest(scope)) return false;
+      s.pageLoading = false;
+      if (s.apiError || s.simMode === "sso_login") {
+        if (E.session && E.session.isReady()) E.session.block('unavailable');
+        else E.renderAll();
+        return false;
+      }
+      this.syncLibrarySelect();
+      if (E.session) { E.session.dataReady=true; E.session.syncHeader(); }
+      E.renderAll();
+      if (E.session) E.session.restoreDraft();
+      return true;
+    },
+
+    syncLibrarySelect() {
+      if (typeof root.document === "undefined" || !E.state.availableLibraries) return;
+      const sel = root.document.getElementById("ctx-lib-sel");
+      if (!sel) return;
+      sel.innerHTML = E.state.availableLibraries.map(function (lib) {
+        const isSelf = lib.id === E.state.ownerId;
+        let suffix = " (他人授权 · 只读)";
+        if (isSelf) suffix = " (个人主库 · 可读写)";
+        else if (lib.can_read_experience && lib.can_read_history) suffix = " (只读 · 经验+历史)";
+        else if (lib.can_read_history) suffix = " (只读 · 仅历史)";
+        else if (lib.can_read_experience) suffix = " (只读 · 仅经验)";
+        const label = (lib.display_name || lib.id) + suffix;
+        return '<option value="' + E.esc(lib.id) + '"' + (E.state.libraryCtx === lib.id ? " selected" : "") + ">" + E.esc(label) + "</option>";
+      }).join("");
+    },
+
+    async loadOverview(options) {
+      const requestScope=requestContext();
+      if (E.state.apiMode !== "live") return;
+      const s = E.state;
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const res = await req("GET", "/overview" + qs({ owner_id: oid }), undefined, undefined, options);
+      if(!currentRequest(requestScope))return null;
+      if (res.status === 200 && res.data.ok) {
+        if (Array.isArray(res.data.libraries)) {
+          s.availableLibraries = res.data.libraries;
+          this.syncLibrarySelect();
+        }
+        const metrics = Object.assign({}, res.data.metrics || {});
+        metrics.experience_restricted = !!res.data.experience_restricted;
+        metrics.can_inspect_owner_ops = !!res.data.can_inspect_owner_ops;
+        if (res.data.category_counts && typeof res.data.category_counts === "object") {
+          metrics._categoryCounts = res.data.category_counts;
+        }
+        s.liveMetrics = metrics;
+        s.overviewNotes = Array.isArray(res.data.overview_notes) ? res.data.overview_notes.map(normalizeExp) : [];
+        s.overviewReputation = Array.isArray(res.data.model_reputation) ? res.data.model_reputation : [];
+        s.overviewCircuits = Array.isArray(res.data.circuits) ? res.data.circuits : [];
+        s.changesStream = [];
+        if (res.data.interception_funnel) s.interceptionFunnel = res.data.interception_funnel;
+        if (res.data.policy && typeof res.data.policy.shadow_mode === "boolean") s.shadowMode = res.data.policy.shadow_mode;
+        if (Array.isArray(res.data.circuits)) {
+          s.r9Tripped = res.data.circuits.some(function (c) { return !!c.paused; });
+        }
+        if (Array.isArray(res.data.recent_events)) {
+          s.changesStream = res.data.recent_events.map(function (e) {
+            return {
+              seq: e.seq, actor: e.agent_client || s.ownerId, model: e.model || "unknown",
+              noteId: e.note_id, action: e.action, ts: (e.created_at || "").slice(0, 16)
+            };
+          });
+          s.changesCursor = s.changesStream.length ? s.changesStream[0].seq : 0;
+        }
+        return true;
+      }
+      return false;
+    },
+
+    scheduleExperienceSearch() {
+      ++experienceEpoch;
+      clearTimeout(experienceTimer);
+      const scope = requestContext();
+      E.state.expOffset = 0; E.state.expLoading = true; E.renderAll();
+      experienceTimer = setTimeout(() => {
+        if (currentRequest(scope) && E.state.apiMode === "live") this.loadExperiences().then(() => E.renderAll());
+      }, 280);
+    },
+
+    async loadExperiences(options) {
+      const requestScope=requestContext();
+      if (E.state.apiMode !== "live") return;
+      clearTimeout(experienceTimer);
+      const epoch=++experienceEpoch, signature=experienceSignature();
+      const valid=()=>currentRequest(requestScope) && epoch===experienceEpoch && signature===experienceSignature();
+      const s=E.state, f=s.expFilters;
+      s.expLoading=true;
+      const oid=s.libraryCtx===s.ownerId ? "" : s.libraryCtx;
+      const st=(typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite()) ? f.status : "active";
+      const res=await req("GET", "/experiences"+qs({owner_id:oid,category:f.category,
+        origin:f.origin,status:st,q:f.q,limit:60,offset:s.expOffset || 0}), undefined, valid, options);
+      if (!valid()) return null;
+      s.expLoading=false;
+      if (res.status===200 && res.data.ok) {
+        s.experiences=(res.data.items || []).map(normalizeExp);
+        s.expTotal=res.data.total; s.expCategoryCounts=res.data.category_counts;
+        s.expDiagnostics=res.data.diagnostics || null; s.apiError=null;
+        if (res.data.interception_funnel) s.interceptionFunnel=res.data.interception_funnel;
+        return true;
+      }
+      return false;
+    },
+
+    async loadInterceptions() {
+      const requestScope=requestContext();
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (E.state.apiMode !== "live" || !canOps) return;
+      const s=E.state, f = s.intFilters;
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const res = await req("GET", "/interceptions" + qs({ owner_id: oid, layer: f.layer, track: f.track, category: f.category, q: f.q }));
+      if(!currentRequest(requestScope))return null;
+      if (res.status === 200 && res.data.ok) {
+        s.interceptions = res.data.items || [];
+        if (res.data.funnel) s.interceptionFunnel = res.data.funnel;
+      }
+    },
+
+    async loadInbox(options) {
+      const keepReveal = !!(options && options.keepReveal);
+      const requestScope=requestContext();
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (E.state.apiMode !== "live" || !canOps) return;
+      const s=E.state;
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const track = s.inboxTrack;
+      const view = s.inboxView || "actionable";
+      const cursors = s.inboxCursors || [];
+      const after = cursors[cursors.length - 1] || "";
+      const epoch = ++inboxEpoch;
+      const valid = () => currentRequest(requestScope) && epoch === inboxEpoch && track === s.inboxTrack;
+      const res = await req("GET", "/review-inbox" + qs({ owner_id: oid, source_track: track, view, after }), undefined, valid);
+      if (!valid()) return;
+      if (res.status === 200 && res.data.ok) {
+        if (!keepReveal) s.revealedProposal = null;
+        const items = res.data.items || [];
+        if (!items.length && after) {
+          s.inboxCursors = [];
+          return this.loadInbox(options);
+        }
+        const old = new Map(s.proposals.map(p => [p.uid, p]));
+        s.proposals = items.map(normalizeProp);
+        for (const p of s.proposals) {
+          const draft = old.get(p.uid);
+          if (draft && p.status === "pending") {
+            p.reasonDraft = draft.reasonDraft || p.reasonDraft;
+            if (draft._edited) Object.assign(p, {problem:draft.problem, solution:draft.solution, reusable:draft.reusable, _edited:true});
+          }
+        }
+        s.inboxNext = res.data.next_cursor || null;
+        const counts = res.data.counts;
+        if (counts) {
+          s.liveMetrics = Object.assign({}, s.liveMetrics, {pending_live: counts.live, pending_backfill: counts.backfill});
+        }
+        s.selectedProposalUids = (s.selectedProposalUids || []).filter(uid => s.proposals.some(p => p.uid === uid && p.status === "pending"));
+        if (res.data.track_agreement) s.trackAgreement = res.data.track_agreement;
+        s.shadowMode = !!res.data.shadow_mode;
+        const chosen = (keepReveal && s.revealedProposal)
+          ? s.proposals.find(p => p.track===track)
+          : (s.proposals.find(p => p.track===track && p.uid===s.selectedProposalUid) || s.proposals.find(p => p.track===track));
+        if (chosen) await this.loadReviewGuidance(chosen.uid);
+      }
+    },
+
+    async loadReviewSources(p, after = "") {
+      const hasProp = () => E.state.proposals.includes(p) || E.state.revealedProposal === p;
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (!canOps || !hasProp() || p.sourcesLoading) return;
+      const ctx = requestContext();
+      const valid = () => currentRequest(ctx) && hasProp();
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      p.sourcesLoading = true;
+      p.sourcesError = "";
+      const res = await req("GET", "/review-inbox/sources" + qs({owner_id: oid, proposal_uid:p.uid, after}),
+        undefined, valid, {preserveOnError:true});
+      if (!valid()) return;
+      p.sourcesLoading = false;
+      if (res.status === 200 && res.data.ok) {
+        p.sources = (after ? p.sources || [] : []).concat(res.data.items || []);
+        p.sourcesNext = res.data.next_cursor || null;
+      } else {
+        p.sourcesError = res.status === 404 ? "队列已变化，请重新打开审阅箱。" : "读取来源失败，请重试。";
+      }
+      E.renderAll({onlyDetail:true});
+    },
+
+    async loadReviewGuidance(uid) {
+      if (typeof uid !== "string" || !uid) return;
+      const ctx=requestContext(), p=E.state.proposals.find(x=>x.uid===uid);
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (!p || p.guidance || !canOps) return;
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res=await req("GET","/review-inbox/guidance"+qs({owner_id: oid, proposal_uid:uid}));
+      if (!currentRequest(ctx) || !E.state.proposals.includes(p)) return;
+      if (res.status===200 && res.data.ok) {
+        p.guidance=res.data.items || [];
+        const node=root.document?.getElementById("review-guidance-"+uid);
+        if (node) node.innerHTML=E.reviewGates.guidance(p);
+      }
+    },
+
+    async loadTab(route) {
+      const requestScope=requestContext();
+      if (E.state.apiMode !== "live") return;
+      E.state.apiError = null;
+      if (route === "overview") await this.loadOverview();
+      else if (route === "review-inbox") await this.loadInbox();
+      else if (route === "pipelines" || (route === "experiences" && E.state.expSubtab === "pipelines")) {
+        await this.loadPipeline();
+        if(!currentRequest(requestScope))return null;
+      } else if (route === "experiences") {
+        if (E.state.expSubtab === "interceptions") await this.loadInterceptions();
+        else await this.loadExperiences();
+      } else if (route === "projects") {
+        await this.loadAttributionRules();
+      } else if (route === "history") {
+        if (E.state.histSubtab === "attribution") await Promise.all([this.loadHistory(), this.loadAttributionRules()]);
+        else await this.loadHistory();
+      }
+      else if (route === "evolution" || route === "skills" || route === "delivery") await this.loadEvolutionAndSkills();
+      else if (route === "control") await this.loadControl();
+      if(!currentRequest(requestScope))return null;
+      E.renderAll();
+    },
+
+    async loadPipeline() {
+      const requestScope=requestContext();
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite();
+      if (E.state.apiMode !== "live" || !canOps) return;
+      const s = E.state;
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const res = await req("GET", "/pipeline" + qs({ owner_id: oid }));
+      if(!currentRequest(requestScope))return null;
+      if (res.status === 200 && res.data.ok) {
+        s.livePipeline = res.data;
+        s.llmCalls = [];
+        if (Array.isArray(res.data.circuits)) {
+          s.r9Tripped = res.data.circuits.some(function (c) { return !!c.paused; });
+        }
+        if (Array.isArray(res.data.llm_usage)) {
+          s.llmCalls = res.data.llm_usage.map(function (c, i) {
+            return {
+              id: i + 1, track: c.track, stage: c.stage, model: c.model,
+              inTok: c.input_tokens || 0, outTok: c.output_tokens || 0,
+              cost: Number(c.cost_estimate || 0), outcome: (c.calls || 0) + " calls", ref: "-"
+            };
+          });
+        }
+      }
+    },
+
+    async loadBlockTurns(blockId, more) {
+      const requestScope=requestContext(), s=E.state;
+      if(s.apiMode!=="live" || !blockId)return;
+      const blk=s.historyBlocks.find(b=>b.id===blockId);
+      if(!blk || blk._turnsLoading || (more && blk._hasMore===false))return;
+      if(!more && blk._turnsLoaded)return;
+      let offset=more && blk._turnsLoaded?(blk._nextOffset || 0):0;
+      const limit=40;
+      const valid=()=>currentRequest(requestScope) && s.historyBlocks.includes(blk);
+      blk._turnsLoading=true;blk._turnsError=null;
+      try {
+        const pageRequest=(position,revision)=>req("GET", "/history"+qs({view:"turns",block_id:blockId,owner_id:s.libraryCtx===s.ownerId?"":s.libraryCtx,limit,offset:position,expected_revision:revision}),undefined,valid,{preserveOnError:true});
+        let res=await pageRequest(offset,offset?blk._turnsRevision:undefined);
+        if(valid() && offset && res.status===409 && res.data?.error==="history_revision_changed") {
+          offset=0;
+          res=await pageRequest(0,undefined);
+        }
+        if(!valid())return;
+        if(res.status!==200 || !res.data.ok || res.data.pg_connected===false || !Array.isArray(res.data.messages)) {
+          blk._turnsError="消息读取失败，已显示内容保留，请重试。";return;
+        }
+        const page=res.data.messages;
+        blk._turnsRevision=res.data.indexed_revision;
+        Object.assign(blk, historyRelations(res.data));
+        if (Number.isInteger(res.data.total_messages)) blk.messageCount=res.data.total_messages;
+        blk.messages=offset?(blk.messages || []).concat(page):page;
+        blk.timeBasis=res.data.time_basis || blk.timeBasis || null;
+        blk.transcript=blk.messages.map(m=>(m.role==="assistant"?"助手":m.role==="user"?"用户":m.role || "消息")+"："+String(m.content || ""));
+        blk.transcriptTimes=blk.messages.map(m=>m.recorded_at ?? null);
+        blk.transcriptTimeBases=blk.messages.map(m=>m.time_basis || blk.timeBasis);
+        blk._nextOffset=Number.isInteger(res.data.next_offset)?res.data.next_offset:offset+page.length;
+        blk._hasMore=typeof res.data.has_more==="boolean"?res.data.has_more:page.length===limit;
+        blk._turnsLoaded=true;
+      } finally {blk._turnsLoading=false;}
+    },
+
+    async loadHistory() {
+      const requestScope=requestContext();
+      if (E.state.apiMode !== "live") return;
+      const s = E.state;
+      const grp = s.histGrouping === "workspace" ? "workspace" : "project";
+      const incCh = grp === "project" && s.histIncludeChildren ? "1" : "";
+      const epoch=++historyEpoch;let signature=historySignature();
+      const valid=()=>currentRequest(requestScope) && epoch===historyEpoch && signature===historySignature();
+      const view = viewKey();
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const res = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "projects", grouping: grp, include_children: incCh, owner_id: oid }), undefined, valid);
+      if (!valid() || view !== viewKey() || res.status !== 200 || !res.data.ok) return;
+      s.liveHistory = res.data;
+      const seen = {};
+      const projs = (res.data.projects || []).map(function (p) {
+        const key = p.project;
+        seen[grp + ":" + key] = true;
+        return {
+          key: key, title: p.display_name || key, sessions: p.block_count || 0,
+          blocks: p.total_block_count ?? p.block_count ?? 0, matchedBlocks:p.block_count || 0, deleted: p.status === "deleted", kind: grp, workspacePath: p.workspace_path || "",
+          memoryCount: p.memory_count || 0,
+          boundWorkspaces: Array.isArray(p.bound_workspaces) ? p.bound_workspaces : [],
+          aliases: Array.isArray(p.aliases) ? p.aliases : [],
+          childProjects: Array.isArray(p.child_projects) ? p.child_projects : [],
+          parentProject: p.parent_project || "",
+          originFolders: Array.isArray(p.origin_folders) ? p.origin_folders : [],
+          lastAt: (p.last_at || "").slice(0, 16)
+        };
+      });
+      if (E.canWrite()) {
+        const tRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "trash", owner_id: oid }), undefined, valid);
+        if (!valid() || view !== viewKey() || tRes.status !== 200 || !tRes.data.ok) return;
+        if (tRes.status === 200 && tRes.data.ok) {
+          (tRes.data.items || []).forEach(function (it) {
+            if (it.kind === "project" || it.kind === "workspace") {
+              const k = it.project || it.key;
+              const hit = projs.find(function (p) { return p.key === k && p.kind === it.kind; });
+              if (hit) hit.deleted = true;
+              else if (k && !seen[it.kind + ":" + k]) {
+                seen[it.kind + ":" + k] = true;
+                projs.push({ key: k, title: it.title || k, sessions: it.block_count || 0, blocks: it.total_block_count ?? it.block_count ?? 0, matchedBlocks:it.block_count || 0, deleted: true, kind: it.kind, workspacePath: it.workspace_path || "", memoryCount: 0, boundWorkspaces: [], aliases: [], childProjects: [], originFolders: [], lastAt: (it.deleted_at || "").slice(0, 16) });
+              }
+            }
+          });
+        }
+      }
+      s.historyProjects = projs;
+      const active=projs.filter(p=>!p.deleted);
+      if(!active.some(p=>p.key===s.selectedProjectKey))s.selectedProjectKey=active[0]?.key || null;
+      signature=historySignature();
+      const q = (s.histQuery || "").trim();
+      const mapOrigin = function (item) {
+        return {
+          originWorkspaceKey: item.origin_workspace_key || "",
+          originWorkspaceName: item.origin_workspace_name || "",
+          originWorkspacePath: item.origin_workspace_path || item.workspace_path || "",
+          attributionSource: item.attribution_source || "",
+          viaChildProject: item.via_child_project || "",
+          viaChildDisplayName: item.via_child_display_name || "",
+        };
+      };
+      if (s.histScope === "unassigned" && !q) {
+        s.histCurrentProjectMeta = null;
+        const uRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "unassigned", grouping: grp, include_children: incCh, owner_id: oid }), undefined, valid);
+        if (!valid() || view !== viewKey() || uRes.status !== 200 || !uRes.data.ok) return;
+        if (uRes.status === 200 && uRes.data.ok) {
+          s.historyBlocks = (uRes.data.blocks || []).map(function (b) {
+            return {
+              id: b.block_id, project: null, workspacePath: b.workspace_path || "", workspaceReason: b.reason || "", title: b.title || b.block_id,
+              sourceRef: "pg:" + b.block_id, ...historyMetadata(b), ...mapOrigin(b),
+              bm25: 0, trgm: 0, vector: 0, rrf: 1, hasAttachment: false, attachmentBytes: 0, transcript: []
+            };
+          });
+        }
+      } else if (q && s.histScope !== "trash") {
+        if(s.histScope === "projects" && s.histSearchRange !== "all" && !s.selectedProjectKey){s.historyBlocks=[];s.selectedBlockId=null;return;}
+        const sRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "search", grouping: grp, include_children: incCh, scope: s.histScope === "unassigned" ? "unassigned" : "", project: s.histScope === "projects" && s.histSearchRange !== "all" ? s.selectedProjectKey : "", q: q, owner_id: oid }), undefined, valid);
+        if (!valid() || view !== viewKey() || sRes.status !== 200 || !sRes.data.ok) return;
+        if (sRes.status === 200 && sRes.data.ok) {
+          s.historyBlocks = (sRes.data.items || []).map(function (it) {
+            return {
+              id: it.block_id, project: (it.projects && it.projects[0]) || null, workspacePath: it.workspace_path || "", workspaceReason: it.reason || "",
+              title: it.title || it.block_id, sourceRef: "pg:" + it.block_id, ...historyMetadata(it), ...mapOrigin(it),
+              bm25: 0, trgm: 0, vector: 0, rrf: Math.min(1, Number(it.score || 0.5)),
+              hasAttachment: false, attachmentBytes: 0, transcript: it.snippet ? ["摘要：" + it.snippet] : []
+            };
+          });
+        }
+      } else if (s.histScope !== "trash") {
+        const activeProjs = projs.filter(function (p) { return !p.deleted; });
+        const curKey = activeProjs.some(function (p) { return p.key === s.selectedProjectKey; })
+          ? s.selectedProjectKey : (activeProjs[0] && activeProjs[0].key);
+        s.selectedProjectKey = curKey || null;
+        if (curKey) {
+          const pRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "project", grouping: grp, include_children: incCh, project_id: curKey, owner_id: oid }), undefined, valid);
+          if (!valid() || view !== viewKey() || pRes.status !== 200 || !pRes.data.ok) return;
+          if (pRes.status === 200 && pRes.data.ok) {
+            s.histCurrentProjectMeta = pRes.data.project || null;
+            s.historyBlocks = (pRes.data.blocks || []).map(function (b) {
+              return {
+                id: b.block_id, project: curKey, workspacePath: b.workspace_path || (activeProjs.find(p => p.key === curKey) || {}).workspacePath || "", title: b.title || b.block_id,
+                sourceRef: "pg:" + b.block_id, ...historyMetadata(b), ...mapOrigin(b),
+                bm25: 0, trgm: 0, vector: 0, rrf: 1, hasAttachment: false, attachmentBytes: 0, transcript: []
+              };
+            });
+          }
+        } else { s.historyBlocks = []; s.histCurrentProjectMeta = null; }
+      }
+      if (grp === "project" && s.histProjectMode === "memories" && s.selectedProjectKey) {
+        this.loadProjectMemories(false).then(function () { if (valid()) E.renderAll(); });
+      }
+      if (s.historyBlocks.length && (!s.selectedBlockId || !s.historyBlocks.some(function (b) { return b.id === s.selectedBlockId; }))) {
+        s.selectedBlockId = s.historyBlocks[0].id;
+      }
+      if (s.selectedBlockId && s.histScope !== "trash") {
+        await this.loadBlockTurns(s.selectedBlockId);
+        if(!valid())return null;
+      }
+    },
+
+    async loadProjectMemories(append) {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const s = E.state;
+      const proj = s.selectedProjectKey;
+      if (!proj) { s.histMemoriesData = null; return null; }
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const prevItems = append && s.histMemoriesData && s.histMemoriesData.project === proj ? (s.histMemoriesData.items || []) : [];
+      const offset = append ? prevItems.length : 0;
+      s.histMemoriesLoading = true;
+      const res = await req("GET", "/history" + qs({
+        ...historyDateQuery(),
+        view: "memories",
+        grouping: "project",
+        project_id: proj,
+        include_children: s.histIncludeChildren ? 1 : 0,
+        include_history: s.histMemIncludeHistory ? 1 : 0,
+        content_type: s.histMemType || "",
+        q: (s.histMemQuery || "").trim(),
+        order: s.histMemOrder === "asc" ? "asc" : "desc",
+        offset: offset,
+        limit: 80,
+        owner_id: oid,
+      }));
+      if (!currentRequest(requestScope)) return null;
+      s.histMemoriesLoading = false;
+      if (res.status !== 200 || !res.data || !res.data.ok) return null;
+      if (append && prevItems.length) {
+        res.data.items = prevItems.concat(res.data.items || []);
+      }
+      s.histMemoriesData = res.data;
+      return res.data;
+    },
+
+    async loadScatteredSuggestions(projectKey, queryText, scope) {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const s = E.state;
+      const proj = String(projectKey || s.attrActiveTarget || s.selectedProjectKey || "").trim();
+      if (!proj) { s.attrScanData = null; return null; }
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      s.attrScanLoading = true;
+      const res = await req("GET", "/history" + qs({
+        view: "scattered",
+        grouping: "project",
+        project_id: proj,
+        q: String(queryText != null ? queryText : (s.attrScanQuery || "")).trim(),
+        scope: String(scope || "all"),
+        limit: 80,
+        owner_id: oid,
+      }));
+      if (!currentRequest(requestScope)) return null;
+      s.attrScanLoading = false;
+      if (res.status !== 200 || !res.data || !res.data.ok) return null;
+      s.attrScanData = res.data;
+      return res.data;
+    },
+
+    async fetchProjectBlocks(projectKey) {
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("GET", "/history" + qs({
+        view: "project",
+        project_id: String(projectKey || ""),
+        grouping: "project",
+        include_children: "0",
+        owner_id: oid,
+      }));
+      return (res.status === 200 && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || ("http_" + res.status) };
+    },
+
+    async fetchProjectMemories(projectKey, opts) {
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const o = opts && typeof opts === "object" ? opts : {};
+      const res = await req("GET", "/history" + qs({
+        view: "memories",
+        grouping: "project",
+        project_id: String(projectKey || ""),
+        include_children: "0",
+        include_history: o.includeHistory ? "1" : "0",
+        content_type: o.contentType || "",
+        q: o.q || "",
+        order: o.order || "desc",
+        offset: String(Math.max(0, Number(o.offset) || 0)),
+        limit: String(Math.min(200, Math.max(1, Number(o.limit) || 200))),
+        owner_id: oid,
+      }));
+      return (res.status === 200 && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || ("http_" + res.status) };
+    },
+
+    async fetchBlockTurns(blockId, offset, limit) {
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("GET", "/history" + qs({
+        view: "turns",
+        block_id: String(blockId || ""),
+        offset: String(Math.max(0, Number(offset) || 0)),
+        limit: String(Math.min(200, Math.max(1, Number(limit) || 100))),
+        owner_id: oid,
+      }));
+      return (res.status === 200 && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || ("http_" + res.status) };
+    },
+
+    async postHistoryManage(action, payload) {
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("POST", "/history/manage", { ...(payload || {}), action: action, owner_id: oid });
+      return (res.status === 200 && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || ("http_" + res.status) };
+    },
+
+    async loadAttributionRules() {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("GET", "/history" + qs({ view: "attribution_rules", grouping: "project", owner_id: oid }));
+      if (!currentRequest(requestScope) || res.status !== 200 || !res.data.ok) return null;
+      E.state.histAttributionRules = res.data;
+      return res.data;
+    },
+
+    async mutateHistoryAttribution(action, payload, okMsg) {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("POST", "/history/manage", { ...(payload || {}), action: action, owner_id: oid });
+      if (!currentRequest(requestScope)) return null;
+      if (res.status !== 200 || !res.data.ok) {
+        E.toast("项目归属操作失败：" + ((res.data && res.data.error) || res.status), "danger");
+        return null;
+      }
+      const doc = root.document;
+      const leftTop = doc?.getElementById("attr-left-list")?.scrollTop || 0;
+      const rightTop = doc?.getElementById("attr-right-list")?.scrollTop || 0;
+      const pmTop = doc?.getElementById("pm-stage-scroll")?.scrollTop || 0;
+      await Promise.all([this.loadHistory(), this.loadAttributionRules()]);
+      if (!currentRequest(requestScope)) return null;
+      const syncNote = typeof E.formatDbSyncSummary === "function" ? E.formatDbSyncSummary(res.data.db_sync) : "";
+      E.toast((okMsg || "项目归属已更新") + syncNote);
+      E.renderAll();
+      if (doc) {
+        const nl = doc.getElementById("attr-left-list");
+        const nr = doc.getElementById("attr-right-list");
+        const np = doc.getElementById("pm-stage-scroll");
+        if (nl) nl.scrollTop = leftTop;
+        if (nr) nr.scrollTop = rightTop;
+        if (np) np.scrollTop = pmTop;
+      }
+      return res.data;
+    },
+
+    async manageHistoryProject(action, key, title) {
+      const requestScope=requestContext();
+      const project = E.state.historyProjects.find(function (p) { return p.key === key; });
+      const kind = project && project.kind === "workspace" ? "workspace" : "project";
+      const res = await req("POST", "/history/manage", { action: action, kind: kind, project: key, key: key, title: title });
+      if(!currentRequest(requestScope))return null;
+      if (res.status !== 200 || !res.data.ok) {
+        E.toast("历史" + (kind === "workspace" ? "文件夹" : "项目") + "操作失败：" + (res.data.error || res.status), "danger");
+        return false;
+      }
+      await this.loadHistory();
+      if(!currentRequest(requestScope))return null;
+      E.toast((kind === "workspace" ? "文件夹" : "项目") + (action === "delete" ? "已移入回收站" : "已恢复正常展示"));
+      E.renderAll();
+      return true;
+    },
+
+    async loadEvolutionAndSkills() {
+      const requestScope=requestContext();
+      if (E.state.apiMode !== "live") return;
+      const epoch = ++evolutionEpoch;
+      const valid = () => currentRequest(requestScope) && epoch === evolutionEpoch;
+      const s = E.state;
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : !oid;
+      const effects = s.ownerId && canOps && s.route === "evolution" && s.evoSubtab === "metrics";
+      const pitfalls = s.ownerId && canOps && s.route === "evolution" && s.evoSubtab === "errsig";
+      const res = await req("GET", "/evolution-and-skills" + qs({ owner_id: oid, include_effects: effects ? 1 : undefined, include_pitfalls: pitfalls ? 1 : undefined }), undefined, valid);
+      if(!valid())return null;
+      if (res.status === 200 && res.data.ok) {
+        s.liveEvolution = res.data;
+        const cat = res.data.skills_catalog || {};
+        s.skills = [];
+        if (Array.isArray(cat.rows)) {
+          s.skills = cat.rows.map(function (r) {
+            const pTitle = (r.presentation && r.presentation.title) || r.name;
+            const cName = (r.categories && r.categories[0]) || r.origin || "官方技能";
+            return {
+              id: r.id || r.name, name: r.name, title: pTitle, category: cName,
+              lifecycle: "catalog", tokenCost: null,
+              summary: (r.presentation && r.presentation.description) || r.description || "", attachedPitfalls: [], linuxSynced: null,
+              winMode: "安装与分发状态尚未核验", catalogSource: r.source || r.origin || "", fileCount: r.file_count,
+              evalReport: null,
+              mdPreview: null
+            };
+          });
+        }
+        return true;
+      }
+      s.liveEvolution = null;
+      if (effects && res.status === 503 && String(res.data.error || '').startsWith('pg_')) {
+        s.apiError = '暂时无法读取 PostgreSQL 中的个人效果指标（' + res.data.error + '）。请重新加载。';
+        E.renderAll();
+      }
+      return false;
+    },
+
+    async setGateControl(action, revision) {
+      const scope = requestContext(), s = E.state;
+      if (s.apiMode !== 'live' || !E.canWrite() || !s.ownerId || s.ownerId !== s.libraryCtx || s.gateControlPending) return;
+      const data = s.liveEvolution?.effects?.gate_control;
+      if (!data || revision !== data.revision || (action === 'force_review') === data.force_review) return;
+      const pending = {};
+      s.gateControlPending = pending;
+      E.renderAll();
+      try {
+        const payload = {action, expected_revision:revision, owner_id:s.ownerId};
+        if (action === 'resume') payload.confirm_resume = true;
+        const result = await req("POST", "/evolution/gate-control", payload);
+        if (!currentRequest(scope)) return;
+        const desired = action === 'force_review';
+        const receipt = result.data.gate_control;
+        const acknowledged = result.status === 200 && result.data.ok && result.data.owner_id === s.ownerId &&
+          receipt?.force_review === desired;
+        const fresh = await this.loadEvolutionAndSkills();
+        if (!currentRequest(scope)) return;
+        const readback = fresh && s.liveEvolution?.effects?.gate_control;
+        const verified = acknowledged && readback?.force_review === desired && readback.revision === receipt.revision;
+        let message = '更改未获确认，请核对当前状态。';
+        if (verified) message = desired ? '已强制人工审核。' : '已恢复评估，各组从人工档开始。';
+        else if (acknowledged) message = readback ? '更改已记录，当前设置又有变更。' : '更改已记录，当前状态读取失败。';
+        else if (result.status === 409) message = '设置已有变更，请核对当前状态。';
+        E.toast(message, verified ? 'info' : 'warn');
+      } finally {
+        if (s.gateControlPending === pending) s.gateControlPending = null;
+        if (currentRequest(scope)) E.renderAll();
+      }
+    },
+
+    handbookPreview(params, valid) {
+      return req("GET", "/handbook/preview" + qs(params), undefined, valid, {preserveOnError:true});
+    },
+    handbookPublish(params, valid) {
+      return req("POST", "/handbook/publish", params, valid);
+    },
+    pitfallBinding(params, valid) {
+      return pitfallRequest('GET', params, valid);
+    },
+    savePitfallBinding(params, valid) {
+      return pitfallRequest('POST', params, valid);
+    },
+    async loadControl() {
+      const requestScope=requestContext();
+      if (E.state.apiMode !== "live") return;
+      const s = E.state;
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const res = await req("GET", "/control" + qs({ owner_id: oid }));
+      if(!currentRequest(requestScope))return null;
+      if (res.status === 200 && res.data.ok) {
+        s.liveControl = res.data;
+        s.teamAccess = res.data.team_access || null;
+        if (res.data.current_user && res.data.current_user.is_admin && !res.data.scoped_to_owner) {
+          this.loadClientFleet({ preserveOnError: true }).then(function () {
+            if (currentRequest(requestScope) && E.state.route === "control") E.renderAll();
+          });
+        }
+        if (Array.isArray(res.data.libraries)) {
+          s.availableLibraries = res.data.libraries;
+          if (s.libraryCtx && !s.availableLibraries.some(function (lib) { return lib.id === s.libraryCtx; })) {
+            s.libraryCtx = s.ownerId;
+          }
+          this.syncLibrarySelect();
+        }
+        s.controlUsers = []; s.grants = []; s.agents = [];
+        if (Array.isArray(res.data.users)) {
+          s.controlUsers = res.data.users.map(function (u) {
+            return {
+              id: u.id, displayName: u.display_name || u.id, openId: u.open_id || "",
+              isAdmin: !!u.is_admin, enabled: !!u.enabled, revision: u.revision || 0, activeSessions: null
+            };
+          });
+        }
+        if (Array.isArray(res.data.grants)) {
+          s.grants = res.data.grants.map(function (g) {
+            return {
+              viewer: g.viewer_id, owner: g.owner_id, historyRead: !!g.history_read,
+              experienceRead: !!g.experience_read, revision: g.revision || 0
+            };
+          });
+        }
+        if (Array.isArray(res.data.model_reputation)) {
+          s.agents = res.data.model_reputation.map(function (r) {
+            return {
+              agent: r.agent_client + ":" + r.model, title: r.agent_client + " (" + r.model + ")",
+              os: "PG Verified", client: r.agent_client, model: r.model, tier: r.tier,
+              quota: r.effective_quota, status: r.effective_quota > 0 ? "online" : "limited",
+              activeProject: "PG 主库", lastSyncAt: "实时",
+              syncNote: "提议 " + r.proposed + " · 采纳 " + r.accepted + (r.alert ? " [" + r.alert + "]" : "")
+            };
+          });
+        }
+      }
+    },
+
+    async loadClientFleet(options) {
+      const requestScope = requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const res = await req("GET", "/client-fleet", undefined, undefined, Object.assign({ preserveOnError: true }, options || {}));
+      if (!currentRequest(requestScope)) return null;
+      if (res.status === 200 && res.data && res.data.ok) {
+        E.state.clientFleet = res.data;
+      }
+      return res.data || null;
+    },
+
+    async postClientFleet(subpath, body, okMsg) {
+      const requestScope = requestContext();
+      const res = await req("POST", "/client-fleet" + subpath, body);
+      if (!currentRequest(requestScope)) return null;
+      if ((res.status !== 200 && res.status !== 201) || !res.data || !res.data.ok) {
+        E.toast("操作失败：" + ((res.data && (res.data.detail || res.data.error)) || res.status), "danger");
+        return null;
+      }
+      await this.loadClientFleet();
+      if (!currentRequest(requestScope)) return res.data;
+      if (okMsg) E.toast(okMsg);
+      E.renderAll();
+      return res.data;
+    },
+
+    async postControlAction(body) {
+      const requestScope=requestContext();
+      const res = await req("POST", "/control/action", body);
+      if(!currentRequest(requestScope))return null;
+      if (res.status !== 200 || !res.data.ok) {
+        E.toast("权限变更失败：" + (res.data.detail || res.data.error || res.status), "danger");
+        return false;
+      }
+      await this.loadControl();
+      if(!currentRequest(requestScope))return null;
+      E.toast("控制面权限已保存至 PG");
+      E.renderAll();
+      return true;
+    },
+
+    async postControlTeamAction(body, okMsg) {
+      const requestScope = requestContext();
+      const res = await req("POST", "/control/action", body);
+      if (!currentRequest(requestScope)) return null;
+      if ((res.status !== 200 && res.status !== 201) || !res.data || !res.data.ok) {
+        E.toast("操作失败：" + ((res.data && (res.data.detail || res.data.error)) || res.status), "danger");
+        return null;
+      }
+      const data = res.data;
+      await this.loadControl();
+      if (!currentRequest(requestScope)) return data;
+      if (okMsg) E.toast(okMsg);
+      E.renderAll();
+      return data;
+    },
+
+    async refreshExperienceViews() {
+      const scope=requestContext();
+      const list=await this.loadExperiences({preserveOnError:true});
+      if (!currentRequest(scope)) return null;
+      const overview=await this.loadOverview({preserveOnError:true});
+      if (!currentRequest(scope)) return null;
+      return list===true && overview===true;
+    },
+
+    async writeExperience(body, options) {
+      const requestScope=requestContext();
+      const res = await req("POST", "/experiences/write", body);
+      if(!currentRequest(requestScope))return null;
+      if ((res.status !== 200 && res.status !== 201) || !res.data.ok) {
+        if (options && options.returnError) return {ok:false,status:res.status,error:res.data.error || String(res.status)};
+        E.toast("经验写入失败：" + (res.data.error || res.status), "danger");
+        return null;
+      }
+      if (options && options.deferRefresh) return res.data;
+      await this.loadExperiences();
+      if(!currentRequest(requestScope))return null;
+      await this.loadOverview();
+      if(!currentRequest(requestScope))return null;
+      E.renderAll();
+      return res.data;
+    },
+
+    async rescueInterception(itemId, editedPayload, note) {
+      const requestScope=requestContext();
+      const res = await req("POST", "/interceptions/rescue", { item_id: itemId, edited_payload: editedPayload, note: note });
+      if(!currentRequest(requestScope))return null;
+      if (res.status !== 200 || !res.data.ok) {
+        E.toast("救回失败：" + (res.data.error || res.status), "danger");
+        return false;
+      }
+      await this.loadInterceptions();
+      if(!currentRequest(requestScope))return null;
+      await this.loadExperiences();
+      if(!currentRequest(requestScope))return null;
+      E.toast("已签发 Ticket 人工救回并写入经验库！");
+      E.renderAll();
+      return true;
+    },
+
+    async fetchDeliveryRecords(beforeId) {
+      const scope=requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const res=await req("GET", "/experience-deliveries"+qs({owner_id:E.state.libraryCtx, before_id:beforeId || ""}));
+      return currentRequest(scope) && res.status===200 && res.data.ok ? res.data : null;
+    },
+
+    async fetchExpTrace(noteId) {
+      const requestScope=requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("GET", "/experiences/" + encodeURIComponent(noteId) + "/trace" + qs({ owner_id: oid }));
+      if(!currentRequest(requestScope))return null;
+      return res.status === 200 && res.data.ok ? res.data : null;
+    },
+
+    async fetchEvidenceContext(ref) {
+      const requestScope=requestContext();
+      if (E.state.apiMode !== "live") return null;
+      const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
+      const res = await req("GET", "/evidence-context" + qs({ ref: ref, owner_id: oid }));
+      if(!currentRequest(requestScope))return null;
+      return res.status === 200 && res.data.ok ? res.data : null;
+    },
+
+    reviewSubmitting(uid) {
+      const active = reviewSubmissions.get(uid);
+      return !!active && currentRequest(active);
+    },
+
+    async decideProposal(uid, verdict, reason, edits, note = "", options = null) {
+      if (this.reviewSubmitting(uid)) return false;
+      const scope = requestContext();
+      const found = E.findInboxProposal ? E.findInboxProposal(uid) : E.state.proposals.find(x => x.uid === uid);
+      const prev = found ? Object.assign({}, found) : null;
+      const wantReveal = !!(options && options.revealInPlace);
+      const onCard = () => currentRequest(scope) && E.state.route === "review-inbox" && E.state.selectedProposalUid === uid;
+      reviewSubmissions.set(uid, scope);
+      let updated = false;
+      let stayedOnCard = false;
+      try {
+        if (onCard()) E.renderAll({onlyDetail:true});
+        const res = await req("POST", "/review-inbox/decide", { proposal_uid: uid, user_verdict: verdict, user_reason: reason, edited_payload: edits, note: note });
+        if (!currentRequest(scope)) return null;
+        if (res.status !== 200 || !res.data.ok) {
+          const messages = {
+            equivalent_note_edit_conflict: "已有相同经验，分类或重要性与本次编辑不同。请在经验库修改正式条目后再采纳，或调整本次编辑。",
+            review_edit_verification_unavailable: "暂时无法核对修订稿与相似经验。本次未采纳，修订内容已保留，请稍后重试。",
+            review_edit_changed: "核对期间，提案或参照经验已更新。本次未采纳，修订内容已保留，请重新核对后再提交。",
+            review_decision_busy: "这条规则正在处理，请稍后重试。"
+          };
+          const noReceipt = res.data.error === "network_unavailable" || [502,504].includes(res.status);
+          const message = messages[res.data.error] || (noReceipt
+            ? "未收到审核结果。请先查看已处理记录，确认是否还需要重试。"
+            : "提交失败：" + (res.data.error || res.status));
+          if (E.state.route !== "review-inbox" || onCard()) E.toast(message, "danger");
+          return false;
+        }
+        if (res.data.counts) {
+          E.state.liveMetrics = Object.assign({}, E.state.liveMetrics, {
+            pending_live: res.data.counts.live,
+            pending_backfill: res.data.counts.backfill
+          });
+        }
+        if (res.data.track_agreement) E.state.trackAgreement = res.data.track_agreement;
+        stayedOnCard = wantReveal && !!prev && onCard() && E.state.inboxView !== "reviewed";
+        if (stayedOnCard) {
+          const rev = res.data.review || { user_verdict: verdict, user_reason: reason || null, note: note || "" };
+          E.state.revealedProposal = Object.assign({}, prev, {
+            status: verdict === "reject" ? "rejected" : "approved",
+            rejectReason: verdict === "reject" ? (reason || rev.user_reason || null) : null,
+            review: rev,
+            gateVerdict: res.data.gate_verdict !== undefined ? res.data.gate_verdict : prev.gateVerdict,
+            gateReason: res.data.gate_reason || "",
+            confidence: res.data.gate_confidence != null ? res.data.gate_confidence : null,
+            gateChain: Array.isArray(res.data.gate_chain) ? res.data.gate_chain : (prev.gateChain || []),
+            gateAgreement: res.data.gate_agreement === true || res.data.gate_agreement === false ? res.data.gate_agreement : null,
+            decisionState: res.data.state || (verdict === "reject" ? "rejected" : "accepted"),
+            _revealedAfterSubmit: true
+          });
+          E.state.selectedProposalUid = uid;
+          E.state.editingUid = null;
+          E.state.rejectBoxOpen = false;
+          await this.loadInbox({ keepReveal: true });
+        } else {
+          if (wantReveal && !onCard() && E.state.route === "review-inbox") E.toast("上一条审阅已提交", "info");
+          await this.loadInbox();
+        }
+        if (!currentRequest(scope)) return null;
+        updated = true;
+        return true;
+      } finally {
+        if (reviewSubmissions.get(uid) === scope) reviewSubmissions.delete(uid);
+        if (currentRequest(scope) && updated) E.renderAll({preserveReviewEditor: !stayedOnCard});
+        else if (onCard()) E.renderAll({onlyDetail:true});
+      }
+    },
+
+    async rollbackDryRun(model) {
+      const requestScope=requestContext();
+      return await req("POST", "/experiences/rollback", { mode: "dry_run", agent_client: "codex", model: model });
+    },
+
+    async rollbackExecute(plan) {
+      const requestScope=requestContext();
+      return await req("POST", "/experiences/rollback", { mode: "execute", plan: plan });
+    },
+
+    async resetCircuit(track) {
+      const requestScope=requestContext();
+      const res = await req("POST", "/control/action", { action: "reset_circuit", track: track || "live" });
+      if(!currentRequest(requestScope))return null;
+      if (res.status !== 200 || !res.data.ok) {
+        E.toast("解除熔断失败：" + ((res.data && res.data.error) || res.status), "danger");
+        return false;
+      }
+      await this.loadOverview();
+      if(!currentRequest(requestScope))return null;
+      await this.loadPipeline();
+      if(!currentRequest(requestScope))return null;
+      E.toast("已解除熔断并恢复实时提炼调度", "info");
+      E.renderAll();
+      return true;
+    }
+  };
+})(typeof window !== "undefined" ? window : globalThis);

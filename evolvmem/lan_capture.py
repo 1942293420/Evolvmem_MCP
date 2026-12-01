@@ -16,7 +16,7 @@ from evolvmem.lan_sharing import LanError
 from evolvmem.session_archive import SessionArchiver, AESGCM
 
 
-CAPTURE_TOOLS = frozenset({'session_archive_upload', 'session_archive_status', 'session_archive_retry', 'session_archive_assign', 'session_archive_process_history'})
+CAPTURE_TOOLS = frozenset({'session_archive_upload', 'session_archive_status', 'session_archive_retry', 'session_archive_assign', 'session_archive_process_history', 'session_archive_title_sync'})
 _STAGE_MAGIC = b'EVOM-UPLOAD\x02\r\n'
 _CHUNKED_STAGE_MAGIC = b'EVOM-UPLOAD\x03\r\n'
 _STAGE_CHUNK_BYTES = 262144
@@ -52,7 +52,8 @@ def capture_specs():
               'request_id': {'type': 'string', 'minLength': 1, 'maxLength': 128},
               'source_order': {'type': 'integer', 'minimum': 1},
               'current_sha256': {'type': 'string', 'minLength': 64, 'maxLength': 64},
-              'source_format': {'type': 'string', 'enum': list(SOURCE_FORMATS)}}
+              'source_format': {'type': 'string', 'enum': list(SOURCE_FORMATS)},
+              'session_title': {'type': 'string', 'maxLength': 200}}
     retry = {**identity, 'request_id': upload['request_id']}
     assign = {**retry, 'project': {'type': 'string', 'minLength': 1, 'maxLength': 128}}
     status = {**identity, 'handoff': {'type': 'object', 'properties': {
@@ -64,7 +65,26 @@ def capture_specs():
                'sha256': upload['sha256'], 'source_revision': upload['sha256'],
                'project': assign['project'], 'source_format': upload['source_format'],
                'request_id': upload['request_id']}
-    optional = {'source_order', 'current_sha256', 'handoff', 'source_format'}
+    title_sync = {
+        'device_id': identity['device_id'],
+        'request_id': upload['request_id'],
+        'titles': {
+            'type': 'array',
+            'minItems': 1,
+            'maxItems': 200,
+            'items': {
+                'type': 'object',
+                'properties': {
+                    'session_id': identity['session_id'],
+                    'title': {'type': 'string', 'minLength': 1, 'maxLength': 200},
+                    'updated_at': {'type': 'string', 'maxLength': 64},
+                },
+                'required': ['session_id', 'title'],
+                'additionalProperties': False,
+            },
+        },
+    }
+    optional = {'source_order', 'current_sha256', 'handoff', 'source_format', 'session_title'}
     return {name: {'name': name, 'description': description,
                    'annotations': {'readOnlyHint': readonly},
                    'inputSchema': {'type': 'object', 'properties': props,
@@ -78,14 +98,16 @@ def capture_specs():
                  'Upload a complete persisted native JSONL snapshot (Codex by default, DSH with explicit source_format) in sequential base64 chunks. '
                  'Idempotent by device/session/content/offset. Archived and extracted are separate states. '
                  'Optional source_order is the snapshot\'s fixed client-side order; current_sha256 (needs '
-                 'source_order) declares this upload to be the client\'s own current snapshot.'),
+                 'source_order) declares this upload to be the client\'s own current snapshot. Optional session_title records the user-visible session name.'),
                 ('session_archive_status', status, True,
                  'Read this personal device/session archive coverage and extraction status; no raw text. '
                  'Optional handoff proves exact current archive inclusion in completed project history without processing it.'),
                 ('session_archive_retry', retry, False,
                  'Explicitly retry the latest failed or unrequested extraction after inspecting its status.'),
                 ('session_archive_assign', assign, False,
-                 'Explicitly assign an unclassified archive to a registered project and queue extraction.'))}
+                 'Explicitly assign an unclassified archive to a registered project and queue extraction.'),
+                ('session_archive_title_sync', title_sync, False,
+                 'Synchronize client-side user session titles (e.g. Codex session_index names) for existing or renamed sessions.'))}
 
 
 class LanCapture:
@@ -680,10 +702,14 @@ class LanCapture:
                 self._append_stage(path, append_index, chunk)
         if complete and not archive_id:
             from evolvmem.conversation import clean_messages
-            payload = json.dumps({'conversation': clean_messages(dialogue_messages), 'source': 'client_reported', 'device_id': identity[0],
-                                  'session_id': identity[1], 'source_sha256': digest,
-                                  'parent_session_id': details.get('parent_session_id', ''),
-                                  'source_format': format, 'transcript': raw.decode('utf-8')}, ensure_ascii=False)
+            archive_body = {'conversation': clean_messages(dialogue_messages), 'source': 'client_reported', 'device_id': identity[0],
+                            'session_id': identity[1], 'source_sha256': digest,
+                            'parent_session_id': details.get('parent_session_id', ''),
+                            'source_format': format, 'transcript': raw.decode('utf-8')}
+            raw_title = args.get('session_title')
+            if isinstance(raw_title, str) and raw_title.strip():
+                archive_body['session_title'] = ' '.join(raw_title.split())[:160]
+            payload = json.dumps(archive_body, ensure_ascii=False)
             # Versions are immutable: old evidence references retain their payload.
             external = hashlib.sha256(json.dumps(identity).encode()).hexdigest() + ':' + digest
             archive = self.archiver.archive_session(project, adapter_name(format), external, payload)
@@ -775,3 +801,12 @@ class LanCapture:
         if complete:
             path.unlink(missing_ok=True)
         return self._receipt(self.conn.execute('SELECT * FROM lan_session_uploads WHERE device_id=? AND session_id=? AND sha256=?', key).fetchone())
+
+    def sync_titles(self, args):
+        device = args.get('device_id')
+        if not isinstance(device, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', device):
+            raise LanError('invalid_device_id')
+        titles = args.get('titles')
+        if not isinstance(titles, list) or not 1 <= len(titles) <= 200:
+            raise LanError('invalid_arguments')
+        return {'ok': True, 'received': len(titles), 'saved': 0, 'updated_blocks': 0}

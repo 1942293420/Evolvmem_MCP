@@ -57,6 +57,27 @@ MANUAL_EXPERIENCE_SPECS = {
 }
 
 
+# An edit is explicit, replaces all authored fields, and requires the last read
+# revision. It uses the same writer, atomic projections and replay contract.
+from copy import deepcopy
+MANUAL_EXPERIENCE_SPECS['manual_experience_update'] = deepcopy(MANUAL_EXPERIENCE_SPECS['manual_experience_save'])
+_edit_spec = MANUAL_EXPERIENCE_SPECS['manual_experience_update']
+_edit_spec['name'] = 'manual_experience_update'
+_edit_spec['description'] = ('Edit one manual experience only on the current user explicit request. '
+    'Read its current id and revision first; submit all authored fields and a stable request_id. '
+    'A stale revision is rejected. Both embedding spaces update atomically with the text.')
+_edit_spec['inputSchema']['properties'].update(id={'type':'string','minLength':1,'maxLength':100},
+                                             revision={'type':'integer','minimum':1})
+_edit_spec['inputSchema']['required'].extend(['id','revision'])
+
+
+# Only a current, explicit standing instruction may take the manual habit path.
+MANUAL_EXPERIENCE_SPECS['manual_experience_save']['inputSchema']['properties'].update(
+    explicit_habit={'type': 'boolean', 'description': 'Set true only for a standing habit explicitly directed by the current user. Never for an inference, example or archive.'},
+    habit_project={'type': 'string', 'minLength': 1, 'maxLength': 200, 'description': 'Project named in that instruction. Omit for a personal default across projects.'},
+)
+
+
 class ManualMcpError(ValueError):
     """Stable, content-free error shared by LAN and standalone transports."""
 
@@ -84,6 +105,14 @@ def registered_source(data_dir, *, owner_data_dir, lan_data_dir=None, user=None,
     if registered_dir != namespace or (db_path is not None and
             Path(db_path).resolve() != (registered_dir / 'memory.db').resolve()):
         raise ManualMcpError('manual_experience_source_mismatch')
+    from evolvmem.product_policy import load_policy
+    if load_policy().experience_v2_enabled:
+        from evolvmem.experience_v2.pg_experience_store import PgExperienceUnavailableError, check_available
+        try:
+            check_available()
+        except PgExperienceUnavailableError:
+            raise ManualMcpError('pg_experience_unavailable') from None
+        return {**source, 'data_dir': registered_dir}
     if not (registered_dir / 'memory.db').is_file():
         raise ManualMcpError('experience_not_connected')
     return {**source, 'data_dir': registered_dir}
@@ -93,16 +122,16 @@ def call(name, args, source):
     if not isinstance(args, dict):
         raise ManualMcpError('invalid_arguments')
     spec = MANUAL_EXPERIENCE_SPECS[name]['inputSchema']
-    if name == 'manual_experience_save' and 'request_id' not in args:
+    if name in ('manual_experience_save', 'manual_experience_update') and 'request_id' not in args:
         raise ManualMcpError('invalid_request_id')
     if set(args) - set(spec['properties']) or set(spec.get('required', [])) - set(args):
         raise ManualMcpError('invalid_arguments')
     if 'category' in args and args['category'] not in manual_experiences.CATEGORIES:
         raise ManualMcpError('invalid_arguments')
     try:
-        if name == 'manual_experience_save':
-            # Note and replay receipt share one SQLite transaction in the Web writer.
-            _, result = manual_experiences.write(source, source['user_id'], {**args, 'action': 'create'},
+        if name in ('manual_experience_save', 'manual_experience_update'):
+            # The shared writer commits the note, projections and replay receipt atomically.
+            _, result = manual_experiences.write(source, source['user_id'], {**args, 'action': 'create' if name == 'manual_experience_save' else 'update'},
                                                   validate_new=_validate_save_text)
             return result
         result = manual_experiences.read(source, {**args, 'page_size': 10})

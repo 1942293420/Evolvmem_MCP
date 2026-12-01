@@ -80,7 +80,7 @@
   }
   function navigate(page, project, query, knowledgeView, replace=false, routeSearch=undefined) {
     if(!state.ready) return;
-    if(!['home','memories','experiences','progress','principles'].includes(page)) return;
+    if(!['home','memories','experiences','progress','principles','history'].includes(page)) return;
     const current=[...browsers.values()].find(c=>c.kind===state.page);
     if(current?.canLeave&&!current.canLeave()) {
       history.replaceState(null,'',current.hash?.()||`#${state.page}`);
@@ -95,6 +95,15 @@
     $$('[data-page-link]').forEach(el=>{const current=el.dataset.pageLink===page&&(page!=='memories'||el.dataset.knowledgeView===navView)||(page==='experiences'&&el.dataset.knowledgeView==='qa');el.classList.toggle('active',current);el.setAttribute('aria-current',current?'page':'false');});
     if(page==='principles')EvolvPrinciples.render(document.querySelector('[data-slot=principles]'));
     let targetHash=`#${page}`;
+    if(page==='history') {
+      targetHash = location.hash.startsWith('#history') ? location.hash : '#history';
+      if(location.hash!==targetHash) history[replace?'replaceState':'pushState'](null,'',targetHash);
+      const slot=document.querySelector('[data-slot="history-library"]');
+      if(slot&&window.EvolvMemHistory) window.EvolvMemHistory.mount(slot);
+      window.EvolvRefresh?.syncNavigation(targetHash);
+      window.scrollTo({top:0,behavior:'instant'});
+      return;
+    }
     const mount=$(`[data-slot="${{memories:'memory-browser',experiences:'experience-browser',progress:'progress-browser'}[page]}"]`);
     if(mount) {
       let controller=browsers.get(mount);
@@ -359,7 +368,7 @@
     const [route,search='']=location.hash.slice(1).split('?');const [page,view]=route.split('/');const params=new URLSearchParams(search);
     if(window.EvolvKnowledge&&['knowledge','projects','library','intake','rules','skill','learning','memories'].includes(page)) {
       navigate('memories',params.get('project')||'__all__',params.get('q')||undefined,page==='knowledge'?(view||'projects'):page==='memories'?'projects':page,true);
-    } else navigate(['memories','experiences','progress','principles'].includes(page)?page:'home',undefined,undefined,undefined,true);
+    } else navigate(['memories','experiences','progress','principles','history'].includes(page)?page:'home',undefined,undefined,undefined,true);
   }
   window.addEventListener('hashchange',navigateFromLocation);
   window.EvolvAuth.ready.then(()=>{

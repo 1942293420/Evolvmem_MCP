@@ -40,6 +40,7 @@ def test_candidate_event_emits_only_a_hint(prompt, scope):
     assert f'scope={scope}' in hint
     assert re.search(r'request_id=manual-hook-[a-f0-9]{64}', hint)
     assert 'manual_experience_save' in hint and 'tool confirms' in hint
+    assert 'explicit_habit=true' in hint and 'habit_project' in hint
     assert all(limit in hint for limit in ('problem <=40', 'solution <=90', 'reusable_experience <=50'))
     assert 'one line per field' in hint and 'same request_id' in hint and 'Do not truncate' in hint
     assert prompt not in hint

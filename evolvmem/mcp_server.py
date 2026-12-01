@@ -186,6 +186,9 @@ class MemoryMCPServer:
         *,
         rebuild_legacy_vectors_on_start: bool = True,
         initial_physical_config=None,
+        agent_registry=None,
+        actor_id: str | None = None,
+        device_id: str | None = None,
     ):
         self.config = config if config is not None else Config.from_file()
         self._rebuild_legacy_vectors_on_start = rebuild_legacy_vectors_on_start
@@ -228,6 +231,15 @@ class MemoryMCPServer:
         # 后台 initialize() 完成轻量 Context 健康评估（服务初始化）后置位；
         # 握手最多有界等待它，绝不等待可选的 embedding 模型加载
         self._service_evaluated = threading.Event()
+        self._agent_registry = agent_registry
+        self._actor_id = actor_id
+        self._device_id = device_id
+        self._attribution_lock = threading.RLock()
+        self._current_attribution = None
+
+    def current_attribution(self):
+        with self._attribution_lock:
+            return self._current_attribution
 
     def initialize(self):
         """Initialize all components."""
@@ -328,6 +340,9 @@ class MemoryMCPServer:
                 return manual_experience_mcp.call(tool_name, args, source)
             except manual_experience_mcp.ManualMcpError as exc:
                 return {'error': str(exc)}
+        from evolvmem.experience_v2 import mcp_tools as exp_v2_mcp
+        if tool_name in exp_v2_mcp.EXPERIENCE_V2_MCP_SPECS:
+            return self._call_experience_v2(tool_name, args)
         handler = self._tool_handlers().get(tool_name)
         if handler is None:
             return {"error": f"Unknown tool: {tool_name}"}
@@ -336,6 +351,25 @@ class MemoryMCPServer:
             if gate_error is not None:
                 return {"error": gate_error}
         return handler(args)
+
+    def _call_experience_v2(self, tool_name: str, args: dict) -> dict:
+        from evolvmem.experience_v2.control.agent_identity import get_active_attribution, resolve_mcp_client_info
+        from evolvmem.experience_v2 import mcp_tools as exp_v2_mcp
+        try:
+            source = self._manual_experience_source()
+            attr = get_active_attribution() or resolve_mcp_client_info(
+                None, actor=source['user_id'], device_id=self._device_id, default_client=self.adapter or 'unknown',
+            )
+            return exp_v2_mcp.call_experience_v2_tool(
+                tool_name, args, owner_id=source['user_id'], actor_id=source['user_id'], attribution=attr,
+                history_db_paths=(
+                    self.config.data_dir / 'memory.db',
+                    os.environ.get('EVOLVMEM_HISTORY_CANDIDATE_DB') or '',
+                ),
+                embedder=(self.engine if getattr(self.engine, 'is_loaded', False) else None),
+            )
+        except manual_experience_mcp.ManualMcpError as exc:
+            return {'error': str(exc)}
 
     def _manual_experience_source(self):
         policy = load_policy()
@@ -1102,6 +1136,14 @@ class MemoryMCPServer:
         }
 
     def _experience_recall(self, args: dict, *, service=None) -> dict:
+        if service is None and load_policy().experience_v2_enabled:
+            from evolvmem.experience_v2.control.agent_identity import get_active_attribution
+            from evolvmem.experience_v2.mcp_tools import call_pg_experience_recall
+            try:
+                source = self._manual_experience_source()
+            except manual_experience_mcp.ManualMcpError as exc:
+                return {"error": str(exc)}
+            return call_pg_experience_recall(args, owner_id=source['user_id'], attribution=get_active_attribution())
         if not isinstance(args, dict) or set(args) - {"project", "query", "constraints", "workstream_id", "mode"}:
             return self._context_error("invalid_arguments")
         error = self._context_gate_error()
@@ -1881,6 +1923,9 @@ class MemoryMCPServer:
         self._dbg("run() entered")
         self._start_init_thread()
 
+        from evolvmem.experience_v2.delivery import TransportReceipts
+        from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings
+        deliveries = TransportReceipts(self.config.data_dir / "stdio-delivery-receipts", load_pg_experience_settings)
         stdin_fd = sys.stdin.fileno()
         pending = b""
         while True:
@@ -1919,8 +1964,19 @@ class MemoryMCPServer:
             try:
                 response = self._handle_request(request)
                 if response is not None:
+                    receipt = None
+                    params = request.get("params") or {}
+                    if request.get("method") == "tools/call" and params.get("name") == "experience_recall":
+                        arguments = params.get("arguments") or {}
+                        if arguments.get("mode") != "hook" and arguments.get("session_id") and load_policy().experience_v2_enabled:
+                            body = response.get("result", {}).get("content") or []
+                            hits = json.loads(body[0]["text"]).get("results") if body else []
+                            if hits:
+                                receipt = deliveries.prepare(self._manual_experience_source()["user_id"], arguments["session_id"], hits)
                     sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                     sys.stdout.flush()
+                    if receipt:
+                        deliveries.sent(receipt)
                     self._dbg(f"responded to id={request.get('id')} method={request.get('method')}")
             except Exception:
                 self._log("Request handling error")
@@ -1952,6 +2008,22 @@ class MemoryMCPServer:
 
         if method == "initialize":
             params = request.get("params") or {}
+            from evolvmem.experience_v2.control.agent_identity import resolve_mcp_client_info
+            actor_val = self._actor_id or "local"
+            client_info = params.get("clientInfo")
+            meta_info = params.get("_meta")
+            if self._agent_registry is not None:
+                attr = self._agent_registry.record_seen(
+                    actor=actor_val, client_info=client_info, device_id=self._device_id,
+                    default_client=self.adapter or "unknown", meta=meta_info,
+                )
+            else:
+                attr = resolve_mcp_client_info(
+                    client_info, actor=actor_val, device_id=self._device_id,
+                    default_client=self.adapter or "unknown", meta=meta_info,
+                )
+            with self._attribution_lock:
+                self._current_attribution = attr
             protocol_version = params.get("protocolVersion", "2024-11-05")
             result = {
                 "protocolVersion": protocol_version,
@@ -1997,6 +2069,13 @@ class MemoryMCPServer:
                 pass
             else:
                 tools.extend(deepcopy(list(manual_experience_mcp.MANUAL_EXPERIENCE_SPECS.values())))
+                if load_policy().experience_v2_enabled:
+                    from evolvmem.experience_v2.mcp_tools import EXPERIENCE_V2_MCP_SPECS
+                    tools.extend(deepcopy(list(EXPERIENCE_V2_MCP_SPECS.values())))
+                    from evolvmem.experience_v2.mcp_tools import EXPERIENCE_RECALL_SPEC
+                    from evolvmem.experience_v2.delivery import ACK_SPEC, LIST_SPEC
+                    tools = [tool for tool in tools if tool["name"] != "experience_recall"]
+                    tools.extend(deepcopy([EXPERIENCE_RECALL_SPEC, ACK_SPEC, LIST_SPEC]))
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -2004,28 +2083,56 @@ class MemoryMCPServer:
             }
 
         elif method == "tools/call":
+            from evolvmem.experience_v2.control.agent_identity import (
+                bind_active_attribution,
+                resolve_mcp_client_info,
+            )
             params = request.get("params", {})
             tool_name = params.get("name", "")
             tool_args = params.get("arguments", {})
-            if isinstance(tool_name, str) and tool_name in manual_experience_mcp.MANUAL_EXPERIENCE_SPECS:
-                result = self.handle_tool_call(tool_name, tool_args)
-            else:
-                adapter, mode, health = self._contract_view()
-                exposed = {spec.name for spec in tool_specs(adapter=adapter, mode=mode, health=health)}
-                if tool_name not in exposed:
-                    # 与 tools/list 同一注册表：隐藏工具不能被调用；
-                    # 未知工具也无需等待初始化门闩
-                    result = {"error": f"Unknown tool: {tool_name}"}
-                elif tool_name.startswith(("context_", "continuity_", "project_board_")):
-                    # context_*/continuity_* 不等重初始化门闩：服务未就绪即返回
-                    # 各自的稳定错误（continuity_not_ready / context_* gate）
+            active_attr = self.current_attribution()
+            if active_attr is None:
+                active_attr = resolve_mcp_client_info(
+                    None,
+                    actor=self._actor_id or "local",
+                    device_id=self._device_id,
+                    default_client=self.adapter or "unknown",
+                )
+            with bind_active_attribution(active_attr):
+                from evolvmem.experience_v2.mcp_tools import EXPERIENCE_V2_MCP_SPECS
+                if tool_name in ("experience_delivery_confirm", "experience_delivery_list") and load_policy().experience_v2_enabled:
+                    from evolvmem.experience_v2.delivery import confirm, list_deliveries
+                    from evolvmem.experience_v2.pg_experience_store import open_experience_conn
+                    try:
+                        source = self._manual_experience_source()
+                        listing = tool_name == "experience_delivery_list"
+                        with open_experience_conn(role="reader" if listing else "coordinator") as conn:
+                            result = (list_deliveries if listing else confirm)(conn, source["user_id"], tool_args)
+                    except (ValueError, manual_experience_mcp.ManualMcpError):
+                        result = {"error": "invalid_arguments"}
+                elif isinstance(tool_name, str) and (
+                    tool_name in manual_experience_mcp.MANUAL_EXPERIENCE_SPECS
+                    or tool_name in EXPERIENCE_V2_MCP_SPECS
+                    or (tool_name == "experience_recall" and load_policy().experience_v2_enabled)
+                ):
                     result = self.handle_tool_call(tool_name, tool_args)
                 else:
-                    gate_error = self._init_gate_error()
-                    if gate_error is not None:
-                        result = {"error": gate_error}
-                    else:
+                    adapter, mode, health = self._contract_view()
+                    exposed = {spec.name for spec in tool_specs(adapter=adapter, mode=mode, health=health)}
+                    if tool_name not in exposed:
+                        # 与 tools/list 同一注册表：隐藏工具不能被调用；
+                        # 未知工具也无需等待初始化门闩
+                        result = {"error": f"Unknown tool: {tool_name}"}
+                    elif tool_name.startswith(("context_", "continuity_", "project_board_")):
+                        # context_*/continuity_* 不等重初始化门闩：服务未就绪即返回
+                        # 各自的稳定错误（continuity_not_ready / context_* gate）
                         result = self.handle_tool_call(tool_name, tool_args)
+                    else:
+                        gate_error = self._init_gate_error()
+                        if gate_error is not None:
+                            result = {"error": gate_error}
+                        else:
+                            result = self.handle_tool_call(tool_name, tool_args)
             response_result = {
                 "content": [
                     {
