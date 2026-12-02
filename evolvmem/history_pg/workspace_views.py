@@ -133,12 +133,29 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
                 parent = parents[0]
                 child['parent_block_id'] = parent['block_id']
                 parent['child_blocks'].append({'block_id': child['block_id'], 'title': child['title']})
-        if include_memberships and result:
-            with self._cfg.connect(self._dbname, role_kind='reader') as conn:
-                memberships = conn.execute('SELECT block_id,project FROM em_history.block_projects WHERE block_id = ANY(%s)', ([b['block_id'] for b in result],)).fetchall()
+        if result:
             by_id = {b['block_id']: b for b in result}
-            for bid, project in memberships:
-                by_id[bid].setdefault('legacy_projects', []).append(project)
+            for b in result:
+                nsid = str(b.get('native_session_id') or '').strip()
+                b['session_ids'] = [nsid] if nsid else []
+            with self._cfg.connect(self._dbname, role_kind='reader') as conn:
+                if include_memberships:
+                    memberships = conn.execute('SELECT block_id,project FROM em_history.block_projects WHERE block_id = ANY(%s)', (list(by_id),)).fetchall()
+                    for bid, project in memberships:
+                        by_id[bid].setdefault('legacy_projects', []).append(project)
+                src_rows = conn.execute(
+                    'SELECT block_id, native_session_id, external_session_id FROM em_history.sources WHERE block_id = ANY(%s)',
+                    (list(by_id),),
+                ).fetchall()
+                for bid, s_native, s_ext in src_rows:
+                    blk = by_id.get(str(bid))
+                    if blk is None:
+                        continue
+                    sids = blk['session_ids']
+                    for raw_sid in (s_native, s_ext):
+                        val = str(raw_sid or '').strip()
+                        if val and val not in sids:
+                            sids.append(val)
         return [b for b in result if not apply_dates or self._dates.includes(b['observed_last_at'])]
 
     @staticmethod
@@ -218,6 +235,12 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
                 return {'ok': False, 'error': 'block_not_found'}
             result['time_basis'] = block['time_basis']
             result.update({field: block[field] for field in _THREAD_FIELDS})
+            merged_sids: list[str] = []
+            for raw_sid in (*(result.get('session_ids') or ()), *(block.get('session_ids') or ()), block.get('native_session_id') or ''):
+                val = str(raw_sid or '').strip()
+                if val and val not in merged_sids:
+                    merged_sids.append(val)
+            result['session_ids'] = merged_sids
             for message in result['messages']:
                 message['time_basis'] = block['time_basis']
                 message['recorded_at'] = _response_time(message['recorded_at'], block['time_basis'])
@@ -235,7 +258,7 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
         hits = super().hybrid_search(query, query_vec=query_vec, limit=limit, block_ids=list(by_id))
         for hit in hits:
             block = by_id[hit['block_id']]
-            hit.update({field: block[field] for field in (*_THREAD_FIELDS, 'projects', 'workspace_path', 'workspace_reason',
+            hit.update({field: block[field] for field in (*_THREAD_FIELDS, 'session_ids', 'projects', 'workspace_path', 'workspace_reason',
                 'observed_first_at', 'observed_last_at', 'turn_count', 'message_count', 'time_basis')})
         return hits
 

@@ -188,7 +188,7 @@ class PgHistoryCandidateReader:
     def unassigned(self) -> dict[str, Any]:
         with self._cfg.connect(self._dbname, role_kind="reader") as conn:
             rows = conn.execute(
-                "SELECT b.block_id, b.title, b.adapter, b.message_count, b.observed_first_at, b.observed_last_at "
+                "SELECT b.block_id, b.title, b.adapter, b.message_count, b.observed_first_at, b.observed_last_at, b.native_session_id "
                 "FROM em_history.blocks b WHERE NOT EXISTS ("
                 "SELECT 1 FROM em_history.block_projects bp WHERE bp.block_id = b.block_id) "
                 f"AND {_VISIBLE_BLOCK_SQL} "
@@ -198,6 +198,7 @@ class PgHistoryCandidateReader:
             {
                 "block_id": r[0], "title": r[1], "adapter": r[2],
                 "message_count": int(r[3] or 0), "observed_first_at": r[4], "observed_last_at": r[5],
+                "native_session_id": str(r[6] or ""),
             }
             for r in rows
         ]
@@ -215,7 +216,7 @@ class PgHistoryCandidateReader:
             if not prow:
                 return {"ok": False, "error": "project_not_found"}
             brows = conn.execute(
-                "SELECT b.block_id, b.title, b.adapter, b.message_count, b.turn_count, b.observed_first_at, b.observed_last_at "
+                "SELECT b.block_id, b.title, b.adapter, b.message_count, b.turn_count, b.observed_first_at, b.observed_last_at, b.native_session_id "
                 "FROM em_history.blocks b JOIN em_history.block_projects bp ON bp.block_id = b.block_id "
                 "WHERE bp.project = %s "
                 f"AND {_VISIBLE_BLOCK_SQL} "
@@ -236,6 +237,7 @@ class PgHistoryCandidateReader:
                     "block_id": r[0], "title": r[1], "adapter": r[2],
                     "message_count": int(r[3] or 0), "turn_count": int(r[4] or 0),
                     "observed_first_at": r[5], "observed_last_at": r[6],
+                    "native_session_id": str(r[7] or ""),
                 }
                 for r in brows
             ],
@@ -289,13 +291,13 @@ class PgHistoryCandidateReader:
         with self._cfg.connect(self._dbname, role_kind="reader") as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             meta = conn.execute(
-                f"SELECT b.block_sha256, b.source_archive_ids, "
+                f"SELECT b.block_sha256, b.source_archive_ids, b.native_session_id, "
                 "(SELECT count(*) FROM em_history.messages m WHERE m.block_id=b.block_id) "
                 f"FROM em_history.blocks b WHERE b.block_id=%s AND {_VISIBLE_BLOCK_SQL}", (bid,),
             ).fetchone()
             if not meta:
                 return {"ok": False, "error": "block_not_found"}
-            revision, archives, total = meta
+            revision, archives, native_sid, total = meta
             if expected_revision is not None and expected_revision != (revision or ""):
                 return {"ok": False, "error": "history_revision_changed"}
             if tail:
@@ -305,10 +307,20 @@ class PgHistoryCandidateReader:
                 "FROM em_history.messages WHERE block_id=%s ORDER BY ordinal LIMIT %s OFFSET %s",
                 (bid, size, start),
             ).fetchall()
+            src_rows = conn.execute(
+                "SELECT native_session_id, external_session_id FROM em_history.sources WHERE block_id=%s",
+                (bid,),
+            ).fetchall()
+        sids: list[str] = []
+        for raw_sid in (native_sid, *(col for sr in src_rows for col in sr)):
+            val = str(raw_sid or "").strip()
+            if val and val not in sids:
+                sids.append(val)
         end = start + len(msgs)
         return {
             "ok": True, "block_id": bid, "indexed_revision": revision or "",
             "indexed_archive_ids": json.loads(archives or "[]"), "total_messages": total,
+            "native_session_id": str(native_sid or ""), "session_ids": sids,
             "offset": start, "next_offset": end, "next_cursor": end if end < total else None,
             "previous_offset": max(0, start - size) if start else None, "has_more": end < total,
             "messages": [

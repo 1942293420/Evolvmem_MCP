@@ -93,8 +93,62 @@
   }
   function historyMetadata(block) {
     const count = value => Number.isInteger(value) && value >= 0 ? value : null;
-    return { firstAt: block.observed_first_at ?? null, lastAt: block.observed_last_at ?? null,
-      turns: count(block.turn_count), messageCount: count(block.message_count), timeBasis: block.time_basis || null, ...historyRelations(block) };
+    return {
+      firstAt: block.observed_first_at ?? null,
+      lastAt: block.observed_last_at ?? null,
+      turns: count(block.turn_count),
+      messageCount: count(block.message_count),
+      timeBasis: block.time_basis || null,
+      recallSummary: block.recall_summary && typeof block.recall_summary === "object" ? block.recall_summary : null,
+      ...historyRelations(block),
+    };
+  }
+
+  function recomputeRecallSummary(recalls) {
+    if (!Array.isArray(recalls) || !recalls.length) return null;
+    const notes = new Set();
+    const out = {
+      delivered_count: recalls.length,
+      unique_notes: 0,
+      adopted_count: 0,
+      success_count: 0,
+      failure_count: 0,
+      not_used_count: 0,
+      inapplicable_count: 0,
+      unknown_count: 0,
+    };
+    recalls.forEach(function (r) {
+      if (r && r.note_id) notes.add(r.note_id);
+      const ad = r && r.adoption;
+      const oc = r && r.outcome;
+      if (ad === "used") {
+        out.adopted_count += 1;
+        if (oc === "success") out.success_count += 1;
+        else if (oc === "failure") out.failure_count += 1;
+      } else if (ad === "not_used") {
+        out.not_used_count += 1;
+      } else if (ad === "inapplicable") {
+        out.inapplicable_count += 1;
+      } else {
+        out.unknown_count += 1;
+      }
+    });
+    out.unique_notes = notes.size;
+    return out;
+  }
+
+  function syncHistoryRecallItem(updatedItem) {
+    if (!updatedItem || !updatedItem.id) return false;
+    let touched = false;
+    (E.state.historyBlocks || []).forEach(function (blk) {
+      if (!Array.isArray(blk.experienceRecalls)) return;
+      const idx = blk.experienceRecalls.findIndex(function (r) { return Number(r.id) === Number(updatedItem.id); });
+      if (idx < 0) return;
+      blk.experienceRecalls[idx] = Object.assign({}, blk.experienceRecalls[idx], updatedItem);
+      blk.recallSummary = recomputeRecallSummary(blk.experienceRecalls);
+      touched = true;
+    });
+    return touched;
   }
 
   function normalizeExp(n) {
@@ -506,6 +560,14 @@
         blk.transcript=blk.messages.map(m=>(m.role==="assistant"?"助手":m.role==="user"?"用户":m.role || "消息")+"："+String(m.content || ""));
         blk.transcriptTimes=blk.messages.map(m=>m.recorded_at ?? null);
         blk.transcriptTimeBases=blk.messages.map(m=>m.time_basis || blk.timeBasis);
+        if (Array.isArray(res.data.experience_recalls)) {
+          blk.experienceRecalls = res.data.experience_recalls;
+          if (res.data.experience_recalls.length) {
+            blk.recallSummary = recomputeRecallSummary(res.data.experience_recalls);
+          }
+        } else if (!offset && blk.experienceRecalls === undefined) {
+          blk.experienceRecalls = [];
+        }
         blk._nextOffset=Number.isInteger(res.data.next_offset)?res.data.next_offset:offset+page.length;
         blk._hasMore=typeof res.data.has_more==="boolean"?res.data.has_more:page.length===limit;
         blk._turnsLoaded=true;
@@ -1081,6 +1143,9 @@
           if (res.data.recall_stats) exp.recallStats = res.data.recall_stats;
         }
       }
+      if (item && syncHistoryRecallItem(item) && E.state.route === "history") {
+        E.renderAll();
+      }
       if (E.state.route === "evolution") {
         this.loadEvolutionAndSkills().then(function () { if (currentRequest(scope)) E.renderAll({ keepHead: true }); });
       } else if (E.state.route === "experiences") {
@@ -1101,13 +1166,16 @@
       if (res.status !== 200 || !res.data || !res.data.ok) {
         return { ok: false, status: res.status, error: (res.data && (res.data.detail || res.data.error)) || String(res.status) };
       }
+      if (res.data.item && syncHistoryRecallItem(res.data.item) && E.state.route === "history") {
+        E.renderAll();
+      }
       if (E.state.route === "evolution") {
         this.loadEvolutionAndSkills().then(function () { if (currentRequest(scope)) E.renderAll({ keepHead: true }); });
       }
       return res.data;
     },
 
-    async openHistorySession(sessionId, projectHint) {
+    async openHistorySession(sessionId, projectHint, focusImpressionId) {
       const scope = requestContext();
       if (E.state.apiMode !== "live" || !sessionId) return { ok: false, found: false };
       const s = E.state;
@@ -1120,6 +1188,8 @@
       const blk = res.data.block;
       s.route = "history";
       s.histSubtab = "browse";
+      s.histOnlyRecalled = false;
+      s.histFocusRecallId = focusImpressionId ? Number(focusImpressionId) : null;
       s.histQuery = "";
       s.histDateFrom = "";
       s.histDateTo = "";
@@ -1153,6 +1223,12 @@
       await this.loadBlockTurns(blk.block_id);
       if (!currentRequest(scope)) return null;
       E.renderAll();
+      if (s.histFocusRecallId && typeof root.document !== "undefined") {
+        const card = root.document.getElementById("hist-recall-" + s.histFocusRecallId);
+        if (card && typeof card.scrollIntoView === "function") {
+          card.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
       return { ok: true, found: true, block: blk };
     },
 

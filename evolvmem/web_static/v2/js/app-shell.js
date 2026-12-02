@@ -1242,11 +1242,30 @@
       return true;
     }
     if (act === "cmd-jump") { E.closeModal(); return E.applyAction("goto-tab", ds); }
+    if (act === "hist-toggle-recalled") {
+      s.histOnlyRecalled = !s.histOnlyRecalled;
+      return true;
+    }
+    if (act === "scroll-history-recall") {
+      const targetId = Number(ds.id);
+      if (!targetId) return false;
+      s.histFocusRecallId = targetId;
+      const doc = root.document;
+      if (doc) {
+        doc.querySelectorAll(".hist-recall-card-focus").forEach(function (el) { el.classList.remove("hist-recall-card-focus"); });
+        const card = doc.getElementById("hist-recall-" + targetId);
+        if (card) {
+          card.classList.add("hist-recall-card-focus");
+          if (typeof card.scrollIntoView === "function") card.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
+      return false;
+    }
     if (act === "open-delivery-session") {
       if (s.apiMode === "live" && E.api && typeof E.api.openHistorySession === "function") {
         E.closeDrawer();
         E.toast("正在定位当时会话…", "info");
-        E.api.openHistorySession(ds.session || "", ds.project || "").then(function (r) {
+        E.api.openHistorySession(ds.session || "", ds.project || "", ds.impressionId || "").then(function (r) {
           if (!current() || !r) return;
           if (!r.found) E.toast("历史归档中暂未找到该会话（可能尚未同步归档或来自未接入归档的客户端）", "warn");
         });
@@ -1258,7 +1277,7 @@
       const impId = Number(ds.id);
       if (!impId) return false;
       const doc = root.document;
-      const noteEl = doc && doc.getElementById("delivery-note-" + impId);
+      const noteEl = doc && ((ds.noteInput && doc.getElementById(ds.noteInput)) || doc.getElementById("delivery-note-" + impId) || doc.getElementById("hist-delivery-note-" + impId) || doc.getElementById("hist-summary-note-" + impId));
       const noteText = noteEl ? noteEl.value.trim() : "";
       E.api.submitDeliveryFeedback(impId, ds.verdict || "", noteText).then(function (res) {
         if (!current() || !res) return;

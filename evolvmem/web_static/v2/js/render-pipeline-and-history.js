@@ -147,6 +147,203 @@
       </div>`;
   };
 
+  function parseRecallTs(value) {
+    if (typeof value !== "string" || !value.trim()) return null;
+    const raw = value.trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})$/i.exec(raw);
+    if (!match) return null;
+    const [, ys, ms, ds, hs, mins, ss, fraction, zone] = match;
+    const compact = zone.replace(":", "").toUpperCase();
+    const offset = compact === "Z" ? "Z" : compact.slice(0, 3) + ":" + compact.slice(3);
+    const iso = ys + "-" + ms + "-" + ds + "T" + hs + ":" + mins + ":" + (ss || "00") + (fraction ? "." + fraction.slice(0, 3).padEnd(3, "0") : "") + offset;
+    const t = Date.parse(iso);
+    return Number.isFinite(t) ? t : null;
+  }
+
+  function placeHistoryRecalls(messages, recalls, block) {
+    const beforeMessage = Array.from({ length: (messages ? messages.length : 0) + 1 }, function () { return []; });
+    const unplacedLater = [];
+    const unplacedNoClock = [];
+    const placedIds = new Set();
+    if (!Array.isArray(recalls) || !recalls.length) {
+      return { beforeMessage, unplacedLater, unplacedNoClock, placedIds };
+    }
+    const msgs = Array.isArray(messages) ? messages : [];
+    const msgTs = msgs.map(function (m) { return parseRecallTs(m && m.recorded_at); });
+    const validTs = msgTs.filter(function (t) { return t != null; });
+    const allSameFallback = !!(block && block.timeBasis === "archive_fallback" && msgs.length > 1 && validTs.length > 1 && Math.min.apply(null, validTs) === Math.max.apply(null, validTs));
+    const hasUsableClock = validTs.length > 0 && !allSameFallback;
+
+    recalls.forEach(function (r) {
+      if (!r) return;
+      if (hasUsableClock) {
+        const rts = parseRecallTs(r.delivered_at);
+        if (rts != null) {
+          let targetIdx = -1;
+          for (let i = 0; i < msgs.length; i++) {
+            if (msgTs[i] != null && msgTs[i] >= rts) { targetIdx = i; break; }
+          }
+          if (targetIdx >= 0) {
+            beforeMessage[targetIdx].push(r);
+            placedIds.add(r.id);
+            return;
+          }
+          if (block && block._hasMore === true) {
+            unplacedLater.push(r);
+            return;
+          }
+          beforeMessage[msgs.length].push(r);
+          placedIds.add(r.id);
+          return;
+        }
+      }
+      if (Array.isArray(r.evidence_lines) && r.evidence_lines.length && msgs.length) {
+        const ord = Number(r.evidence_lines[0]);
+        const idx = msgs.findIndex(function (m) { return Number.isInteger(m.ordinal) && m.ordinal >= ord; });
+        if (idx >= 0) {
+          beforeMessage[idx].push(r);
+          placedIds.add(r.id);
+          return;
+        }
+      }
+      unplacedNoClock.push(r);
+    });
+    return { beforeMessage, unplacedLater, unplacedNoClock, placedIds };
+  }
+  E.placeHistoryRecalls = placeHistoryRecalls;
+
+  function renderRecallSessionPill(rs) {
+    if (!rs || !rs.delivered_count) return "";
+    const tip = "本会话共召回 " + rs.delivered_count + " 次 · 已采纳 " + (rs.adopted_count || 0) +
+      "（有效 " + (rs.success_count || 0) + " / 失败 " + (rs.failure_count || 0) + "）· 不适用 " +
+      (rs.inapplicable_count || 0) + " · 未采用 " + (rs.not_used_count || 0) + " · 待核实 " + (rs.unknown_count || 0);
+    let cls = "is-pending";
+    let text = "✦ 召回 " + rs.delivered_count;
+    if (rs.success_count > 0) { cls = "is-ok"; text += " · 有效 " + rs.success_count; }
+    else if (rs.adopted_count > 0) { cls = "is-used"; text += " · 采纳 " + rs.adopted_count; }
+    else if (rs.failure_count > 0) { cls = "is-fail"; text += " · 失败 " + rs.failure_count; }
+    else if (rs.unknown_count > 0) { cls = "is-pending"; text += " · 待核实"; }
+    else { cls = "is-muted"; text += " · 未采用"; }
+    return '<span class="hist-recall-pill ' + cls + '" title="' + esc(tip) + '">' + esc(text) + "</span>";
+  }
+
+  function renderHistoryRecallActions(r, prefix) {
+    const canRate = !!r.can_rate && E.canWrite();
+    if (!canRate) return "";
+    const inputId = prefix + "-" + esc(r.id);
+    return '<div class="hist-recall-actions" role="group" aria-label="校准这条召回记录">' +
+      '<button type="button" class="btn btn-sm' + (r.adoption === "used" && r.outcome === "success" && r.reason === "owner_manual_feedback" ? " btn-ok" : "") + '" data-act="rate-delivery" data-id="' + esc(r.id) + '" data-verdict="helpful" data-note-input="' + inputId + '">✓ 有帮助</button>' +
+      '<button type="button" class="btn btn-sm' + (r.adoption === "used" && r.outcome === "failure" && r.reason === "owner_manual_feedback" ? " btn-danger" : "") + '" data-act="rate-delivery" data-id="' + esc(r.id) + '" data-verdict="failed" data-note-input="' + inputId + '">✕ 用后失败</button>' +
+      '<button type="button" class="btn btn-sm' + (r.adoption === "not_used" && r.reason === "owner_manual_feedback" ? " btn-primary" : "") + '" data-act="rate-delivery" data-id="' + esc(r.id) + '" data-verdict="not_used" data-note-input="' + inputId + '">没用上</button>' +
+      '<button type="button" class="btn btn-sm' + (r.adoption === "inapplicable" && r.reason === "owner_manual_feedback" ? " btn-primary" : "") + '" data-act="rate-delivery" data-id="' + esc(r.id) + '" data-verdict="inapplicable" data-note-input="' + inputId + '">不适用</button>' +
+      (r.session_id ? '<button type="button" class="btn btn-sm" data-act="ai-review-delivery" data-id="' + esc(r.id) + '" data-force="' + (r.check_status === "manual_verified" ? "1" : "0") + '">' + (r.reason === "llm_semantic_review" ? "重跑 AI 复核" : "AI 复核") + "</button>" : "") +
+      "</div>" +
+      '<input type="text" id="' + inputId + '" class="hist-recall-note-input" maxlength="400" placeholder="可选：补一句备注（如“这里直接按公式算了”），再点上方按钮保存" value="' + esc(r.reason === "owner_manual_feedback" ? (r.note || "") : "") + '" />';
+  }
+
+  function renderHistoryInlineRecallCard(r, isFocused) {
+    const L = typeof E.deliveryLabels === "function" ? E.deliveryLabels(r) : {
+      adopted: r.adoption === "used" ? "已采用" : r.adoption === "not_used" ? "未采用" : r.adoption === "inapplicable" ? "本场景不适用" : "采用情况未知",
+      adoptCls: r.adoption === "used" ? "usage-used" : (r.adoption === "not_used" || r.adoption === "inapplicable") ? "usage-muted" : "",
+      result: r.outcome === "success" ? "验证成功" : r.outcome === "failure" ? "验证失败" : "效果未知",
+      outcomeCls: r.outcome === "failure" ? "usage-failed" : r.outcome === "success" ? "usage-used" : "",
+      reason: r.reason || "暂缺可核对的判断依据",
+      entry: r.channel || "其他入口",
+      displayTime: E.formatHistoryTime ? E.formatHistoryTime(r.delivered_at) : (r.delivered_at || "时间未记录"),
+      sourceBadge: "",
+      noteLabel: "反馈说明：",
+    };
+    const stateCls = r.adoption === "used" && r.outcome === "failure" ? "is-failed"
+      : r.adoption === "used" ? "is-adopted"
+      : (r.adoption === "not_used" || r.adoption === "inapplicable") ? "is-muted" : "is-pending";
+    const titleText = r.problem || (r.has_note ? "查看经验原文" : "经验原文暂不可用");
+    const sameLib = !r.owner_id || r.owner_id === E.state.libraryCtx;
+    const titleHtml = r.has_note && sameLib
+      ? '<button type="button" class="hist-recall-title-link" data-act="open-delivery-note" data-id="' + esc(r.note_id) + '" data-from-history="1">' + esc(titleText) + "</button>"
+      : '<strong class="hist-recall-title-text">' + esc(titleText) + "</strong>";
+    const snippet = (r.reusable_experience || r.solution || "").trim();
+    const noteHtml = r.note
+      ? '<div class="hist-recall-note"><strong>' + L.noteLabel + "</strong>" + esc(r.note) + (r.review_model ? ' <small class="muted mono">(' + esc(r.review_model) + ")</small>" : "") + "</div>"
+      : "";
+    return '<aside id="hist-recall-' + esc(r.id) + '" class="hist-recall-card ' + stateCls + (isFocused ? " hist-recall-card-focus" : "") + '" data-history-recall-row="' + esc(r.id) + '" aria-label="对话中召回的经验">' +
+      '<div class="hist-recall-head">' +
+        '<span class="hist-recall-kicker">✦ 此时召回经验</span>' +
+        '<span class="hist-recall-time mono">' + esc(L.displayTime) + " · " + esc(L.entry) + "</span>" +
+        (r.category ? '<span class="hist-recall-cat">' + esc(r.category) + "</span>" : "") +
+        (!sameLib ? '<span class="hist-recall-cat">来自共享库</span>' : "") +
+        '<div class="hist-recall-tags"><span class="usage-tag ' + L.adoptCls + '">' + esc(L.adopted) + '</span><span class="usage-tag ' + L.outcomeCls + '">' + esc(L.result) + "</span>" + L.sourceBadge + "</div>" +
+      "</div>" +
+      '<div class="hist-recall-main">' + titleHtml + (snippet ? '<p class="hist-recall-snippet">' + esc(snippet) + "</p>" : "") + "</div>" +
+      '<div class="hist-recall-reason">' + esc(L.reason) + "</div>" +
+      noteHtml +
+      renderHistoryRecallActions(r, "hist-delivery-note") +
+      "</aside>";
+  }
+
+  function renderHistoryRecallSummary(recalls, placement, block) {
+    if (!Array.isArray(recalls) || !recalls.length) return "";
+    let adopted = 0, success = 0, failure = 0, dismissed = 0, unknown = 0;
+    recalls.forEach(function (r) {
+      if (r.adoption === "used") {
+        adopted += 1;
+        if (r.outcome === "success") success += 1;
+        else if (r.outcome === "failure") failure += 1;
+      } else if (r.adoption === "not_used" || r.adoption === "inapplicable") {
+        dismissed += 1;
+      } else {
+        unknown += 1;
+      }
+    });
+    const laterSet = new Set((placement.unplacedLater || []).map(function (r) { return r.id; }));
+    const chips = [
+      '<span class="hist-recall-stat">共召回 <strong>' + recalls.length + "</strong> 次</span>",
+      adopted ? '<span class="hist-recall-stat is-ok">已采纳 <strong>' + adopted + "</strong>" + (success ? "（有效 " + success + "）" : "") + "</span>" : "",
+      failure ? '<span class="hist-recall-stat is-fail">失败 <strong>' + failure + "</strong></span>" : "",
+      dismissed ? '<span class="hist-recall-stat">未采用/不适用 <strong>' + dismissed + "</strong></span>" : "",
+      unknown ? '<span class="hist-recall-stat is-pending">待核实 <strong>' + unknown + "</strong></span>" : "",
+    ].filter(Boolean).join("");
+    const rows = recalls.map(function (r) {
+      const L = typeof E.deliveryLabels === "function" ? E.deliveryLabels(r) : {
+        adopted: r.adoption === "used" ? "已采用" : r.adoption === "not_used" ? "未采用" : r.adoption === "inapplicable" ? "本场景不适用" : "采用情况未知",
+        adoptCls: r.adoption === "used" ? "usage-used" : (r.adoption === "not_used" || r.adoption === "inapplicable") ? "usage-muted" : "",
+        result: r.outcome === "success" ? "验证成功" : r.outcome === "failure" ? "验证失败" : "效果未知",
+        outcomeCls: r.outcome === "failure" ? "usage-failed" : r.outcome === "success" ? "usage-used" : "",
+        entry: r.channel || "其他入口",
+        displayTime: E.formatHistoryTime ? E.formatHistoryTime(r.delivered_at) : (r.delivered_at || "时间未记录"),
+        sourceBadge: "",
+      };
+      const isPlaced = placement.placedIds.has(r.id);
+      const isLater = laterSet.has(r.id);
+      const sameLib = !r.owner_id || r.owner_id === E.state.libraryCtx;
+      const titleText = r.problem || (r.has_note ? "查看经验原文" : "经验原文暂不可用");
+      const titleBtn = r.has_note && sameLib
+        ? '<button type="button" class="hist-recall-title-link" data-act="open-delivery-note" data-id="' + esc(r.note_id) + '" data-from-history="1">' + esc(titleText) + "</button>"
+        : '<strong class="hist-recall-title-text">' + esc(titleText) + "</strong>";
+      const navBtn = isPlaced
+        ? '<button type="button" class="btn btn-ghost btn-sm" data-act="scroll-history-recall" data-id="' + esc(r.id) + '">定位到对话 ↓</button>'
+        : isLater
+          ? '<button type="button" class="btn btn-ghost btn-sm" data-act="history-load-more" data-id="' + esc(block.id) + '">位于后续消息 · 加载更多</button>'
+          : '<span class="muted" style="font-size:11.8px">原消息无独立时间戳</span>';
+      const inlineCalibrate = !isPlaced ? renderHistoryRecallActions(r, "hist-summary-note") : "";
+      return '<div class="hist-recall-summary-row" data-history-recall-summary="' + esc(r.id) + '">' +
+        '<div class="hist-recall-summary-main">' +
+          '<div class="hist-recall-summary-top">' +
+            titleBtn +
+            '<span class="hist-recall-time mono">' + esc(L.displayTime) + " · " + esc(L.entry) + "</span>" +
+          "</div>" +
+          '<div class="hist-recall-tags"><span class="usage-tag ' + L.adoptCls + '">' + esc(L.adopted) + '</span><span class="usage-tag ' + L.outcomeCls + '">' + esc(L.result) + "</span>" + L.sourceBadge + "</div>" +
+          (r.note ? '<div class="hist-recall-summary-note">' + esc(r.note) + "</div>" : "") +
+          inlineCalibrate +
+        "</div>" +
+        '<div class="hist-recall-summary-nav">' + navBtn + "</div>" +
+      "</div>";
+    }).join("");
+    return '<section class="hist-recall-summary" aria-label="本会话召回的经验">' +
+      '<div class="hist-recall-summary-head"><strong>✦ 本会话召回与采纳的经验</strong><div class="hist-recall-stats">' + chips + "</div></div>" +
+      '<div class="hist-recall-summary-list">' + rows + "</div>" +
+      "</section>";
+  }
+
   E.views.history = function () {
     const s = E.state, w = E.canWrite(), prod = E.isProduction(), q = s.histQuery.trim();
     const grp = (s.histGrouping || "project") === "workspace" ? "workspace" : "project";
@@ -155,9 +352,14 @@
     const projects = s.historyProjects || [];
     const activeProjs = projects.filter(function (p) { return !p.deleted; });
     const selected = activeProjs.find(function (p) { return p.key === s.selectedProjectKey; });
-    const blocks = (s.historyBlocks || []).filter(function (b) {
+    const allBlocks = (s.historyBlocks || []).filter(function (b) {
       return !b.relatedOnly && s.histScope !== "trash" && (q || (s.histScope === "unassigned" ? b.project === null : b.project !== null));
     });
+    const recalledCount = allBlocks.filter(function (b) { return b.recallSummary && b.recallSummary.delivered_count > 0; }).length;
+    const onlyRecalled = !!s.histOnlyRecalled && recalledCount > 0;
+    const blocks = onlyRecalled
+      ? allBlocks.filter(function (b) { return b.recallSummary && b.recallSummary.delivered_count > 0; })
+      : allBlocks;
     const block = blocks.find(function (b) { return b.id === s.selectedBlockId; }) ||
       (s.historyBlocks || []).find(function (b) { return b.relatedOnly && b.id === s.selectedBlockId; }) ||
       blocks[0];
@@ -255,14 +457,18 @@
       ? `<div class="hist-list-actions">${!isProjGrp ? `<button type="button" class="btn btn-ghost btn-sm" data-act="open-bind-workspace" data-key="${esc(selected.key)}">归属到项目</button>` : ""}<button type="button" class="btn btn-ghost btn-sm" data-act="toggle-proj-del" data-key="${esc(selected.key)}" aria-label="管理${unit} ${esc(selected.title)}">管理${unit}</button></div>`
       : "";
 
+    const recalledToggle = recalledCount > 0
+      ? `<button type="button" class="btn btn-sm ${onlyRecalled ? "btn-primary" : "btn-ghost"}" data-act="hist-toggle-recalled" aria-pressed="${onlyRecalled}" title="仅筛选本次对话中召回过经验的会话">✦ 有召回 (${recalledCount})</button>`
+      : "";
     // Column 2: Sessions List (.list-panel & #history-list-scroll.list-scroll preserved for all tests)
-    const list = `<div class="list-panel"><div class="list-head"><strong>会话 (${blocks.length})</strong>${headActions}</div>${provStrip}<div id="history-list-scroll" class="list-scroll">
+    const list = `<div class="list-panel"><div class="list-head"><strong>会话 (${blocks.length})</strong>${recalledToggle}${headActions}</div>${provStrip}<div id="history-list-scroll" class="list-scroll">
       ${blocks.map(function (b) {
         const originTag = isProjGrp && b.originWorkspaceName
           ? `<span class="hist-origin-pill" title="${esc(b.originWorkspacePath || b.originWorkspaceName)}">来自: ${esc(b.originWorkspaceName)}</span>` : "";
         const childTag = isProjGrp && b.viaChildProject
           ? `<span class="hist-child-pill">子项目: ${esc(b.viaChildDisplayName || b.viaChildProject)}</span>` : "";
-        return `<button type="button" class="list-entry ${block?.id === b.id ? "active" : ""}" data-act="select-block" data-id="${esc(b.id)}"><div class="list-entry-title">${title(b)}</div><div class="list-entry-meta">${b.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${b.turns == null ? "轮次未记录" : esc(b.turns) + " 轮对话"}</span><span>${b.timeBasis === "archive_fallback" ? "入库：" : ""}${esc(E.formatHistoryTime(b.lastAt))}</span></div>${originTag || childTag ? `<div class="hist-entry-tags">${originTag}${childTag}</div>` : ""}${q && s.histSearchRange === "all" ? `<span class="muted">${esc(projects.find(function (p) { return p.key === b.project; })?.title || "未归属")}</span>` : ""}</button>`;
+        const recallTag = renderRecallSessionPill(b.recallSummary);
+        return `<button type="button" class="list-entry ${block?.id === b.id ? "active" : ""}" data-act="select-block" data-id="${esc(b.id)}"><div class="list-entry-title">${title(b)}</div><div class="list-entry-meta">${b.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${b.turns == null ? "轮次未记录" : esc(b.turns) + " 轮对话"}</span><span>${b.timeBasis === "archive_fallback" ? "入库：" : ""}${esc(E.formatHistoryTime(b.lastAt))}</span></div>${recallTag || originTag || childTag ? `<div class="hist-entry-tags">${recallTag}${originTag}${childTag}</div>` : ""}${q && s.histSearchRange === "all" ? `<span class="muted">${esc(projects.find(function (p) { return p.key === b.project; })?.title || "未归属")}</span>` : ""}</button>`;
       }).join("") || '<p class="history-empty">' + (s.histDateLoading ? "正在按日期读取会话…" : `没有找到匹配的会话，可调整日期、搜索词或${unit}。`) + "</p>"}
     </div></div>`;
 
@@ -270,17 +476,27 @@
     let reader = '<p class="history-empty">从左侧选择会话，阅读原文。</p>';
     if (block) {
       const messages = E.historyMessages(block), count = messages.length;
+      const recalls = Array.isArray(block.experienceRecalls) ? block.experienceRecalls : [];
+      const placement = placeHistoryRecalls(messages, recalls, block);
+      const recallSummaryHtml = renderHistoryRecallSummary(recalls, placement, block);
       const heading = title(block);
       const rawVersions = prod && w && s.ownerId === s.libraryCtx
         ? '<details class="history-branches" data-raw-block="'+esc(block.id)+'" data-raw-owner="'+esc(s.ownerId)+'"><summary>导出原始记录</summary><div aria-live="polite"></div></details>' : '';
-      reader = `<div class="history-reader-head"><h2 class="prose-lead" title="${heading}">${heading}</h2><div class="history-reader-meta">${block.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${block.messageCount == null ? "消息数未记录" : esc(block.messageCount) + " 条消息"}</span><span>${block.timeBasis === "archive_fallback" ? "入库时间：" : "最近记录："}${esc(E.formatHistoryTime(block.lastAt))}</span>${E.renderHistoryRelations(block)}<button type="button" class="btn btn-ghost btn-sm" data-act="history-source-info" data-id="${esc(block.id)}">来源与记录信息</button></div></div>
-      ${rawVersions}<div id="history-reader-scroll" class="history-reader-scroll" data-block-id="${esc(block.id)}"><div class="chat-feed">
-      ${messages.map(function (m, i) {
+      const renderPlacedList = function (arr) {
+        return (arr || []).map(function (r) {
+          return renderHistoryInlineRecallCard(r, s.histFocusRecallId && Number(s.histFocusRecallId) === Number(r.id));
+        }).join("");
+      };
+      const feedHtml = messages.map(function (m, i) {
         const role = m.role === "assistant" ? "助手" : m.role === "user" ? "用户" : m.role || "消息";
         const roleCls = m.role === "assistant" ? "assistant" : m.role === "user" ? "user" : "";
         const basis = m.time_basis || block.timeBasis;
-        return `<div class="chat-bubble ${roleCls}" data-message-index="${i}"><div class="chat-meta"><div class="chat-role">${esc(role)}</div><span class="chat-time">${basis === "archive_fallback" ? "入库时间：" : "记录时间："}${esc(E.formatHistoryTime(m.recorded_at))}</span></div><div class="history-message">${E.renderHistoryMessage(m, block)}</div></div>`;
-      }).join("") || (block.threadKind === "fork" && block._turnsLoaded && !block._turnsError ? '<p class="history-empty">此分支还没有独立消息。</p>' : "")}
+        return renderPlacedList(placement.beforeMessage[i]) +
+          `<div class="chat-bubble ${roleCls}" data-message-index="${i}"><div class="chat-meta"><div class="chat-role">${esc(role)}</div><span class="chat-time">${basis === "archive_fallback" ? "入库时间：" : "记录时间："}${esc(E.formatHistoryTime(m.recorded_at))}</span></div><div class="history-message">${E.renderHistoryMessage(m, block)}</div></div>`;
+      }).join("") + renderPlacedList(placement.beforeMessage[messages.length]);
+      reader = `<div class="history-reader-head"><h2 class="prose-lead" title="${heading}">${heading}</h2><div class="history-reader-meta">${block.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${block.messageCount == null ? "消息数未记录" : esc(block.messageCount) + " 条消息"}</span><span>${block.timeBasis === "archive_fallback" ? "入库时间：" : "最近记录："}${esc(E.formatHistoryTime(block.lastAt))}</span>${recalls.length ? `<span class="hist-reader-recall-chip">✦ 召回 ${recalls.length} 次经验</span>` : ""}${E.renderHistoryRelations(block)}<button type="button" class="btn btn-ghost btn-sm" data-act="history-source-info" data-id="${esc(block.id)}">来源与记录信息</button></div></div>
+      ${rawVersions}<div id="history-reader-scroll" class="history-reader-scroll" data-block-id="${esc(block.id)}">${recallSummaryHtml}<div class="chat-feed">
+      ${feedHtml || (block.threadKind === "fork" && block._turnsLoaded && !block._turnsError ? '<p class="history-empty">此分支还没有独立消息。</p>' : "")}
       </div><div class="history-pagination" role="status"><span>已显示 ${count}${block.messageCount == null ? "" : " / " + esc(block.messageCount)} 条消息${block._hasMore === false ? " · 已到末尾" : ""}</span>${block._turnsError ? `<span class="history-load-error">${esc(block._turnsError)}</span>` : ""}${block._hasMore || !block._turnsLoaded ? `<button type="button" class="btn btn-sm" data-act="history-load-more" data-id="${esc(block.id)}" ${block._turnsLoading ? "disabled" : ""}>${block._turnsLoading ? "正在加载…" : block._turnsError ? "重试加载" : count ? "加载更多消息" : "加载消息"}</button>` : ""}</div></div>`;
     }
     const showProjModeBar = isProjGrp && selected && s.histScope === "projects";

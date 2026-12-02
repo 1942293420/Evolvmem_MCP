@@ -76,29 +76,19 @@
     return '<button type="button" class="btn btn-sm' + (o.active ? ' btn-primary' : '') + '" data-act="open-impressions-l3" data-before="' +
       esc(o.before || '') + '" data-note-id="' + esc(o.noteId || '') + '" data-adoption="' + esc(o.adoption || 'all') + '">' + text + '</button>';
   }
-  function renderDelivery(r, ctx) {
-    const c = ctx || lastDeliveryCtx;
-    const title=r.problem || (r.has_note ? '查看经验原文' : '经验原文暂不可用');
-    const action=r.has_note
-      ? '<button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="'+esc(r.note_id)+'" data-before="'+esc(c.before || '')+'" data-note-id="'+esc(c.noteId || '')+'" data-adoption="'+esc(c.adoption || 'all')+'">'+esc(title)+'</button>'
-      : '<strong>'+esc(title)+'</strong>';
-    const adopted=label({used:'已采用',not_used:'未采用',inapplicable:'本场景不适用'},r.adoption,'采用情况未知');
-    const adoptCls=r.adoption==='used' ? 'usage-used' : (r.adoption==='not_used' || r.adoption==='inapplicable') ? 'usage-muted' : '';
-    const result=label({success:'验证成功',failure:'验证失败'},r.outcome,'效果未知');
-    const reason=label(usageReasons,r.reason,'暂缺可核对的判断依据');
-    const entry=label({'prompt-submit':'提交提示时','session-start':'会话启动时','instant-trigger':'报错即时提醒',mcp:'智能体主动查询'},r.channel,'其他入口');
-    const client=label({'unified-mcp':'统一记忆服务',codex:'Codex 客户端',dsh:'DSH 客户端',claude:'Claude 客户端',unknown:'未记录'},r.agent_client,r.agent_client || '未记录');
-    const model=r.model && r.model!=='unknown' ? r.model : '未记录';
-    const time=r.delivered_at ? new Date(r.delivered_at) : null;
-    const displayTime=time && !Number.isNaN(time.getTime()) ? time.toLocaleString('zh-CN',{hour12:false}) : '时间未记录';
-    const archived=r.archive_id ? '<p>归档 '+esc(r.archive_id)+(r.evidence_lines?.length ? ' · 原文第 '+esc(r.evidence_lines.join('、'))+' 行' : '')+'</p>'
-      : (r.evidence_lines?.length ? '<p>会话消息序号：第 '+esc(r.evidence_lines.join('、'))+' 条</p>' : '');
-    const noteBox = r.note
-      ? '<p class="usage-note"><strong>' + (r.reason === 'llm_semantic_review' ? 'AI 复核结论：' : r.reason === 'owner_manual_feedback' ? '你的校准备注：' : '反馈说明：') + '</strong>' + esc(r.note) +
-        (r.review_model ? ' <small class="muted mono">(' + esc(r.review_model) + ')</small>' : '') + '</p>'
-      : '';
-    const latestCheck=r.check_status && !['checked','awaiting_analysis','reported','manual_verified','legacy_skipped',r.reason].includes(r.check_status)
-      ? '<p class="muted" style="font-size:12.5px">最近核对：'+esc(label(usageReasons,r.check_status,'暂未完成核对'))+'。此处保留上次结果。</p>' : '';
+  function deliveryLabels(r) {
+    const adopted = label({used:'已采用',not_used:'未采用',inapplicable:'本场景不适用'}, r.adoption, '采用情况未知');
+    const adoptCls = r.adoption==='used' ? 'usage-used' : (r.adoption==='not_used' || r.adoption==='inapplicable') ? 'usage-muted' : '';
+    const result = label({success:'验证成功',failure:'验证失败'}, r.outcome, '效果未知');
+    const outcomeCls = r.outcome==='failure' ? 'usage-failed' : r.outcome==='success' ? 'usage-used' : '';
+    const reason = label(usageReasons, r.reason, '暂缺可核对的判断依据');
+    const entry = label({'prompt-submit':'提交提示时','session-start':'会话启动时','instant-trigger':'报错即时提醒',mcp:'智能体主动查询'}, r.channel, '其他入口');
+    const client = label({'unified-mcp':'统一记忆服务',codex:'Codex 客户端',dsh:'DSH 客户端',claude:'Claude 客户端',unknown:'未记录'}, r.agent_client, r.agent_client || '未记录');
+    const model = r.model && r.model!=='unknown' ? r.model : '未记录';
+    const time = r.delivered_at ? new Date(r.delivered_at) : null;
+    const displayTime = (E.formatHistoryTime && r.delivered_at)
+      ? E.formatHistoryTime(r.delivered_at)
+      : (time && !Number.isNaN(time.getTime()) ? time.toLocaleString('zh-CN',{hour12:false}) : '时间未记录');
     const sourceBadge = r.reason === 'owner_manual_feedback'
       ? '<span class="usage-tag usage-manual">人工校准</span>'
       : r.reason === 'llm_semantic_review'
@@ -106,8 +96,30 @@
         : r.reason === 'agent_explicit_report'
           ? '<span class="usage-tag">智能体回报</span>'
           : '';
+    const noteLabel = r.reason === 'llm_semantic_review' ? 'AI 复核结论：' : r.reason === 'owner_manual_feedback' ? '你的校准备注：' : '反馈说明：';
+    const latestCheck = r.check_status && !['checked','awaiting_analysis','reported','manual_verified','legacy_skipped',r.reason].includes(r.check_status)
+      ? label(usageReasons, r.check_status, '暂未完成核对') : '';
+    return { adopted, adoptCls, result, outcomeCls, reason, entry, client, model, displayTime, sourceBadge, noteLabel, latestCheck };
+  }
+  E.deliveryLabels = deliveryLabels;
+
+  function renderDelivery(r, ctx) {
+    const c = ctx || lastDeliveryCtx;
+    const L = deliveryLabels(r);
+    const title=r.problem || (r.has_note ? '查看经验原文' : '经验原文暂不可用');
+    const action=r.has_note
+      ? '<button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="'+esc(r.note_id)+'" data-before="'+esc(c.before || '')+'" data-note-id="'+esc(c.noteId || '')+'" data-adoption="'+esc(c.adoption || 'all')+'">'+esc(title)+'</button>'
+      : '<strong>'+esc(title)+'</strong>';
+    const archived=r.archive_id ? '<p>归档 '+esc(r.archive_id)+(r.evidence_lines?.length ? ' · 原文第 '+esc(r.evidence_lines.join('、'))+' 行' : '')+'</p>'
+      : (r.evidence_lines?.length ? '<p>会话消息序号：第 '+esc(r.evidence_lines.join('、'))+' 条</p>' : '');
+    const noteBox = r.note
+      ? '<p class="usage-note"><strong>' + L.noteLabel + '</strong>' + esc(r.note) +
+        (r.review_model ? ' <small class="muted mono">(' + esc(r.review_model) + ')</small>' : '') + '</p>'
+      : '';
+    const latestCheck=L.latestCheck
+      ? '<p class="muted" style="font-size:12.5px">最近核对：'+esc(L.latestCheck)+'。此处保留上次结果。</p>' : '';
     const jumpBtn = r.session_id
-      ? '<button type="button" class="btn btn-sm" data-act="open-delivery-session" data-session="'+esc(r.session_id)+'" data-project="'+esc(r.project || '')+'">打开当时对话 →</button>'
+      ? '<button type="button" class="btn btn-sm" data-act="open-delivery-session" data-session="'+esc(r.session_id)+'" data-project="'+esc(r.project || '')+'" data-impression-id="'+esc(r.id)+'">打开当时对话 →</button>'
       : '';
     const canRate = !!r.can_rate && E.canWrite();
     const rateBar = canRate
@@ -121,11 +133,11 @@
         '</div>' +
         '<input type="text" id="delivery-note-' + esc(r.id) + '" class="usage-note-input" maxlength="400" placeholder="可选：补充一句原因（如“算利润时直接用上了”），再点上方按钮保存" value="' + esc(r.reason === 'owner_manual_feedback' ? (r.note || '') : '') + '" />'
       : (jumpBtn ? '<div class="usage-actions">' + jumpBtn + '</div>' : '');
-    return '<article class="usage-row" data-delivery-row="'+esc(r.id)+'"><div class="usage-meta">'+esc(displayTime)+' · '+esc(entry)+'</div>'+action+
-      '<div class="usage-status"><span class="usage-tag '+adoptCls+'">'+adopted+'</span>'+
-      '<span class="usage-tag '+(r.outcome==='failure'?'usage-failed':r.outcome==='success'?'usage-used':'')+'">'+result+'</span>'+sourceBadge+'</div>'+
-      '<p class="usage-reason">'+esc(reason)+'</p>'+noteBox+latestCheck+rateBar+
-      '<details class="usage-context"><summary>交付详情</summary><p>客户端：'+esc(client)+' · 模型：'+esc(model)+'</p>'+
+    return '<article class="usage-row" data-delivery-row="'+esc(r.id)+'"><div class="usage-meta">'+esc(L.displayTime)+' · '+esc(L.entry)+'</div>'+action+
+      '<div class="usage-status"><span class="usage-tag '+L.adoptCls+'">'+L.adopted+'</span>'+
+      '<span class="usage-tag '+L.outcomeCls+'">'+L.result+'</span>'+L.sourceBadge+'</div>'+
+      '<p class="usage-reason">'+esc(L.reason)+'</p>'+noteBox+latestCheck+rateBar+
+      '<details class="usage-context"><summary>交付详情</summary><p>客户端：'+esc(L.client)+' · 模型：'+esc(L.model)+'</p>'+
       '<p>本组累计交付 '+esc(r.hits)+' 次（同一经验、入口、客户端和模型）</p>'+
       '<p>经验编号：'+esc(r.note_id)+'<br>交付记录：'+esc(r.id)+'<br>会话编号：'+esc(r.session_id || '未记录')+'</p>'+archived+'</details></article>';
   }
@@ -162,20 +174,21 @@
   }
   async function openDeliveryOriginal(id, opts) {
     const ctx = typeof opts === 'string' ? { before: opts, noteId: lastDeliveryCtx.noteId, adoption: lastDeliveryCtx.adoption } : (opts || lastDeliveryCtx);
-    const back=deliveryPageButton('返回采用记录', ctx);
-    openD('经验原文',back+'<p role="status">正在读取经验库原文…</p>','进化工坊');
+    const fromHistory = !!(ctx && ctx.fromHistory);
+    const back = fromHistory ? '' : deliveryPageButton('返回采用记录', ctx);
+    openD('经验原文', back + '<p role="status">正在读取经验库原文…</p>', fromHistory ? '历史会话 · 经验原文' : '进化工坊');
     const token=drawerToken();
     let response;
     try { response=await E.api.fetchExpTrace(id); } catch (_) { response=null; }
     const n=response && response.note;
     if (!n || n.id!==id) {
-      writeDrawer(token, back+'<p>原文暂不可读取。请返回记录后重试。</p>');
+      writeDrawer(token, back+'<p>原文暂不可读取。请返回后重试。</p>');
       return;
     }
     const rs = n.recall_stats || {};
     const fields=[['问题',n.problem],['解决办法',n.solution],['可复用经验',n.reusable_experience]];
     writeDrawer(token,back+
-      '<div class="usage-actions" style="margin:10px 0">' + deliveryPageButton('只看本条经验的召回记录', { before: '', noteId: id, adoption: 'all' }) + '</div>' +
+      '<div class="usage-actions" style="margin:10px 0">' + deliveryPageButton('查看本条经验的全部召回记录', { before: '', noteId: id, adoption: 'all' }) + '</div>' +
       '<div class="usage-original">'+fields.map(([title,value])=>
       '<section><h3>'+title+'</h3><p>'+esc(value || '未填写')+'</p></section>').join('')+
       '<details class="usage-context"><summary>经验信息与召回统计</summary><p>经验编号：'+esc(id)+'<br>分类：'+esc(n.category || '未记录')+
@@ -389,7 +402,7 @@
       if (act === "open-stage4-l3") return openD("旧经验清洗登记来源", '<p>历史批次登记不等于当前生效数，冷备可恢复性及误删率未核验。</p>' + actualJson(s.livePipeline && s.livePipeline.legacy_cleanups));
       if (act === "open-policy-l3") return openD("已读取的策略配置", actualJson((s.liveControl && s.liveControl.policy) || (s.livePipeline && s.livePipeline.policy)) + '<p>退役文件权限与路径尚未接入核验。</p>');
       if (act === "open-impressions-l3") return openDeliveryRecords({ before: d.before || '', noteId: d.noteId || '', adoption: d.adoption || 'all' });
-      if (act === "open-delivery-note") return openDeliveryOriginal(d.id, { before: d.before || '', noteId: d.noteId || '', adoption: d.adoption || 'all' });
+      if (act === "open-delivery-note") return openDeliveryOriginal(d.id, { before: d.before || '', noteId: d.noteId || '', adoption: d.adoption || 'all', fromHistory: d.fromHistory === '1' });
       if (act === "open-skill") {
         const k = (s.skills || []).find(function (x) { return x.id === d.id; });
         return k ? openD("Skill 目录信息 · " + k.name, `<p>${esc(k.summary || "目录未提供描述")}</p><p>SKILL.md 原文件尚未接入读取；目录摘要不作为源码。</p>`) : unavailable("Skill 目录信息", "没有找到当前目录项。");

@@ -12,12 +12,12 @@
 </div>
 <div class="principle-grid">
   <section class="panel"><h2>历史</h2><ol><li><b>项目摘要：</b>项目用途、环境与必要信息。</li><li><b>简短历史：</b>按时间查看做过的事项。</li><li><b>事项详情：</b>用户的问题、AI 的回答、解决方法和结果。</li></ol><p class="muted">未归属会话先按块保存。缺失原文会明确显示；图片只有能读取时才展示。删除进入回收站，原始资料保留。</p>
-    <h3>原文阅读与文件夹管理</h3><p>先选择用户库和文件夹，再选择当前文件夹或所有文件夹搜索。日期筛选按北京时间的会话最近记录日，包含起止日；打开匹配项后仍可读取完整会话。消息按真实角色显示，保留段落与代码；系统注入默认折叠，可展开核对原文。长对话分批加载并显示已读数量，读取失败保留已显示内容。宽屏上列表与正文分别滚动。</p>
-    <div class="diagram-flow" role="img" aria-label="选择有权访问的用户库和搜索范围，分页读取原文，按真实角色显示并折叠系统注入；文件夹回收前确认名称和影响数量">
-      <div class="diagram-node"><strong>选择范围</strong><small>文件夹、关键词及最近记录日</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>分页阅读原文</strong><small>真实角色、段落、代码与注入折叠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>确认文件夹管理</strong><small>影响整个分组，核对完整数量后确认</small></div>
-    </div><p class="muted">标题清理和正文排版只改变展示，不改写归档内容。来源信息展示真实归档指针与时间，不把未提供的评分包装成已核验结果。</p>
+    <h3>原文阅读与文件夹管理</h3><p>先选择用户库和文件夹，再选择当前文件夹或所有文件夹搜索。日期筛选按北京时间的会话最近记录日，包含起止日；打开匹配项后仍可读取完整会话。消息按真实角色显示，保留段落与代码；系统注入默认折叠，可展开核对原文。有经验阅读权限时，会话列表显示本会话的经验召回与采纳标记（支持一键只看有召回会话），对话正文顶部汇总本会话召回的经验，并按时间顺序在对话流中穿插显示每条经验的召回位置、采纳结果与原地校准按钮。长对话分批加载并显示已读数量，读取失败保留已显示内容。宽屏上列表与正文分别滚动。</p>
+    <div class="diagram-flow" role="img" aria-label="选择有权访问的用户库和搜索范围，分页读取原文并按时间线穿插展示经验召回与采纳状态；文件夹回收前确认名称和影响数量">
+      <div class="diagram-node"><strong>选择范围</strong><small>文件夹、关键词、最近记录日与有召回筛选</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>分页阅读原文</strong><small>真实角色、注入折叠，并按时间线穿插经验召回与采纳卡</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>原地核实与管理</strong><small>核对召回位置并原地校准反馈；文件夹回收前核对数量</small></div>
+    </div><p class="muted">标题清理、正文排版与经验召回标记只改变展示，不改写归档内容；仅对具备经验阅读权限的访问者展示授权范围内的召回记录。来源信息展示真实归档指针与时间，不把未提供的评分包装成已核验结果。</p>
     <h3>Codex 分支和图片怎样显示</h3><div class="diagram-flow" role="img" aria-label="核对会话来源，读取用户提问，打开有权查看的图片">
       <div class="diagram-node"><strong>识别分支</strong><small>按 Codex 的父会话记录关联手动分支，普通列表隐藏后台子代理</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>阅读提问</strong><small>用实际问题作标题，在分支中查看新增消息</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
@@ -28,10 +28,10 @@
       <div class="diagram-node"><strong>写出完整经验</strong><small>保留最终进入响应或 Hook 上下文的条目</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认曝光</strong><small>按交付回执去重，可按会话核查</small></div></div>
     <h3>经验送出后，怎样判断有没有用</h3>
-    <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在经验库与进化工坊汇总展示">
-      <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，支持一键跳转当时历史对话核实</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
+      <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，一键跳入历史对话并聚焦到当时召回位置</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及独立计量的轻量 AI 语义复核（仅对未知片段给带行号参考结论）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>汇总与溯源</strong><small>展示采用/不适用/成败、反馈说明、累计交付与使用次数，支持按召回与采纳排序定位高价值或噪音经验</small></div></div>
+      <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
     <h3>可信反馈怎样影响主动推荐</h3>
     <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
       <div class="diagram-node"><strong>核对结果</strong><small>归档证据、Agent 显式回报与本人人工校准计入可信票（同会话最多一票）；AI 语义复核仅供参考，不自动触发休眠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

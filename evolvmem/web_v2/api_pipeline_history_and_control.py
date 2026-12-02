@@ -14,6 +14,10 @@ from evolvmem.experience_v2.gate.review_inbox import review_counts_by_track
 from evolvmem.experience_v2.interception_store import query_interception_funnel
 from evolvmem.history_pg.history_web_pg import dispatch_pg_history_api
 from evolvmem.history_pg.history_images import public_attachments
+from evolvmem.web_v2.api_experiences import (
+    fetch_session_deliveries_for_history,
+    fetch_session_recall_summaries_for_history,
+)
 from evolvmem.web_v2.api_pitfall_events import latest_events
 from evolvmem.web_v2.api_team_access import (
     cleanup_colleague_resources,
@@ -413,12 +417,138 @@ def get_pipeline(console: Any, policy: Any, session: Any, params: dict[str, Any]
     }
 
 
+def _collect_block_session_ids(item: dict[str, Any]) -> list[str]:
+    sids: list[str] = []
+    raw_list = item.get('session_ids')
+    if isinstance(raw_list, list):
+        for raw in raw_list:
+            val = str(raw or '').strip()
+            if val and val not in sids:
+                sids.append(val)
+    nsid = str(item.get('native_session_id') or '').strip()
+    if nsid and nsid not in sids:
+        sids.append(nsid)
+    return sids
+
+
+def _attach_history_experience_recalls(
+    view: str,
+    payload: dict[str, Any],
+    params_or_body: dict[str, Any],
+    *,
+    actor: dict[str, Any],
+    owner_id: str,
+    is_owner: bool,
+    lib: dict[str, Any],
+    me: dict[str, Any],
+    inspect: bool,
+) -> None:
+    """Enrich History responses with experience recall & adoption info when viewer has experience_read."""
+    can_read_exp = is_owner or bool(lib.get('can_read_experience'))
+    if not can_read_exp:
+        return
+    if view not in ('turns', 'project', 'unassigned', 'search'):
+        return
+    if view == 'turns':
+        try:
+            offset = int(params_or_body.get('offset') or params_or_body.get('cursor') or 0)
+        except (TypeError, ValueError):
+            offset = 0
+        if offset != 0:
+            return
+    can_ops = can_inspect_owner_ops(actor, is_owner, lib, inspect=inspect)
+    can_rate = bool(is_owner and str(actor.get('id') or '') == str(owner_id))
+    actor_id = str(actor.get('id') or '')
+    authorized_exp_owners: list[str] = [owner_id]
+    for row in (me.get('libraries') or []):
+        if not isinstance(row, dict):
+            continue
+        lid = str(row.get('id') or '').strip()
+        if not lid or lid in authorized_exp_owners:
+            continue
+        if lid == actor_id or bool(row.get('can_read_experience')):
+            authorized_exp_owners.append(lid)
+
+    try:
+        if view == 'turns':
+            sids = _collect_block_session_ids(payload)
+            if not sids:
+                payload['experience_recalls'] = []
+                return
+            with open_exp_pg(role='coordinator' if can_ops else 'reader') as (_settings, conn):
+                payload['experience_recalls'] = fetch_session_deliveries_for_history(
+                    conn,
+                    recipient_id=owner_id,
+                    owner_id=owner_id,
+                    authorized_exp_owners=authorized_exp_owners,
+                    can_ops=can_ops,
+                    can_rate=can_rate,
+                    session_ids=sids,
+                )
+            return
+
+        rows_key = 'items' if view == 'search' else 'blocks'
+        block_rows = payload.get(rows_key)
+        if not isinstance(block_rows, list) or not block_rows:
+            return
+        per_block_sids: list[tuple[dict[str, Any], list[str]]] = []
+        all_sids: list[str] = []
+        seen_sids: set[str] = set()
+        for blk in block_rows:
+            if not isinstance(blk, dict):
+                continue
+            bsids = _collect_block_session_ids(blk)
+            if not bsids:
+                continue
+            per_block_sids.append((blk, bsids))
+            for sid in bsids:
+                if sid not in seen_sids:
+                    seen_sids.add(sid)
+                    all_sids.append(sid)
+        if not all_sids:
+            return
+        with open_exp_pg(role='coordinator' if can_ops else 'reader') as (_settings, conn):
+            summary_map = fetch_session_recall_summaries_for_history(
+                conn,
+                recipient_id=owner_id,
+                owner_id=owner_id,
+                authorized_exp_owners=authorized_exp_owners,
+                can_ops=can_ops,
+                session_ids=all_sids,
+            )
+        if not summary_map:
+            return
+        for blk, bsids in per_block_sids:
+            agg = {
+                'delivered_count': 0,
+                'unique_notes': 0,
+                'adopted_count': 0,
+                'success_count': 0,
+                'failure_count': 0,
+                'not_used_count': 0,
+                'inapplicable_count': 0,
+                'unknown_count': 0,
+            }
+            for sid in bsids:
+                s = summary_map.get(sid)
+                if not s:
+                    continue
+                for k in agg:
+                    agg[k] += int(s.get(k) or 0)
+            if agg['delivered_count'] > 0:
+                blk['recall_summary'] = agg
+    except Exception:
+        # Never break History reading if experience PG is momentarily unavailable or unconfigured.
+        return
+
+
 def handle_history(console: Any, session: Any, method: str, params_or_body: dict[str, Any]) -> dict[str, Any]:
     target = params_or_body.get('owner_id')
     is_manage = (method == 'POST')
-    _actor, owner_id, is_owner, _lib, _me = resolve_actor_and_library(
+    inspect = parse_bool_flag(params_or_body.get('inspect'))
+    actor, owner_id, is_owner, lib, me = resolve_actor_and_library(
         console, session, target, need_history=True, require_write=is_manage,
-        inspect=parse_bool_flag(params_or_body.get('inspect')),
+        inspect=inspect,
     )
     env = {'EVOLVMEM_CONSOLE_OWNER_ID': owner_id, 'EVOLVMEM_HISTORY_CANDIDATE_NAMESPACE': owner_id}
 
@@ -499,9 +629,14 @@ def handle_history(console: Any, session: Any, method: str, params_or_body: dict
             for message in payload.get('messages', []):
                 message['attachments'] = public_attachments(
                     message, owner_id=owner_id, block_id=blk, revision=payload.get('indexed_revision') or '',
-                    archives=payload.get('indexed_archive_ids') or [], inspect=parse_bool_flag(params_or_body.get('inspect')),
+                    archives=payload.get('indexed_archive_ids') or [], inspect=inspect,
                 )
                 message.pop('archive_id', None)
+        if status == 200 and payload.get('ok'):
+            _attach_history_experience_recalls(
+                view, payload, params_or_body,
+                actor=actor, owner_id=owner_id, is_owner=is_owner, lib=lib, me=me, inspect=inspect,
+            )
         err = str((payload or {}).get('error') or '')
         if status == 400 and err.startswith(('unmapped_user_history_db', 'missing_history_pg_target', 'missing_console_owner_id')):
             return {

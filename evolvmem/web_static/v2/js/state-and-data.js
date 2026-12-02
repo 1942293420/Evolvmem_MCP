@@ -305,6 +305,8 @@
       histMemOrder: "desc",
       histScope: "projects",
       histQuery: "",
+      histOnlyRecalled: false,
+      histFocusRecallId: null,
       histDateFrom: "", histDateTo: "", histDateError: "", histDateOpen:false,
       histProjectQuery: "",
       histProjectOpen: false,
@@ -539,6 +541,8 @@
     s.attrScanData = null;
     s.histMemoriesData = null;
     s.histCurrentProjectMeta = null;
+    s.histOnlyRecalled = false;
+    s.histFocusRecallId = null;
     s.overviewHoveredStarId = null;
     s.revealedProposal = null;
     s.selectedExpId = s.selectedSkillId = s.selectedBlockId = s.selectedProjectKey = s.selectedProposalUid = null;

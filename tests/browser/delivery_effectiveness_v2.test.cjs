@@ -244,8 +244,167 @@ test('api adapter sends sort, delivery filters, manual feedback, AI review, and 
   assert.equal(ai.ok, true);
   assert.equal(ai.item.reason, 'llm_semantic_review');
 
-  const jump = await E.api.openHistorySession('sess-961', 'ml');
+  const jump = await E.api.openHistorySession('sess-961', 'ml', 961);
   assert.equal(jump.found, true);
   assert.equal(E.state.route, 'history');
   assert.equal(E.state.selectedBlockId, 'blk-42');
+  assert.equal(E.state.histFocusRecallId, 961);
+});
+
+test('History renders session recall badges, chronological inline recall cards, summary strip, and filter toggle', () => {
+  const E = createClient();
+  E.state.apiMode = 'live';
+  E.state.ownerId = E.state.libraryCtx = 'alice';
+  E.state.route = 'history';
+  E.state.histScope = 'projects';
+  E.state.histSubtab = 'browse';
+  E.state.selectedProjectKey = 'ml';
+  E.state.selectedBlockId = 'blk-1';
+  E.state.historyProjects = [{ key: 'ml', title: '美客多业务', kind: 'project', blocks: 2 }];
+  E.state.historyBlocks = [
+    {
+      id: 'blk-1',
+      project: 'ml',
+      title: '美客多利润核算',
+      turns: 2,
+      messageCount: 3,
+      lastAt: '2026-12-02T06:35:00Z',
+      recallSummary: { delivered_count: 2, unique_notes: 2, adopted_count: 1, success_count: 1, failure_count: 0, not_used_count: 0, inapplicable_count: 0, unknown_count: 1 },
+      messages: [
+        { ordinal: 0, role: 'user', content: '帮我算一下美客多巴西站利润', recorded_at: '2026-12-02T06:31:10Z' },
+        { ordinal: 1, role: 'assistant', content: '按公式先扣佣金和配送费', recorded_at: '2026-12-02T06:31:50Z' },
+        { ordinal: 2, role: 'user', content: '顺便看下汇损怎么算', recorded_at: '2026-12-02T06:33:00Z' },
+      ],
+      experienceRecalls: [
+        {
+          id: 961, note_id: 'manual-ml-1', has_note: true, problem: '美客多利润计算', category: '业务经验',
+          reusable_experience: '先扣平台佣金与尾程运费，再按实时汇率折算净利率。',
+          channel: 'mcp', agent_client: 'unified-mcp', model: 'gpt-5.4',
+          delivered_at: '2026-12-02T06:31:30Z', session_id: 'sess-1', hits: 16,
+          adoption: 'used', outcome: 'success', reason: 'owner_manual_feedback',
+          note: '按此公式直接算出巴西站净利润', check_status: 'manual_verified', can_rate: true,
+        },
+        {
+          id: 962, note_id: 'manual-ml-2', has_note: true, problem: '巴西站汇损口径', category: '数据经验',
+          reusable_experience: '汇损按收款银行结汇牌价扣减。',
+          channel: 'prompt-submit', agent_client: 'codex', model: 'gpt-5.4',
+          delivered_at: '2026-12-02T06:34:00Z', session_id: 'sess-1', hits: 3,
+          adoption: 'unknown', outcome: 'unknown', reason: 'awaiting_analysis',
+          note: '', check_status: 'awaiting_analysis', can_rate: true,
+        },
+      ],
+      _turnsLoaded: true,
+      _hasMore: false,
+    },
+    {
+      id: 'blk-2',
+      project: 'ml',
+      title: '无召回普通对话',
+      turns: 1,
+      messageCount: 1,
+      lastAt: '2026-12-01T06:00:00Z',
+      recallSummary: null,
+      messages: [{ ordinal: 0, role: 'user', content: '普通闲聊', recorded_at: '2026-12-01T06:00:00Z' }],
+      experienceRecalls: [],
+      _turnsLoaded: true,
+      _hasMore: false,
+    },
+  ];
+
+  const html = E.views.history();
+  // Column 2 badge & filter toggle
+  assert.match(html, /✦ 召回 2 · 有效 1/);
+  assert.match(html, /data-act="hist-toggle-recalled"/);
+  assert.match(html, /✦ 有召回 \(1\)/);
+
+  // Column 3 summary strip
+  assert.match(html, /本会话召回与采纳的经验/);
+  assert.match(html, /共召回 <strong>2<\/strong> 次/);
+  assert.match(html, /data-act="scroll-history-recall" data-id="961"/);
+
+  // Chronological interleaving inside .chat-feed:
+  // msg 0 (06:31:10) -> recall 961 (06:31:30) -> msg 1 (06:31:50) -> msg 2 (06:33:00) -> recall 962 (06:34:00)
+  const feedIdx = html.indexOf('<div class="chat-feed">');
+  const feed = html.slice(feedIdx);
+  const posMsg0 = feed.indexOf('帮我算一下美客多巴西站利润');
+  const posRec961 = feed.indexOf('id="hist-recall-961"');
+  const posMsg1 = feed.indexOf('按公式先扣佣金和配送费');
+  const posMsg2 = feed.indexOf('顺便看下汇损怎么算');
+  const posRec962 = feed.indexOf('id="hist-recall-962"');
+  assert.ok(posMsg0 > 0 && posMsg0 < posRec961 && posRec961 < posMsg1, 'recall 961 must sit between user prompt and assistant reply');
+  assert.ok(posMsg2 < posRec962, 'recall 962 after last loaded message sits at end when _hasMore=false');
+  assert.match(feed, /先扣平台佣金与尾程运费/);
+  assert.match(feed, /按此公式直接算出巴西站净利润/);
+  assert.match(feed, /data-act="rate-delivery" data-id="961" data-verdict="helpful" data-note-input="hist-delivery-note-961"/);
+
+  // Toggle "仅看有召回" filters out blk-2
+  E.applyAction('hist-toggle-recalled', {});
+  const filteredHtml = E.views.history();
+  assert.match(filteredHtml, /会话 \(1\)/);
+  assert.doesNotMatch(filteredHtml, /无召回普通对话/);
+
+  // Later-page edge case: when _hasMore=true, recall newer than last loaded message stays in summary strip with load-more prompt
+  E.state.histOnlyRecalled = false;
+  E.state.historyBlocks[0]._hasMore = true;
+  const pagedHtml = E.views.history();
+  const pagedFeed = pagedHtml.slice(pagedHtml.indexOf('<div class="chat-feed">'));
+  assert.ok(pagedFeed.includes('id="hist-recall-961"'));
+  assert.ok(!pagedFeed.includes('id="hist-recall-962"'), 'recall after page 1 must not be misplaced at end of page 1');
+  assert.match(pagedHtml, /位于后续消息 · 加载更多/);
+
+  // Read-only / foreign viewer hides calibration buttons while keeping recall visibility
+  E.state.libraryCtx = 'bob';
+  E.state.historyBlocks[0].experienceRecalls[0].can_rate = false;
+  const roHtml = E.views.history();
+  assert.match(roHtml, /美客多利润计算/);
+  assert.doesNotMatch(roHtml, /data-act="rate-delivery"/);
+});
+
+test('in-place calibration & AI review from History updates block experienceRecalls and recallSummary', async () => {
+  const E = createClient(async (url) => {
+    if (url.includes('view=turns')) {
+      return jsonResp(200, {
+        ok: true,
+        total_messages: 2,
+        has_more: false,
+        next_offset: 2,
+        messages: [
+          { ordinal: 0, role: 'user', content: '帮我查税率', recorded_at: '2026-12-02T08:00:00Z' },
+          { ordinal: 1, role: 'assistant', content: '按规则处理', recorded_at: '2026-12-02T08:01:00Z' },
+        ],
+        experience_recalls: [{
+          id: 701, note_id: 'exp-tax', has_note: true, problem: '税务校验',
+          reusable_experience: '先查类目税率表', channel: 'mcp',
+          delivered_at: '2026-12-02T08:00:20Z', session_id: 'sess-tax', hits: 2,
+          adoption: 'unknown', outcome: 'unknown', reason: 'awaiting_analysis', note: '', can_rate: true,
+        }],
+      });
+    }
+    if (url.includes('/experience-deliveries/feedback')) {
+      return jsonResp(200, {
+        ok: true,
+        confidence_updated: true,
+        item: { id: 701, note_id: 'exp-tax', adoption: 'used', outcome: 'success', reason: 'owner_manual_feedback', note: '确实用上了', check_status: 'manual_verified', can_rate: true },
+      });
+    }
+    return jsonResp(200, { ok: true });
+  });
+  E.state.apiMode = 'live';
+  E.state.ownerId = E.state.libraryCtx = 'alice';
+  E.state.route = 'history';
+  E.state.historyBlocks = [{ id: 'blk-tax', project: 'ml', title: '税务对话', transcript: [] }];
+  E.state.selectedBlockId = 'blk-tax';
+
+  await E.api.loadBlockTurns('blk-tax');
+  assert.equal(E.state.historyBlocks[0].experienceRecalls.length, 1);
+  assert.equal(E.state.historyBlocks[0].recallSummary.unknown_count, 1);
+
+  await E.api.submitDeliveryFeedback(701, 'helpful', '确实用上了');
+  const rec = E.state.historyBlocks[0].experienceRecalls[0];
+  assert.equal(rec.adoption, 'used');
+  assert.equal(rec.outcome, 'success');
+  assert.equal(rec.note, '确实用上了');
+  assert.equal(rec.reusable_experience, '先查类目税率表', 'snippet preserved across in-place calibration');
+  assert.equal(E.state.historyBlocks[0].recallSummary.success_count, 1);
+  assert.equal(E.state.historyBlocks[0].recallSummary.unknown_count, 0);
 });

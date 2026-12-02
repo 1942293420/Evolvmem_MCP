@@ -375,6 +375,9 @@ def list_delivery_records(console: Any, session: Any, params: dict[str, Any]) ->
     note_id = str(params.get('note_id') or '').strip()
     if len(note_id) > 128:
         raise V2ApiError('invalid_note_id', 400)
+    session_id = str(params.get('session_id') or '').strip()
+    if len(session_id) > 128 or any(ord(c) < 32 for c in session_id):
+        raise V2ApiError('invalid_session_id', 400)
     adoption_filter = str(params.get('adoption') or '').strip().lower()
     if adoption_filter not in ('', 'all', 'used', 'not_used', 'inapplicable', 'unknown'):
         raise V2ApiError('invalid_delivery_filter', 400)
@@ -387,6 +390,9 @@ def list_delivery_records(console: Any, session: Any, params: dict[str, Any]) ->
     if note_id:
         where_extra.append('d.item_uid = %s')
         extra_args.append(note_id)
+    if session_id:
+        where_extra.append('d.session_id = %s')
+        extra_args.append(session_id)
     if adoption_filter and adoption_filter != 'all':
         if adoption_filter == 'unknown':
             where_extra.append("(d.usage_result IS NULL OR COALESCE(d.usage_result->>'adoption', 'unknown') NOT IN ('used', 'not_used', 'inapplicable'))")
@@ -426,8 +432,119 @@ def list_delivery_records(console: Any, session: Any, params: dict[str, Any]) ->
         'ok': True,
         'items': items,
         'note_id': note_id or None,
+        'session_id': session_id or None,
         'next_before_id': items[-1]['id'] if len(rows) > limit else None,
     }
+
+
+def fetch_session_deliveries_for_history(
+    conn,
+    *,
+    recipient_id: str,
+    owner_id: str,
+    authorized_exp_owners: list[str],
+    can_ops: bool,
+    can_rate: bool,
+    session_ids: list[str],
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Return chronological confirmed deliveries recalled inside a History session, enforcing note ACL."""
+    clean_sids = [s for s in dict.fromkeys(str(x or '').strip() for x in session_ids) if s]
+    clean_owners = [o for o in dict.fromkeys(str(x or '').strip() for x in authorized_exp_owners) if o]
+    if not clean_sids or not clean_owners:
+        return []
+    rows = conn.execute(
+        """
+        SELECT i.id, i.delivery_id, i.item_uid, n.id IS NOT NULL, n.problem,
+               i.channel, i.agent_client, i.model, i.delivered_at, i.usage_result,
+               i.outcome_check_status, i.session_id, i.project,
+               count(*) OVER (PARTITION BY i.owner_id, i.item_uid, i.channel, i.agent_client, i.model) AS hits,
+               i.owner_id, n.category, n.kind, n.reusable_experience, n.solution
+        FROM retrieval_impressions i
+        LEFT JOIN experience_notes n
+          ON n.owner_id = i.owner_id
+         AND n.id = i.item_uid
+         AND n.deleted_at IS NULL
+         AND ((%s AND i.owner_id = %s) OR n.status = 'active')
+        WHERE i.recipient_id = %s
+          AND i.owner_id = ANY(%s)
+          AND i.delivery_state = 'delivered'
+          AND i.session_id = ANY(%s)
+          AND ((%s AND i.owner_id = %s) OR n.id IS NOT NULL)
+        ORDER BY i.delivered_at ASC NULLS LAST, i.id ASC
+        LIMIT %s
+        """,
+        (can_ops, owner_id, recipient_id, clean_owners, clean_sids, can_ops, owner_id, max(1, min(200, int(limit)))),
+    ).fetchall()
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        row_owner = str(r[14] or '')
+        item = _format_delivery_row(r[:14], can_rate=bool(can_rate and row_owner == owner_id))
+        item['owner_id'] = row_owner
+        item['category'] = str(r[15] or '')
+        item['kind'] = str(r[16] or 'pitfall')
+        item['reusable_experience'] = str(r[17] or '')[:220]
+        item['solution'] = str(r[18] or '')[:220]
+        items.append(item)
+    return items
+
+
+def fetch_session_recall_summaries_for_history(
+    conn,
+    *,
+    recipient_id: str,
+    owner_id: str,
+    authorized_exp_owners: list[str],
+    can_ops: bool,
+    session_ids: list[str],
+) -> dict[str, dict[str, int]]:
+    """Batch-aggregate delivered/adopted/outcome counts per session_id for History session list badges."""
+    clean_sids = [s for s in dict.fromkeys(str(x or '').strip() for x in session_ids) if s]
+    clean_owners = [o for o in dict.fromkeys(str(x or '').strip() for x in authorized_exp_owners) if o]
+    if not clean_sids or not clean_owners:
+        return {}
+    rows = conn.execute(
+        """
+        SELECT i.session_id,
+               COUNT(*)::int AS delivered_count,
+               COUNT(DISTINCT i.item_uid)::int AS unique_notes,
+               COUNT(*) FILTER (WHERE i.usage_result->>'adoption' = 'used')::int AS adopted_count,
+               COUNT(*) FILTER (WHERE i.usage_result->>'adoption' = 'used' AND i.usage_result->>'outcome' = 'success')::int AS success_count,
+               COUNT(*) FILTER (WHERE i.usage_result->>'adoption' = 'used' AND i.usage_result->>'outcome' = 'failure')::int AS failure_count,
+               COUNT(*) FILTER (WHERE i.usage_result->>'adoption' = 'not_used')::int AS not_used_count,
+               COUNT(*) FILTER (WHERE i.usage_result->>'adoption' = 'inapplicable')::int AS inapplicable_count,
+               COUNT(*) FILTER (WHERE i.usage_result IS NULL OR COALESCE(i.usage_result->>'adoption', 'unknown') NOT IN ('used', 'not_used', 'inapplicable'))::int AS unknown_count
+        FROM retrieval_impressions i
+        LEFT JOIN experience_notes n
+          ON n.owner_id = i.owner_id
+         AND n.id = i.item_uid
+         AND n.deleted_at IS NULL
+         AND ((%s AND i.owner_id = %s) OR n.status = 'active')
+        WHERE i.recipient_id = %s
+          AND i.owner_id = ANY(%s)
+          AND i.delivery_state = 'delivered'
+          AND i.session_id = ANY(%s)
+          AND ((%s AND i.owner_id = %s) OR n.id IS NOT NULL)
+        GROUP BY i.session_id
+        """,
+        (can_ops, owner_id, recipient_id, clean_owners, clean_sids, can_ops, owner_id),
+    ).fetchall()
+    out: dict[str, dict[str, int]] = {}
+    for r in rows:
+        sid = str(r[0] or '')
+        if not sid:
+            continue
+        out[sid] = {
+            'delivered_count': int(r[1] or 0),
+            'unique_notes': int(r[2] or 0),
+            'adopted_count': int(r[3] or 0),
+            'success_count': int(r[4] or 0),
+            'failure_count': int(r[5] or 0),
+            'not_used_count': int(r[6] or 0),
+            'inapplicable_count': int(r[7] or 0),
+            'unknown_count': int(r[8] or 0),
+        }
+    return out
 
 
 def submit_delivery_feedback(console: Any, session: Any, body: dict[str, Any]) -> dict[str, Any]:

@@ -280,3 +280,124 @@ def test_history_resolve_session_dispatch_and_validation(monkeypatch):
         api_pipe.handle_history(Console(), 'alice', 'GET', {'view': 'resolve_session', 'session_id': '../bad'})
     assert bad.value.status == 400
 
+
+class _AclConsole:
+    """Configurable mock console for owner vs history-only vs history+experience peer ACL checks."""
+
+    def __init__(self, libs_by_actor: dict[str, list[dict]]):
+        self._libs = libs_by_actor
+
+    def dispatch(self, method, path, params, session):
+        actor = str(session)
+        return 200, 'application/json', {
+            'current_user': {'id': actor, 'name': actor, 'is_admin': False},
+            'libraries': self._libs.get(actor, []),
+        }
+
+
+def test_history_inline_recalls_summaries_and_acl_isolation(db, monkeypatch):
+    @contextmanager
+    def _open_exp(role='coordinator'):
+        yield SimpleNamespace(ticket_secret=b'secret'), db
+    monkeypatch.setattr(api_exp, 'open_exp_pg', _open_exp)
+    monkeypatch.setattr(api_pipe, 'open_exp_pg', _open_exp)
+    web = db
+
+    seed(web, 'active-ml', problem='美客多利润计算', solution='毛利 = 实收 - 佣金 - 尾程')
+    seed(web, 'retired-secret', problem='内部未公开草稿', solution='内部草稿方案', status='retired')
+
+    id_active, _ = _insert_delivery(
+        web, 'active-ml', owner='alice', recipient='alice', session_id='sess-ml-1',
+        usage={'adoption': 'used', 'outcome': 'success', 'reason': 'owner_manual_feedback', 'note': '算利润时直接采纳'},
+        check_status='manual_verified',
+    )
+    id_retired, _ = _insert_delivery(
+        web, 'retired-secret', owner='alice', recipient='alice', session_id='sess-ml-1',
+        usage={'adoption': 'unknown', 'outcome': 'unknown', 'reason': 'awaiting_analysis'},
+        check_status='awaiting_analysis',
+    )
+    _insert_delivery(
+        web, 'active-ml', owner='alice', recipient='alice', session_id='sess-ml-2',
+        usage={'adoption': 'inapplicable', 'outcome': 'unknown', 'reason': 'agent_explicit_report', 'note': '仅做巡检'},
+        check_status='reported',
+    )
+
+    # list_delivery_records supports session_id filtering
+    sess_list = api_exp.list_delivery_records(Console(), 'alice', {'session_id': 'sess-ml-2'})
+    assert sess_list['ok'] and sess_list['session_id'] == 'sess-ml-2'
+    assert len(sess_list['items']) == 1
+    assert sess_list['items'][0]['adoption'] == 'inapplicable'
+
+    # Mock PG history dispatch so handle_history runs real experience enrichment against PG
+    def fake_dispatch(method, path, params, headers, **kw):
+        if '/turns' in path:
+            return 200, {
+                'ok': True, 'block_id': 'blk-ml-1', 'indexed_revision': 'rev1', 'indexed_archive_ids': [],
+                'native_session_id': 'sess-ml-1', 'session_ids': ['sess-ml-1'],
+                'messages': [
+                    {'ordinal': 0, 'role': 'user', 'content': '算一下利润', 'recorded_at': '2026-12-02T06:31:10+00:00', 'attachments': []},
+                    {'ordinal': 1, 'role': 'assistant', 'content': '按公式计算', 'recorded_at': '2026-12-02T06:31:50+00:00', 'attachments': []},
+                ],
+                'has_more': False, 'next_offset': 2, 'total_messages': 2,
+            }
+        return 200, {
+            'ok': True,
+            'blocks': [
+                {'block_id': 'blk-ml-1', 'title': '利润对话', 'native_session_id': 'sess-ml-1', 'session_ids': ['sess-ml-1']},
+                {'block_id': 'blk-ml-2', 'title': '巡检对话', 'native_session_id': 'sess-ml-2', 'session_ids': ['sess-ml-2']},
+                {'block_id': 'blk-none', 'title': '无召回对话', 'native_session_id': 'sess-none', 'session_ids': ['sess-none']},
+            ],
+        }
+
+    monkeypatch.setattr(api_pipe, 'dispatch_pg_history_api', fake_dispatch)
+
+    acl_console = _AclConsole({
+        'alice': [{'id': 'alice', 'can_read_history': True, 'can_read_experience': True}],
+        'bob_hist_only': [
+            {'id': 'bob_hist_only', 'can_read_history': True, 'can_read_experience': True},
+            {'id': 'alice', 'can_read_history': True, 'can_read_experience': False},
+        ],
+        'carol_both': [
+            {'id': 'carol_both', 'can_read_history': True, 'can_read_experience': True},
+            {'id': 'alice', 'can_read_history': True, 'can_read_experience': True},
+        ],
+    })
+
+    # 1. Owner sees all recalls (including retired note metadata) with can_rate=True, plus accurate batch recall_summary.
+    owner_turns = api_pipe.handle_history(acl_console, 'alice', 'GET', {'view': 'turns', 'block_id': 'blk-ml-1', 'offset': '0'})
+    assert owner_turns['ok']
+    owner_recalls = owner_turns['experience_recalls']
+    assert [r['id'] for r in owner_recalls] == [id_active, id_retired]
+    assert owner_recalls[0]['can_rate'] is True
+    assert owner_recalls[0]['reusable_experience'] == '核实真实来源后采用'
+    assert owner_recalls[0]['note'] == '算利润时直接采纳'
+
+    # Offset > 0 pagination does not re-attach experience_recalls
+    owner_page2 = api_pipe.handle_history(acl_console, 'alice', 'GET', {'view': 'turns', 'block_id': 'blk-ml-1', 'offset': '40'})
+    assert 'experience_recalls' not in owner_page2
+
+    owner_proj = api_pipe.handle_history(acl_console, 'alice', 'GET', {'view': 'project', 'project_id': 'ml'})
+    by_blk = {b['block_id']: b for b in owner_proj['blocks']}
+    assert by_blk['blk-ml-1']['recall_summary']['delivered_count'] == 2
+    assert by_blk['blk-ml-1']['recall_summary']['adopted_count'] == 1
+    assert by_blk['blk-ml-1']['recall_summary']['success_count'] == 1
+    assert by_blk['blk-ml-2']['recall_summary']['delivered_count'] == 1
+    assert by_blk['blk-ml-2']['recall_summary']['inapplicable_count'] == 1
+    assert 'recall_summary' not in by_blk['blk-none']
+
+    # 2. Foreign viewer with history_read ONLY (no experience_read) MUST NOT receive experience_recalls or recall_summary.
+    bob_turns = api_pipe.handle_history(acl_console, 'bob_hist_only', 'GET', {'view': 'turns', 'block_id': 'blk-ml-1', 'owner_id': 'alice'})
+    assert bob_turns['ok'] and 'experience_recalls' not in bob_turns
+    bob_proj = api_pipe.handle_history(acl_console, 'bob_hist_only', 'GET', {'view': 'project', 'project_id': 'ml', 'owner_id': 'alice'})
+    assert all('recall_summary' not in b for b in bob_proj['blocks'])
+
+    # 3. Foreign viewer with BOTH history_read & experience_read sees ONLY active notes with can_rate=False (never retired note!).
+    carol_turns = api_pipe.handle_history(acl_console, 'carol_both', 'GET', {'view': 'turns', 'block_id': 'blk-ml-1', 'owner_id': 'alice'})
+    assert [r['note_id'] for r in carol_turns['experience_recalls']] == ['active-ml']
+    assert carol_turns['experience_recalls'][0]['can_rate'] is False
+    carol_proj = api_pipe.handle_history(acl_console, 'carol_both', 'GET', {'view': 'project', 'project_id': 'ml', 'owner_id': 'alice'})
+    carol_by_blk = {b['block_id']: b for b in carol_proj['blocks']}
+    assert carol_by_blk['blk-ml-1']['recall_summary']['delivered_count'] == 1
+    assert carol_by_blk['blk-ml-1']['recall_summary']['adopted_count'] == 1
+
+

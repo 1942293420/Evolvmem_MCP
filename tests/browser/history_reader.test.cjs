@@ -3,8 +3,10 @@ const assert = require('node:assert/strict'), fs = require('node:fs'), path = re
 const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evolvmem/web_static/v2');
 function client(fetch) {
   const ctx=vm.createContext({console,fetch,setTimeout,clearTimeout,URLSearchParams,location:{protocol:'http:',hash:''}});
-  for(const [,file] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"]+)"/g))
+  for(const [,raw] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"]+)"/g)) {
+    const file = raw.split('?')[0];
     if(!file.endsWith('sso-session.js'))vm.runInContext(fs.readFileSync(path.join(assets,file),'utf8'),ctx);
+  }
   const E=ctx.EvolvMemV2;
   Object.assign(E.state,{apiMode:'live',apiError:null,simMode:'normal',ownerId:'owner',libraryCtx:'owner',histScope:'projects',histSubtab:'browse',histQuery:'',selectedProjectKey:'folder',selectedBlockId:'block',historyProjects:[{key:'folder',title:'Synthetic folder',kind:'workspace',blocks:11}],historyBlocks:[{id:'block',project:'folder',title:'&#x20;Fixture',messageCount:116,transcript:['用户：one','用户：two','助手：three','助手：four']}]});
   E.toast=()=>{}; return E;

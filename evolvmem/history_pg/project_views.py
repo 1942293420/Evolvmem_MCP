@@ -366,7 +366,7 @@ class UnifiedProjectHistoryReader(
             block = by_id[hit["block_id"]]
             hit.update({
                 field: block[field]
-                for field in (*_THREAD_FIELDS, "projects", "workspace_path", "workspace_reason",
+                for field in (*_THREAD_FIELDS, "session_ids", "projects", "workspace_path", "workspace_reason",
                               "observed_first_at", "observed_last_at", "turn_count", "message_count", "time_basis",
                               "origin_workspace_key", "origin_workspace_name", "origin_workspace_path", "attribution_source")
             })
