@@ -148,6 +148,9 @@
       blk.recallSummary = recomputeRecallSummary(blk.experienceRecalls);
       touched = true;
     });
+    if (touched && typeof root.document !== "undefined" && root.document.getElementById("hist-recall-drawer") && typeof E.refreshHistoryRecallDrawer === "function") {
+      E.refreshHistoryRecallDrawer();
+    }
     return touched;
   }
 
@@ -1175,6 +1178,44 @@
       return res.data;
     },
 
+    async ensureHistoryRecallLoaded(blockId, recallId) {
+      const scope = requestContext(), s = E.state;
+      if (s.apiMode !== "live" || !blockId || !recallId) return false;
+      const blk = (s.historyBlocks || []).find(function (b) { return b.id === blockId; });
+      if (!blk) return false;
+      if (!blk._turnsLoaded) {
+        await this.loadBlockTurns(blockId, false);
+        if (!currentRequest(scope)) return false;
+      }
+      const isPlaced = function () {
+        if (typeof E.placeHistoryRecalls !== "function") return true;
+        const p = E.placeHistoryRecalls(E.historyMessages(blk), blk.experienceRecalls || [], blk);
+        return p.placedIds.has(Number(recallId));
+      };
+      for (let i = 0; i < 12 && blk._hasMore === true && !blk._turnsError && !isPlaced(); i++) {
+        await this.loadBlockTurns(blockId, true);
+        if (!currentRequest(scope)) return false;
+      }
+      return isPlaced();
+    },
+
+    async loadRemainingHistoryRecalls(blockId) {
+      const scope = requestContext(), s = E.state;
+      if (s.apiMode !== "live" || !blockId) return false;
+      const blk = (s.historyBlocks || []).find(function (b) { return b.id === blockId; });
+      if (!blk) return false;
+      const hasLater = function () {
+        if (typeof E.placeHistoryRecalls !== "function") return false;
+        const p = E.placeHistoryRecalls(E.historyMessages(blk), blk.experienceRecalls || [], blk);
+        return p.unplacedLater.length > 0;
+      };
+      for (let i = 0; i < 12 && blk._hasMore === true && !blk._turnsError && hasLater(); i++) {
+        await this.loadBlockTurns(blockId, true);
+        if (!currentRequest(scope)) return false;
+      }
+      return !hasLater();
+    },
+
     async openHistorySession(sessionId, projectHint, focusImpressionId) {
       const scope = requestContext();
       if (E.state.apiMode !== "live" || !sessionId) return { ok: false, found: false };
@@ -1189,6 +1230,7 @@
       s.route = "history";
       s.histSubtab = "browse";
       s.histOnlyRecalled = false;
+      s.histRecallContextOnly = false;
       s.histFocusRecallId = focusImpressionId ? Number(focusImpressionId) : null;
       s.histQuery = "";
       s.histDateFrom = "";
@@ -1222,6 +1264,10 @@
       s.selectedBlockId = blk.block_id;
       await this.loadBlockTurns(blk.block_id);
       if (!currentRequest(scope)) return null;
+      if (s.histFocusRecallId) {
+        await this.ensureHistoryRecallLoaded(blk.block_id, s.histFocusRecallId);
+        if (!currentRequest(scope)) return null;
+      }
       E.renderAll();
       if (s.histFocusRecallId && typeof root.document !== "undefined") {
         const card = root.document.getElementById("hist-recall-" + s.histFocusRecallId);

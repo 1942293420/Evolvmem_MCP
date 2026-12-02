@@ -307,6 +307,8 @@
       histQuery: "",
       histOnlyRecalled: false,
       histFocusRecallId: null,
+      histRecallContextOnly: false,
+      histRecallDrawerFilter: "all",
       histDateFrom: "", histDateTo: "", histDateError: "", histDateOpen:false,
       histProjectQuery: "",
       histProjectOpen: false,
@@ -543,6 +545,8 @@
     s.histCurrentProjectMeta = null;
     s.histOnlyRecalled = false;
     s.histFocusRecallId = null;
+    s.histRecallContextOnly = false;
+    s.histRecallDrawerFilter = "all";
     s.overviewHoveredStarId = null;
     s.revealedProposal = null;
     s.selectedExpId = s.selectedSkillId = s.selectedBlockId = s.selectedProjectKey = s.selectedProposalUid = null;

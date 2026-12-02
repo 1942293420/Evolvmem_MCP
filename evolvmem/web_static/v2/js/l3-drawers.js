@@ -21,6 +21,78 @@
     return `<div class="kv-cell"><div class="kv-k">${k}</div><div class="kv-v ${mono ? "mono" : ""}">${v}</div></div>`;
   }
 
+  function renderHistoryRecallDrawerBody(block, filter) {
+    const recalls = Array.isArray(block && block.experienceRecalls) ? block.experienceRecalls : [];
+    const placement = typeof E.placeHistoryRecalls === "function"
+      ? E.placeHistoryRecalls(E.historyMessages ? E.historyMessages(block) : (block.messages || []), recalls, block)
+      : { placedIds: new Set(), unplacedLater: [] };
+    const laterSet = new Set((placement.unplacedLater || []).map(function (r) { return r.id; }));
+    const f = filter || E.state.histRecallDrawerFilter || "all";
+    const tabs = [
+      ["all", "全部 (" + recalls.length + ")"],
+      ["used", "已采用 (" + recalls.filter(function (r) { return r.adoption === "used"; }).length + ")"],
+      ["dismissed", "未采用·不适用 (" + recalls.filter(function (r) { return r.adoption === "not_used" || r.adoption === "inapplicable"; }).length + ")"],
+      ["unknown", "待核实 (" + recalls.filter(function (r) { return !["used", "not_used", "inapplicable"].includes(r.adoption); }).length + ")"],
+    ];
+    const filtered = recalls.filter(function (r) {
+      if (f === "used") return r.adoption === "used";
+      if (f === "dismissed") return r.adoption === "not_used" || r.adoption === "inapplicable";
+      if (f === "unknown") return !["used", "not_used", "inapplicable"].includes(r.adoption);
+      return true;
+    });
+    const filterBar = '<div class="usage-filter-bar" role="group" aria-label="按采纳状态筛选">' +
+      tabs.map(function (pair) {
+        return '<button type="button" class="btn btn-sm' + (f === pair[0] ? " btn-primary" : "") + '" data-act="hist-recall-drawer-filter" data-val="' + esc(pair[0]) + '">' + esc(pair[1]) + "</button>";
+      }).join("") +
+      "</div>";
+    const rows = filtered.map(function (r, idx) {
+      const L = deliveryLabels(r);
+      const isPlaced = placement.placedIds.has(r.id);
+      const isLater = laterSet.has(r.id);
+      const sameLib = !r.owner_id || r.owner_id === E.state.libraryCtx;
+      const titleText = r.problem || (r.has_note ? "查看经验原文" : "经验原文暂不可用");
+      const titleHtml = r.has_note && sameLib
+        ? '<button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="' + esc(r.note_id) + '" data-from-history="1">' + esc(titleText) + "</button>"
+        : "<strong>" + esc(titleText) + "</strong>";
+      const matchMeta = typeof E.formatMatchMeta === "function" ? E.formatMatchMeta(r) : "";
+      const refPreview = (r.solution || r.reusable_experience || "").trim();
+      const jumpBtn = '<button type="button" class="btn btn-sm btn-primary" data-act="jump-history-recall" data-id="' + esc(r.id) + '">' +
+        (isPlaced ? "跳到该轮对话 →" : isLater ? "加载并跳到该轮 →" : "高亮记录") + "</button>";
+      const extraActions = (!isPlaced && typeof E.renderHistoryRecallActions === "function")
+        ? E.renderHistoryRecallActions(r, "hist-drawer-note") : "";
+      return '<article class="hist-recall-drawer-row" data-history-recall-drawer-row="' + esc(r.id) + '">' +
+        '<div class="hist-recall-drawer-meta"><span class="mono">#' + (idx + 1) + " · " + esc(L.displayTime) + " · " + esc(L.entry) + "</span>" +
+        (matchMeta ? '<span class="hist-recall-match-meta mono">' + esc(matchMeta) + "</span>" : "") +
+        "</div>" +
+        titleHtml +
+        '<div class="usage-status"><span class="usage-tag ' + L.adoptCls + '">' + esc(L.adopted) + '</span><span class="usage-tag ' + L.outcomeCls + '">' + esc(L.result) + "</span>" + L.sourceBadge + "</div>" +
+        (refPreview ? '<p class="hist-recall-drawer-ref"><b>召回内容：</b>' + esc(refPreview.length > 140 ? refPreview.slice(0, 140) + "…" : refPreview) + "</p>" : "") +
+        (r.note ? '<p class="usage-note"><strong>' + esc(r.reason === "agent_explicit_report" ? "智能体回报说明：" : L.noteLabel) + "</strong>" + esc(r.note) + "</p>" : "") +
+        '<div class="hist-recall-drawer-actions">' + jumpBtn + "</div>" +
+        extraActions +
+        "</article>";
+    }).join("");
+    return '<div id="hist-recall-drawer" data-block-id="' + esc(block.id) + '">' + filterBar +
+      (rows || '<p class="muted">当前筛选下没有召回记录。</p>') + "</div>";
+  }
+
+  function openHistoryRecallDrawer(blockId) {
+    const s = E.state;
+    const block = (s.historyBlocks || []).find(function (b) { return b.id === (blockId || s.selectedBlockId); });
+    if (!block) return unavailable("召回目录", "请先选择一个历史会话。");
+    const html = renderHistoryRecallDrawerBody(block, s.histRecallDrawerFilter || "all");
+    return openD("本会话召回目录 (" + ((block.experienceRecalls && block.experienceRecalls.length) || 0) + ")", html, "历史会话 · 按轮次跳查与核对");
+  }
+  E.refreshHistoryRecallDrawer = function () {
+    const el = byId("hist-recall-drawer");
+    if (!el) return;
+    const bid = el.getAttribute("data-block-id") || E.state.selectedBlockId;
+    const block = (E.state.historyBlocks || []).find(function (b) { return b.id === bid; });
+    if (!block) return;
+    const body = byId("drawer-body");
+    if (body) body.innerHTML = renderHistoryRecallDrawerBody(block, E.state.histRecallDrawerFilter || "all");
+  };
+
   function openD(title, bodyHtml, sub) {
     requestEpoch += 1;
     if (!E.isProduction()) bodyHtml = '<div class="banner banner-warn">离线演示：内容为示例，不代表现网数据。</div>' + bodyHtml;
@@ -385,6 +457,7 @@
     const s = E.state;
     const d = ds || {};
     if (act === "open-diag") return E.openDiagDrawer();
+    if (act === "open-history-recall-drawer") return openHistoryRecallDrawer(d.id || s.selectedBlockId);
     if (E.isProduction()) {
       if (act === "open-handbook-l3") {
         const draft = s.ownerId && s.libraryCtx === s.ownerId ? s.handbookView?.draft : null;

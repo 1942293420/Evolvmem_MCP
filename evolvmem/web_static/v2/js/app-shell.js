@@ -644,6 +644,8 @@
       s.histProjectOpen = false;
       s.historyBlocks = [];
       s.selectedBlockId = null;
+      s.histFocusRecallId = null;
+      s.histRecallContextOnly = false;
       s.libraryEpoch = (s.libraryEpoch || 0) + 1;
       const epoch = s.libraryEpoch, ticket = E.session ? E.session.capture() : null;
       if (s.apiMode === "live" && E.api) {
@@ -923,6 +925,8 @@
     }
     if (act === "hist-scope") {
       s.histScope = ds.val;
+      s.histFocusRecallId = null;
+      s.histRecallContextOnly = false;
       if (s.apiMode === "live" && E.api) { E.api.loadHistory().then(function () { E.renderAll(); }); return true; }
       return true;
     }
@@ -937,6 +941,8 @@
     }
     if (act === "select-block" || act === "history-relative") {
       s.selectedBlockId = ds.id;
+      s.histFocusRecallId = null;
+      s.histRecallContextOnly = false;
       if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { if (current()) E.renderAll({ onlyDetail: true }); });
       pendingRenderOpts = { onlyDetail: true }; return true;
     }
@@ -1246,18 +1252,77 @@
       s.histOnlyRecalled = !s.histOnlyRecalled;
       return true;
     }
-    if (act === "scroll-history-recall") {
+    if (act === "hist-toggle-recall-context") {
+      s.histRecallContextOnly = !s.histRecallContextOnly;
+      pendingRenderOpts = { onlyDetail: true };
+      return true;
+    }
+    if (act === "hist-recall-drawer-filter") {
+      s.histRecallDrawerFilter = ds.val || "all";
+      if (typeof E.refreshHistoryRecallDrawer === "function") E.refreshHistoryRecallDrawer();
+      return false;
+    }
+    function focusInlineRecallCard(targetId) {
+      const doc = root.document;
+      if (!doc || !targetId) return;
+      doc.querySelectorAll(".hist-recall-card-focus").forEach(function (el) { el.classList.remove("hist-recall-card-focus"); });
+      const card = doc.getElementById("hist-recall-" + targetId);
+      if (card) {
+        card.classList.add("hist-recall-card-focus");
+        if (typeof card.scrollIntoView === "function") card.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
+    if (act === "hist-recall-step") {
+      const block = (s.historyBlocks || []).find(function (b) { return b.id === (ds.id || s.selectedBlockId); });
+      const recalls = Array.isArray(block && block.experienceRecalls) ? block.experienceRecalls : [];
+      if (!recalls.length) return false;
+      const curIdx = s.histFocusRecallId
+        ? recalls.findIndex(function (r) { return Number(r.id) === Number(s.histFocusRecallId); })
+        : -1;
+      const dir = ds.dir === "-1" ? -1 : 1;
+      const nextIdx = curIdx < 0
+        ? (dir < 0 ? recalls.length - 1 : 0)
+        : (curIdx + dir + recalls.length) % recalls.length;
+      const targetId = Number(recalls[nextIdx].id);
+      s.histFocusRecallId = targetId;
+      if (s.apiMode === "live" && E.api && typeof E.api.ensureHistoryRecallLoaded === "function") {
+        E.api.ensureHistoryRecallLoaded(block.id, targetId).then(function (placed) {
+          if (!current()) return;
+          E.renderAll({ onlyDetail: true });
+          focusInlineRecallCard(targetId);
+          if (!placed) E.toast("该召回所在轮次暂无精确时间戳，可在「召回目录」核对", "info");
+        });
+        return false;
+      }
+      E.renderAll({ onlyDetail: true });
+      focusInlineRecallCard(targetId);
+      return false;
+    }
+    if (act === "jump-history-recall" || act === "scroll-history-recall") {
       const targetId = Number(ds.id);
       if (!targetId) return false;
+      if (act === "jump-history-recall") E.closeDrawer();
       s.histFocusRecallId = targetId;
-      const doc = root.document;
-      if (doc) {
-        doc.querySelectorAll(".hist-recall-card-focus").forEach(function (el) { el.classList.remove("hist-recall-card-focus"); });
-        const card = doc.getElementById("hist-recall-" + targetId);
-        if (card) {
-          card.classList.add("hist-recall-card-focus");
-          if (typeof card.scrollIntoView === "function") card.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
+      const block = (s.historyBlocks || []).find(function (b) { return b.id === s.selectedBlockId; });
+      if (block && s.apiMode === "live" && E.api && typeof E.api.ensureHistoryRecallLoaded === "function") {
+        E.api.ensureHistoryRecallLoaded(block.id, targetId).then(function (placed) {
+          if (!current()) return;
+          E.renderAll({ onlyDetail: true });
+          focusInlineRecallCard(targetId);
+          if (!placed) E.toast("原消息缺少独立时间戳，请点击工具栏右侧或折叠区查看", "info");
+        });
+        return false;
+      }
+      E.renderAll({ onlyDetail: true });
+      focusInlineRecallCard(targetId);
+      return false;
+    }
+    if (act === "hist-load-all-recalls") {
+      const bid = ds.id || s.selectedBlockId;
+      if (s.apiMode === "live" && E.api && typeof E.api.loadRemainingHistoryRecalls === "function" && bid) {
+        E.api.loadRemainingHistoryRecalls(bid).then(function () {
+          if (current()) E.renderAll({ onlyDetail: true });
+        });
       }
       return false;
     }

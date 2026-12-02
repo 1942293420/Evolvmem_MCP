@@ -303,13 +303,18 @@ def test_history_inline_recalls_summaries_and_acl_isolation(db, monkeypatch):
     monkeypatch.setattr(api_pipe, 'open_exp_pg', _open_exp)
     web = db
 
-    seed(web, 'active-ml', problem='美客多利润计算', solution='毛利 = 实收 - 佣金 - 尾程')
+    long_solution = '净毛利 = 实收 - 平台佣金 - 尾程运费 - 头程分摊；' + ('保留详细分摊公式与税费校准规则。' * 12)
+    seed(web, 'active-ml', problem='美客多利润计算', solution=long_solution)
     seed(web, 'retired-secret', problem='内部未公开草稿', solution='内部草稿方案', status='retired')
 
     id_active, _ = _insert_delivery(
         web, 'active-ml', owner='alice', recipient='alice', session_id='sess-ml-1',
         usage={'adoption': 'used', 'outcome': 'success', 'reason': 'owner_manual_feedback', 'note': '算利润时直接采纳'},
         check_status='manual_verified',
+    )
+    web.execute(
+        "UPDATE retrieval_impressions SET rank = 1, score = 0.6, match_types = %s WHERE id = %s",
+        (['keyword'], id_active),
     )
     id_retired, _ = _insert_delivery(
         web, 'retired-secret', owner='alice', recipient='alice', session_id='sess-ml-1',
@@ -370,6 +375,11 @@ def test_history_inline_recalls_summaries_and_acl_isolation(db, monkeypatch):
     assert [r['id'] for r in owner_recalls] == [id_active, id_retired]
     assert owner_recalls[0]['can_rate'] is True
     assert owner_recalls[0]['reusable_experience'] == '核实真实来源后采用'
+    assert owner_recalls[0]['solution'] == long_solution
+    assert len(owner_recalls[0]['solution']) > 220
+    assert owner_recalls[0]['rank'] == 1
+    assert owner_recalls[0]['score'] == 0.6
+    assert owner_recalls[0]['match_types'] == ['keyword']
     assert owner_recalls[0]['note'] == '算利润时直接采纳'
 
     # Offset > 0 pagination does not re-attach experience_recalls

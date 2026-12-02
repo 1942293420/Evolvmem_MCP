@@ -1387,82 +1387,141 @@ th { color: var(--ink-secondary); }
 .hist-recall-pill.is-muted {
   border-color: var(--line); background: var(--bg-subtle); color: var(--ink-muted);
 }
-.hist-reader-recall-chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 1px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 640;
-  border: 1px solid var(--brand-border); background: var(--brand-soft); color: var(--brand);
-}
-.hist-recall-summary {
-  margin-bottom: 14px; padding: 12px 14px; border-radius: 11px;
-  border: 1px solid var(--brand-border); background: var(--surface-solid);
-  box-shadow: var(--shadow-xs);
-}
-.hist-recall-summary-head {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 8px 12px; flex-wrap: wrap; margin-bottom: 8px;
-}
-.hist-recall-summary-head strong { font-size: 13.5px; color: var(--brand); }
-.hist-recall-stats { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--ink-secondary); }
-.hist-recall-stat.is-ok { color: var(--ok); }
-.hist-recall-stat.is-fail { color: var(--danger); }
-.hist-recall-stat.is-pending { color: var(--warn); }
-.hist-recall-summary-list { display: flex; flex-direction: column; gap: 8px; }
-.hist-recall-summary-row {
-  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg-subtle);
-}
-.hist-recall-summary-main { flex: 1 1 260px; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
-.hist-recall-summary-top { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.hist-recall-summary-note { font-size: 12.4px; color: var(--ink-secondary); line-height: 1.5; }
-.hist-recall-summary-nav { flex: none; display: flex; align-items: center; }
 
-.hist-recall-card {
+/* Sticky 1-line recall navigation toolbar (sits above #history-reader-scroll) */
+.hist-recall-toolbar {
+  flex: none;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px 12px; flex-wrap: wrap;
+  padding: 7px 18px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--line);
+}
+.hist-recall-toolbar-left {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+}
+.hist-recall-toolbar-title { font-size: 12.8px; color: var(--brand); font-weight: 700; }
+.hist-recall-toolbar-stats {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  font-size: 12px; color: var(--ink-secondary);
+}
+.hist-recall-toolbar-stats .is-ok { color: var(--ok); font-weight: 640; }
+.hist-recall-toolbar-stats .is-fail { color: var(--danger); font-weight: 640; }
+.hist-recall-toolbar-stats .is-pending { color: var(--warn); font-weight: 640; }
+.hist-recall-toolbar-actions {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.hist-recall-stepper {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 1px 4px; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--surface-solid);
+}
+.hist-recall-step-pos { font-size: 11.5px; color: var(--ink-muted); padding: 0 4px; }
+
+/* Inline recall group inserted chronologically between user question and assistant answer */
+.hist-recall-turn {
   align-self: stretch;
-  margin: 4px 0; padding: 11px 14px; border-radius: 11px;
-  border: 1px solid var(--brand-border); border-inline-start: 4px solid var(--brand);
-  background: var(--surface-solid); box-shadow: var(--shadow-xs);
+  margin: 2px 0;
+  padding: 10px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--brand-border);
+  border-inline-start: 4px solid var(--brand);
+  background: var(--surface-solid);
+  box-shadow: var(--shadow-xs);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.hist-recall-turn-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 12px; padding-bottom: 6px; border-bottom: 1px dashed var(--line);
+}
+.hist-recall-turn-head strong { color: var(--brand); font-size: 12.6px; }
+.hist-recall-time { font-size: 11.5px; color: var(--ink-muted); }
+.hist-recall-hit-count {
+  margin-left: auto; font-size: 11.2px; padding: 1px 7px; border-radius: 999px;
+  background: var(--brand-soft); border: 1px solid var(--brand-border); color: var(--brand); font-weight: 640;
+}
+.hist-recall-turn-items { display: flex; flex-direction: column; gap: 8px; }
+
+.hist-recall-item {
+  padding: 9px 11px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--bg-subtle);
   display: flex; flex-direction: column; gap: 6px;
   transition: box-shadow 180ms ease, border-color 180ms ease;
 }
-.hist-recall-card.is-adopted { border-inline-start-color: var(--ok); border-color: var(--ok-border); }
-.hist-recall-card.is-failed { border-inline-start-color: var(--danger); border-color: var(--danger-border); }
-.hist-recall-card.is-muted { border-inline-start-color: var(--line-strong); border-color: var(--line); background: var(--bg-subtle); }
-.hist-recall-card.is-pending { border-inline-start-color: var(--warn); border-color: var(--warn-border); }
-.hist-recall-card.hist-recall-card-focus {
+.hist-recall-item.is-adopted { border-color: var(--ok-border); background: color-mix(in srgb, var(--ok-soft) 35%, var(--surface-solid)); }
+.hist-recall-item.is-failed { border-color: var(--danger-border); background: color-mix(in srgb, var(--danger-soft) 35%, var(--surface-solid)); }
+.hist-recall-item.is-muted { border-color: var(--line); background: var(--bg-subtle); }
+.hist-recall-item.is-pending { border-color: var(--warn-border); background: color-mix(in srgb, var(--warn-soft) 30%, var(--surface-solid)); }
+.hist-recall-item.hist-recall-card-focus {
   box-shadow: 0 0 0 3px var(--brand-soft), var(--shadow-md);
   border-color: var(--brand);
 }
 .hist-recall-head {
-  display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; font-size: 12px;
+  display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; font-size: 12px;
 }
-.hist-recall-kicker { font-weight: 700; color: var(--brand); }
-.hist-recall-card.is-adopted .hist-recall-kicker { color: var(--ok); }
-.hist-recall-card.is-failed .hist-recall-kicker { color: var(--danger); }
-.hist-recall-card.is-pending .hist-recall-kicker { color: var(--warn); }
-.hist-recall-time { font-size: 11.5px; color: var(--ink-muted); }
 .hist-recall-cat {
   font-size: 11px; padding: 1px 6px; border-radius: 4px;
-  border: 1px solid var(--line); background: var(--bg-subtle); color: var(--ink-secondary);
+  border: 1px solid var(--line); background: var(--surface-solid); color: var(--ink-secondary);
 }
-.hist-recall-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
-.hist-recall-summary-row .hist-recall-tags { margin-left: 0; }
+.hist-recall-match-meta {
+  font-size: 11px; padding: 1px 6px; border-radius: 4px;
+  border: 1px solid var(--brand-border); background: var(--brand-soft); color: var(--brand);
+}
+.hist-recall-tags { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-left: auto; }
 .hist-recall-title-link {
   padding: 0; border: 0; background: none; text-align: left; cursor: pointer;
-  color: var(--brand); font: inherit; font-size: 13.8px; font-weight: 680;
+  color: var(--brand); font: inherit; font-size: 13.6px; font-weight: 680;
   text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere;
 }
-.hist-recall-title-text { font-size: 13.8px; font-weight: 680; color: var(--ink); overflow-wrap: anywhere; }
-.hist-recall-snippet {
-  margin: 4px 0 0; font-size: 12.8px; color: var(--ink-secondary); line-height: 1.55;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+.hist-recall-title-text { font-size: 13.6px; font-weight: 680; color: var(--ink); overflow-wrap: anywhere; }
+
+/* Actual recalled content fed to the model */
+.hist-recall-payload {
+  padding: 8px 10px; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--surface-solid);
+  display: flex; flex-direction: column; gap: 4px; font-size: 12.6px; line-height: 1.55;
 }
-.hist-recall-reason { font-size: 12.2px; color: var(--ink-muted); }
+.hist-recall-payload-kicker {
+  font-size: 11px; font-weight: 700; color: var(--ink-muted); letter-spacing: 0.02em;
+}
+.hist-recall-payload-row { color: var(--ink); overflow-wrap: anywhere; white-space: pre-wrap; }
+.hist-recall-payload-row b { color: var(--ink-secondary); font-weight: 650; }
+.hist-recall-more { margin-top: 2px; font-size: 12px; }
+.hist-recall-more summary { cursor: pointer; color: var(--brand); font-weight: 600; }
+
+.hist-recall-reason { font-size: 12px; color: var(--ink-muted); }
 .hist-recall-note {
-  padding: 7px 10px; border-radius: 7px; background: var(--bg-subtle);
-  border-left: 3px solid var(--brand); font-size: 12.6px; line-height: 1.5; color: var(--ink);
+  padding: 6px 10px; border-radius: 7px; background: var(--surface-solid);
+  border-left: 3px solid var(--brand); font-size: 12.5px; line-height: 1.5; color: var(--ink);
 }
-.hist-recall-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.hist-recall-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 2px; }
+.hist-recall-remark-toggle { display: inline-flex; flex-direction: column; gap: 4px; }
+.hist-recall-remark-toggle summary {
+  cursor: pointer; font-size: 12px; color: var(--ink-muted); padding: 2px 6px;
+  border-radius: 6px; user-select: none;
+}
+.hist-recall-remark-toggle[open] { width: 100%; }
 .hist-recall-note-input {
   width: 100%; font-size: 12.4px; padding: 5px 9px; border-radius: 7px;
   border: 1px solid var(--line); background: var(--surface-solid); color: var(--ink);
 }
+.hist-recall-skip {
+  align-self: center; padding: 4px 12px; border-radius: 999px;
+  border: 1px dashed var(--line-strong); background: var(--bg-subtle);
+  color: var(--ink-muted); font-size: 11.8px;
+}
+.hist-recall-later-banner, .hist-recall-noclock {
+  margin-top: 12px; padding: 9px 12px; border-radius: 9px;
+  border: 1px solid var(--warn-border); background: var(--warn-soft);
+  font-size: 12.5px; color: var(--ink);
+}
+.hist-recall-later-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.hist-recall-noclock summary { cursor: pointer; font-weight: 600; }
+.hist-recall-drawer-row {
+  padding: 12px 0; border-bottom: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere;
+}
+.hist-recall-drawer-row:first-child { padding-top: 0; }
+.hist-recall-drawer-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--ink-muted); }
+.hist-recall-drawer-ref { margin: 0; font-size: 12.5px; color: var(--ink-secondary); line-height: 1.5; }
+.hist-recall-drawer-actions { display: flex; gap: 6px; flex-wrap: wrap; }

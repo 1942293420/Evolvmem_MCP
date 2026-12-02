@@ -12,11 +12,11 @@
 </div>
 <div class="principle-grid">
   <section class="panel"><h2>历史</h2><ol><li><b>项目摘要：</b>项目用途、环境与必要信息。</li><li><b>简短历史：</b>按时间查看做过的事项。</li><li><b>事项详情：</b>用户的问题、AI 的回答、解决方法和结果。</li></ol><p class="muted">未归属会话先按块保存。缺失原文会明确显示；图片只有能读取时才展示。删除进入回收站，原始资料保留。</p>
-    <h3>原文阅读与文件夹管理</h3><p>先选择用户库和文件夹，再选择当前文件夹或所有文件夹搜索。日期筛选按北京时间的会话最近记录日，包含起止日；打开匹配项后仍可读取完整会话。消息按真实角色显示，保留段落与代码；系统注入默认折叠，可展开核对原文。有经验阅读权限时，会话列表显示本会话的经验召回与采纳标记（支持一键只看有召回会话），对话正文顶部汇总本会话召回的经验，并按时间顺序在对话流中穿插显示每条经验的召回位置、采纳结果与原地校准按钮。长对话分批加载并显示已读数量，读取失败保留已显示内容。宽屏上列表与正文分别滚动。</p>
-    <div class="diagram-flow" role="img" aria-label="选择有权访问的用户库和搜索范围，分页读取原文并按时间线穿插展示经验召回与采纳状态；文件夹回收前确认名称和影响数量">
+    <h3>原文阅读与文件夹管理</h3><p>先选择用户库和文件夹，再选择当前文件夹或所有文件夹搜索。日期筛选按北京时间的会话最近记录日，包含起止日；打开匹配项后仍可读取完整会话。消息按真实角色显示，保留段落与代码；系统注入默认折叠，可展开核对原文。有经验阅读权限时，会话列表显示本会话的经验召回与采纳标记（支持一键只看有召回会话）；阅读器首行直接从对话第一条消息开始，不堆砌顶部列表，仅在标题下保留紧凑的一行导航条（支持「上一处 / 下一处」跳转、「只看召回对照」以及右侧「召回目录」抽屉）。每次调用 EvolvMem 都会按时间穿插到用户提问与助手回答之间，同轮命中的经验合并展示其实际召回内容（解决办法、可复用经验、顺位与匹配度）、采纳结果与原地校准按钮。长对话分批加载并显示已读数量，读取失败保留已显示内容。宽屏上列表与正文分别滚动。</p>
+    <div class="diagram-flow" role="img" aria-label="选择有权访问的用户库和搜索范围，分页读取原文，通过紧凑导航条、只看召回对照与时间线穿插卡核对实际召回内容与采纳结果；文件夹回收前确认名称和影响数量">
       <div class="diagram-node"><strong>选择范围</strong><small>文件夹、关键词、最近记录日与有召回筛选</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>分页阅读原文</strong><small>真实角色、注入折叠，并按时间线穿插经验召回与采纳卡</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>原地核实与管理</strong><small>核对召回位置并原地校准反馈；文件夹回收前核对数量</small></div>
+      <div class="diagram-node"><strong>对照召回原文</strong><small>首屏直出对话；提问与回答之间穿插实际召回内容与匹配度</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>导航与原地校准</strong><small>上一处/下一处、只看召回对照、召回目录抽屉与原地校准</small></div>
     </div><p class="muted">标题清理、正文排版与经验召回标记只改变展示，不改写归档内容；仅对具备经验阅读权限的访问者展示授权范围内的召回记录。来源信息展示真实归档指针与时间，不把未提供的评分包装成已核验结果。</p>
     <h3>Codex 分支和图片怎样显示</h3><div class="diagram-flow" role="img" aria-label="核对会话来源，读取用户提问，打开有权查看的图片">
       <div class="diagram-node"><strong>识别分支</strong><small>按 Codex 的父会话记录关联手动分支，普通列表隐藏后台子代理</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

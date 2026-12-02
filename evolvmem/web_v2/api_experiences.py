@@ -459,7 +459,8 @@ def fetch_session_deliveries_for_history(
                i.channel, i.agent_client, i.model, i.delivered_at, i.usage_result,
                i.outcome_check_status, i.session_id, i.project,
                count(*) OVER (PARTITION BY i.owner_id, i.item_uid, i.channel, i.agent_client, i.model) AS hits,
-               i.owner_id, n.category, n.kind, n.reusable_experience, n.solution
+               i.owner_id, n.category, n.kind, n.reusable_experience, n.solution,
+               i.rank, i.score, i.match_types
         FROM retrieval_impressions i
         LEFT JOIN experience_notes n
           ON n.owner_id = i.owner_id
@@ -483,8 +484,11 @@ def fetch_session_deliveries_for_history(
         item['owner_id'] = row_owner
         item['category'] = str(r[15] or '')
         item['kind'] = str(r[16] or 'pitfall')
-        item['reusable_experience'] = str(r[17] or '')[:220]
-        item['solution'] = str(r[18] or '')[:220]
+        item['reusable_experience'] = str(r[17] or '')[:1200]
+        item['solution'] = str(r[18] or '')[:1200]
+        item['rank'] = int(r[19]) if r[19] is not None else None
+        item['score'] = round(float(r[20]), 4) if r[20] is not None else None
+        item['match_types'] = list(r[21]) if isinstance(r[21], (list, tuple)) else jval(r[21], [])
         items.append(item)
     return items
 
