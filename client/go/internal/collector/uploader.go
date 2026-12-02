@@ -610,3 +610,34 @@ func confirmArchivedViaStatus(ctx context.Context, cfg *config.Config, client *m
 	}
 	return true, nil
 }
+
+func confirmLegacyArchivedViaStatus(ctx context.Context, cfg *config.Config, client *mcp.Client, sessionID, shaHex string, totalBytes int64) (bool, error) {
+	resp, err := client.CallTool(ctx, "session_archive_status", map[string]any{
+		"device_id":  cfg.DeviceID,
+		"session_id": sessionID,
+		"sha256":     shaHex,
+	}, "", 0)
+	if err != nil {
+		return false, err
+	}
+	status, _ := resp["status"].(string)
+	if status != "archived" {
+		return false, nil
+	}
+	srcSHA, _ := resp["source_sha256"].(string)
+	if !strings.EqualFold(srcSHA, shaHex) {
+		return false, nil
+	}
+	respTotal, okTotal := asInt64(resp["total_bytes"])
+	if !okTotal || respTotal != totalBytes {
+		return false, nil
+	}
+	archID, okArch := asInt64(resp["archive_id"])
+	if !okArch || archID <= 0 {
+		return false, nil
+	}
+	if pstate, ok := resp["payload_state"].(string); ok && pstate != "" && pstate != "available" {
+		return false, nil
+	}
+	return true, nil
+}

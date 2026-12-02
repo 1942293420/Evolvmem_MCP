@@ -23,9 +23,9 @@
       <div class="diagram-node"><strong>阅读提问</strong><small>用实际问题作标题，在分支中查看新增消息</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>查看图片</strong><small>核对知识库权限，从这条消息的归档读取原图</small></div>
     </div>
-    <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="筛选经验、写出完整内容、核对交付回执">
-      <div class="diagram-node"><strong>选中候选</strong><small>记录来源、会话、顺位和得分</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>写出完整经验</strong><small>保留最终进入响应或 Hook 上下文的条目</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="按通道门控与跨平台隔离筛选经验、保留完整正文写出、核对交付回执">
+      <div class="diagram-node"><strong>精准门控与隔离</strong><small>自动注入采用更严语义与关键词门槛并做同会话去重；主动查询与自动注入均拦截跨平台误匹配</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>写出完整经验</strong><small>优先人工/已核验高置信条目，提高正文上限保留完整口径后再写入上下文</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认曝光</strong><small>按交付回执去重，可按会话核查</small></div></div>
     <h3>经验送出后，怎样判断有没有用</h3>
     <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
@@ -54,7 +54,7 @@
     <h3>效果面板的数字从哪里来</h3>
     <p>进化工坊按新会话、历史回填分别统计最近 30 天的数据。展开指标可核对数据库来源、分子、分母和时间范围。展示内容包括重复纠正率、重复踩坑率、注入使用率、单条入库的 token 成本和模型通过率。</p>
     <p>本人可以把全部类别切到人工审核。恢复按规则评估后，从人工档重新累计晋升所需的新增样本。</p>
-    <h3>桌面会话如何保存</h3><p>Codex 和 DSH 在本机保存原文，后台定时上传。启用增量归档的 Codex 会话从服务器已确认的位置续传。服务器按内容复用数据块，压缩并加密保存，核对完整长度和摘要后登记版本。断网后从已确认位置恢复。历史页按需加载消息和图片，本人可按版本导出原始记录，其中保留工具调用和返回。</p>
+    <h3>桌面会话如何保存</h3><p>Codex 和 DSH 在本机保存原文，后台定时上传。启用增量归档的 Codex 会话从服务器已确认的位置续传。服务器按内容复用数据块，压缩并加密保存，核对完整长度和摘要后登记版本。断网后从已确认位置恢复；旧队列重试若遇项目归属或序号变化导致的元数据冲突，先经服务器按目标内容摘要只读核验是否已完整归档并支持项目/序号对账，确认落盘后才清理本地待传文件，避免误报积压。历史页按需加载消息和图片，本人可按版本导出原始记录，其中保留工具调用和返回。</p>
     <div class="diagram-flow" role="img" aria-label="桌面聊天先落盘，本机加密保存待传内容，后台上传并核对完整归档回执，再按需整理项目历史；自动整理暂停不影响原文上传">
       <div class="diagram-node"><strong>聊天落盘</strong><small>Codex / DSH 原生会话</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>本机待传</strong><small>加密保存，失败后继续补传</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

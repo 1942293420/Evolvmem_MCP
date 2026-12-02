@@ -351,3 +351,108 @@ def test_keyword_only_full_result_pages_use_the_same_popularity_tiebreakers(db):
         collected.extend(ids(out))
     expected=[f"keyword-tie-{n:03}" for n in [*range(300,350),*range(300)]]
     assert collected == expected
+
+
+def test_platform_domain_isolation_blocks_cross_platform_false_positives(db):
+    seed(db, "temu-exact", problem="TEMU日发货利润核算缺失头程物流费", solution="先按SKU维度查采购成本快照再分摊")
+    seed(db, "ml-conflict", problem="美客多日发货广告分摊需要过滤无库存MSKU", solution="只按有库存MSKU分摊", similarity=.95)
+    seed(db, "ozon-conflict", problem="Ozon日发货按原脚本口径核算", solution="Ozon CPC/CPO分开统计", similarity=.95)
+    seed(db, "generic-note", problem="跨平台日发货成本核对通用口径", solution="缺少头程物流费时标记待核实，不可按0计入", similarity=.92)
+    seed(db, "multi-platform", problem="TEMU与美客多日发货同步飞书共同注意事项", solution="统一按业务日切片", similarity=.90)
+
+    out = search(db, query="TEMU日发货利润怎么计算", limit=10)
+    got = set(ids(out))
+    assert "temu-exact" in got
+    assert "generic-note" in got
+    assert "multi-platform" in got
+    assert "ml-conflict" not in got
+    assert "ozon-conflict" not in got
+
+    # Queries without an explicit platform keyword keep matching platform notes normally.
+    no_platform = search(db, query="广告分摊与脚本口径怎么核算", limit=10)
+    assert "ozon-conflict" in set(ids(no_platform))
+
+
+def test_hook_mode_strict_thresholds_and_session_dedup(db):
+    from evolvmem.experience_v2.changes_sync import recall_pg_experiences
+    from evolvmem.experience_v2.delivery import confirm
+
+    class Client:
+        retrieval_contract_id = "test1024"
+
+        def encode_query(self, text, *, deadline):
+            return vec()
+
+    # Noisy low-overlap bigram candidate (< 0.55) and below both hook/full vector gates (.68 < .72 < .76)
+    seed(db, "hook-noisy", problem="检查脚本与仓库配置流程", solution="查看日志并处理任务", similarity=.68)
+    # Borderline vector candidate (.73): rejected by hook (.76) but allowed in explicit full (.72)
+    seed(db, "full-borderline", problem="数据库连接边界排查步骤", solution="检查连接池上限", similarity=.73)
+    # High-confidence semantic hit (>= .76)
+    seed(db, "hook-strong", problem="PostgreSQL connection wait timeout troubleshooting", solution="Increase pool timeout", similarity=.88)
+
+    out1 = recall_pg_experiences(
+        db, owner_id="alice", query="database connection timeout 检查脚本处理",
+        mode="hook", channel="prompt-submit", session_id="sess-dedup-1",
+        embedding_client=Client(),
+    )
+    assert [r["id"] for r in out1["results"]] == ["hook-strong"]
+
+    confirm(db, "alice", {
+        "session_id": "sess-dedup-1",
+        "surface": "prompt-submit",
+        "delivery_ids": [out1["results"][0]["delivery_id"]],
+        "emitted_at": "2026-12-03T01:00:00+08:00",
+    })
+
+    # Second hook turn in the same session skips already-delivered item_uid.
+    out2 = recall_pg_experiences(
+        db, owner_id="alice", query="database connection timeout again",
+        mode="hook", channel="prompt-submit", session_id="sess-dedup-1",
+        embedding_client=Client(),
+    )
+    assert out2["results"] == []
+    assert out2["diagnostics"]["session_dedup_excluded"] == 1
+
+    # Explicit MCP (mode='full') is NOT suppressed by hook session dedup and excludes low noisy .68.
+    out_full = recall_pg_experiences(
+        db, owner_id="alice", query="database connection timeout",
+        mode="full", channel="mcp", session_id="sess-dedup-1",
+        embedding_client=Client(),
+    )
+    assert [r["id"] for r in out_full["results"]] == ["hook-strong", "full-borderline"]
+
+
+def test_full_solution_not_truncated_at_360_chars(db):
+    from evolvmem.experience_v2.changes_sync import recall_pg_experiences
+
+    class Client:
+        retrieval_contract_id = "test1024"
+
+        def encode_query(self, text, *, deadline):
+            return vec()
+
+    long_solution = "公式步骤：" + ("按净销售额分摊APP费用并核对退货汇率差异；" * 35)
+    assert len(long_solution) > 600
+    seed(db, "long-sol", problem="美客多利润计算公式明细", solution=long_solution, similarity=.94)
+
+    out = recall_pg_experiences(
+        db, owner_id="alice", query="美客多利润怎么算",
+        mode="full", channel="mcp", session_id="sess-long-1",
+        embedding_client=Client(),
+    )
+    assert len(out["results"]) == 1
+    assert out["results"][0]["solution"] == long_solution[:1200]
+    assert len(out["results"][0]["solution"]) > 500
+
+
+def test_manual_verified_outranks_unverified_legacy_at_close_score(db):
+    seed(db, "legacy-unverified", problem="通用数据库超时处理", similarity=.82)
+    seed(db, "manual-verified", problem="手动沉淀数据库超时规范", similarity=.81)
+    db.execute("UPDATE experience_notes SET origin='legacy', use_count=0 WHERE id='legacy-unverified'")
+    db.execute("UPDATE experience_notes SET origin='manual', use_count=3, confidence_a=4, confidence_b=1 WHERE id='manual-verified'")
+
+    out = search(db, query="database wait", limit=5)
+    assert ids(out)[:2] == ["manual-verified", "legacy-unverified"]
+    # Raw scores remain unmodified and honest.
+    assert out["items"][0]["score"] == pytest.approx(.81, abs=1e-6)
+    assert out["items"][1]["score"] == pytest.approx(.82, abs=1e-6)

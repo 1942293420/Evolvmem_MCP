@@ -265,19 +265,27 @@ class _PgCaptureSupportMixin:
         else:
             threading.Thread(target=_run, daemon=True, name='live-history-sync').start()
 
-    def _build_status(self, conn: psycopg.Connection, dev_id: str, sess_id: str, handoff: Any = None) -> dict[str, Any]:
+    def _build_status(
+        self, conn: psycopg.Connection, dev_id: str, sess_id: str, handoff: Any = None, *, sha256: str = "",
+    ) -> dict[str, Any]:
         head = conn.execute("SELECT * FROM em_runtime.lan_session_heads WHERE device_id=%s AND session_id=%s", (dev_id, sess_id)).fetchone()
         row = None
-        if head is not None and head.get("sha256"):
+        if sha256:
             row = conn.execute(
                 "SELECT * FROM em_runtime.lan_session_uploads WHERE device_id=%s AND session_id=%s AND sha256=%s",
-                (dev_id, sess_id, head["sha256"]),
+                (dev_id, sess_id, sha256),
             ).fetchone()
-        if row is None:
-            row = conn.execute(
-                "SELECT * FROM em_runtime.lan_session_uploads WHERE device_id=%s AND session_id=%s ORDER BY received_at DESC LIMIT 1",
-                (dev_id, sess_id),
-            ).fetchone()
+        else:
+            if head is not None and head.get("sha256"):
+                row = conn.execute(
+                    "SELECT * FROM em_runtime.lan_session_uploads WHERE device_id=%s AND session_id=%s AND sha256=%s",
+                    (dev_id, sess_id, head["sha256"]),
+                ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM em_runtime.lan_session_uploads WHERE device_id=%s AND session_id=%s ORDER BY received_at DESC LIMIT 1",
+                    (dev_id, sess_id),
+                ).fetchone()
         if row is None:
             result: dict[str, Any] = {"status": "not_found"}
         else:
@@ -310,10 +318,16 @@ class _PgCaptureSupportMixin:
     def status(self, user_id: str, args: dict[str, Any], *, statement_timeout_ms: int | None = None) -> dict[str, Any]:
         dev_id, sess_id = self._identity(args)
         handoff = args.get("handoff")
+        raw_sha = args.get("sha256")
+        lookup_sha = ""
+        if raw_sha is not None:
+            if not isinstance(raw_sha, str) or not _SHA256_RE.fullmatch(raw_sha.strip().lower()):
+                raise LanError("invalid_transcript_hash")
+            lookup_sha = raw_sha.strip().lower()
         dbname = self.config.resolve_user_history_db(user_id)
         with self.pool.connection(dbname, role_kind="reader", statement_timeout_ms=statement_timeout_ms) as conn:
             conn.row_factory = dict_row
-            return self._build_status(conn, dev_id, sess_id, handoff)
+            return self._build_status(conn, dev_id, sess_id, handoff, sha256=lookup_sha)
 
     def assign(self, user_id: str, args: dict[str, Any], *, statement_timeout_ms: int | None = None) -> dict[str, Any]:
         dev_id, sess_id = self._identity(args)

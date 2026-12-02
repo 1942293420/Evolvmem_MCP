@@ -14,15 +14,60 @@ _FIELDS = (
 ).split()
 _LOW_SIGNAL = {"任务", "使用", "处理", "数据", "检查", "测试", "状态", "结果",
                "系统", "请求", "调用", "验证", "项目", "返回", "出现", "问题",
-               "这个", "那个", "一下", "帮我", "我们", "现在", "如何", "怎么"}
+               "这个", "那个", "一下", "帮我", "我们", "现在", "如何", "怎么",
+               "看看", "查看", "没有", "需要", "可以", "已经", "应该", "继续",
+               "什么", "为什么", "是不是", "有没有", "直接", "然后", "以及",
+               "如果", "时候", "进行", "通过", "或者", "因为", "所以", "这里",
+               "那里", "自己", "全部", "其他", "一样", "知道", "觉得", "感觉",
+               "刚才", "之前", "之后", "目前", "同时", "今天", "昨天", "明天"}
+_PLATFORM_PATTERNS = {
+    "mercadolibre": "(美客多|mercadolibre|mercado\\s+libre|mercado\\s+pago|{wb_l}meli{wb_r})",
+    "temu": "{wb_l}temu{wb_r}",
+    "ozon": "{wb_l}ozon{wb_r}",
+    "wildberries": "(wildberries|wb(?:日发货|店铺|报表|广告|库存)|{wb_l}wb{wb_r})",
+    "tiktok": "(tiktok|tik\\s+tok|tk(?:日发货|店铺|广告|订单|脚本|利润)|{wb_l}tk\\d*{wb_r})",
+    "amazon": "(亚马逊|amazon|{wb_l}amz{wb_r})",
+    "evolvmem": "{wb_l}evolvmem{wb_r}",
+}
 _STATUSES = {"active", "challenger", "dormant", "contested", "retired", "all"}
 _BLOB = "(n.problem || E'\\n' || n.solution || E'\\n' || n.reusable_experience || E'\\n' || COALESCE(n.misbelief,''))"
 _SHA = ("encode(sha256(convert_to(n.category || E'\\n' || n.problem || E'\\n' || "
         "n.solution || E'\\n' || n.reusable_experience,'UTF8')),'hex')")
 
 
+def _extract_platform_domains(text: str) -> set[str]:
+    if not text:
+        return set()
+    found = set()
+    for dom, pat in _PLATFORM_PATTERNS.items():
+        rendered = pat.format(wb_l="(?:^|[^a-z0-9_])", wb_r="(?:[^a-z0-9_]|$)")
+        if re.search(rendered, text, re.IGNORECASE):
+            found.add(dom)
+    return found
+
+
+def _pg_platform_pattern(domain: str) -> str:
+    return "(" + _PLATFORM_PATTERNS[domain].format(wb_l="(^|[^a-z0-9_])", wb_r="([^a-z0-9_]|$)") + ")"
+
+
+def _rank_score(row: dict) -> float:
+    base = float(row["score"])
+    bonus = 0.0
+    if row.get("origin") == "manual":
+        bonus += 0.03
+    ca = float(row.get("confidence_a") or 1.0)
+    cb = float(row.get("confidence_b") or 1.0)
+    use_cnt = int(row.get("use_count") or 0)
+    if use_cnt > 0 and (ca / max(1e-9, ca + cb)) >= 0.6:
+        bonus += 0.02
+    elif row.get("origin") == "legacy" and use_cnt == 0 and not row.get("pinned"):
+        bonus -= 0.03
+    return round(base + bonus, 6)
+
+
 def _validate(owner_ids, query, query_vector, contract_id, constraints, status, limit,
-              offset, deadline, min_similarity, project):
+              offset, deadline, min_similarity, project,
+              min_keyword_score=0.35, min_keyword_matches=2):
     if (not isinstance(owner_ids, list) or not 1 <= len(owner_ids) <= 100
             or any(not isinstance(o, str) or not o.strip() or len(o) > 300 for o in owner_ids)):
         raise ValueError("invalid_authorized_owners")
@@ -39,6 +84,10 @@ def _validate(owner_ids, query, query_vector, contract_id, constraints, status, 
         raise ValueError("invalid_recall_options")
     if type(min_similarity) not in (int, float) or not 0 < min_similarity <= 1:
         raise ValueError("invalid_semantic_threshold")
+    if type(min_keyword_score) not in (int, float) or not 0 < min_keyword_score <= 1:
+        raise ValueError("invalid_keyword_threshold")
+    if type(min_keyword_matches) is not int or not 1 <= min_keyword_matches <= 10:
+        raise ValueError("invalid_keyword_matches")
     if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
         raise ValueError("invalid_recall_deadline")
     if query_vector is not None:
@@ -64,7 +113,8 @@ def _like(value):
     return "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def _where(owner_ids, project, constraints, status, category, origin, kind):
+def _where(owner_ids, project, constraints, status, category, origin, kind,
+           *, query: str = "", exclude_ids=None, enforce_domain_isolation: bool = True):
     clauses = ["n.owner_id = ANY(%s::text[])", "jsonb_typeof(n.scope)='object'",
                "n.scope @> %s::jsonb",
                "(n.valid_from IS NULL OR n.valid_from <= CURRENT_TIMESTAMP)",
@@ -75,6 +125,21 @@ def _where(owner_ids, project, constraints, status, category, origin, kind):
         for field in ("project", "repo"):
             clauses.append(f"lower(btrim(COALESCE(n.scope->>'{field}',''))) IN ('',lower(btrim(%s)))")
             params.append(project)
+    if exclude_ids:
+        cleaned_excluded = sorted({str(eid) for eid in exclude_ids if isinstance(eid, str) and eid})
+        if cleaned_excluded:
+            clauses.append("NOT (n.id = ANY(%s::text[]))")
+            params.append(cleaned_excluded)
+    if enforce_domain_isolation:
+        query_domains = _extract_platform_domains(f"{query}\n{project}")
+        if query_domains:
+            other_domains = [d for d in sorted(_PLATFORM_PATTERNS) if d not in query_domains]
+            if other_domains:
+                q_pat = "|".join(_pg_platform_pattern(d) for d in sorted(query_domains))
+                o_pat = "|".join(_pg_platform_pattern(d) for d in other_domains)
+                scope_blob = f"({_BLOB} || E'\\n' || n.scope::text)"
+                clauses.append(f"NOT (({scope_blob} ~* %s) AND NOT ({scope_blob} ~* %s))")
+                params.extend([o_pat, q_pat])
     if status == "all":
         clauses.append("(n.deleted_at IS NULL OR n.status='retired')")
     elif status == "retired":
@@ -106,7 +171,7 @@ def _execute(conn, sql, params, deadline):
     return conn.execute(sql, params)
 
 
-def _keyword(query, terms, expr=_BLOB):
+def _keyword(query, terms, expr=_BLOB, *, min_keyword_score=0.35, min_keyword_matches=2):
     # Literal patterns stay parameters. Chinese uses overlapping bigrams, with a
     # quality gate before popularity can rank a candidate.
     patterns = [_like(term) for term in terms]
@@ -114,8 +179,12 @@ def _keyword(query, terms, expr=_BLOB):
     phrase = f"({expr} ILIKE %s ESCAPE '\\')"
     score = f"(CASE WHEN {phrase} THEN 1.0 ELSE {matched}::float / %s END)"
     score_params = [_like(query), patterns, max(1, len(terms))]
-    quality = f"({phrase} OR ({matched} >= %s AND {matched}::float / %s >= 0.25))"
-    quality_params = [_like(query), patterns, min(2, len(terms)), patterns, max(1, len(terms))]
+    if len(terms) >= 5 and min_keyword_matches >= 3:
+        req_matches = min(min_keyword_matches, len(terms))
+    else:
+        req_matches = min(min(2, min_keyword_matches) if min_keyword_matches < 2 else 2, len(terms))
+    quality = f"({phrase} OR ({matched} >= %s AND {matched}::float / %s >= %s))"
+    quality_params = [_like(query), patterns, req_matches, patterns, max(1, len(terms)), float(min_keyword_score)]
     return score, score_params, quality, quality_params
 
 
@@ -137,11 +206,15 @@ def _cosine_expression(literal, vector_where, vector_params):
             "1-(n.retrieval_embedding <=> %s::public.vector) END"), [*vector_params, literal]
 
 
-def _variant_sql_expressions(query, terms, literal, contract_id, has_variants):
+def _variant_sql_expressions(query, terms, literal, contract_id, has_variants,
+                             *, min_keyword_score=0.35, min_keyword_matches=2):
     if not has_variants:
         return "0.0::float", [], "FALSE", [], "NULL::float", []
     if terms:
-        v_score, v_sp, v_quality, v_qp = _keyword(query.strip(), terms, expr="v.query_text")
+        v_score, v_sp, v_quality, v_qp = _keyword(
+            query.strip(), terms, expr="v.query_text",
+            min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
+        )
         v_kw_sql = (
             f"COALESCE((SELECT MAX(CASE WHEN {v_quality} THEN {v_score} ELSE 0.0 END) "
             "FROM experience_query_variants v "
@@ -230,12 +303,19 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                   status: str = "active", category: str | None = None, origin: str | None = None,
                   kind: str | None = None, limit: int = 3, offset: int = 0,
                   include_total: bool = False, deadline: float | None = None,
-                  min_similarity: float = 0.72) -> dict:
+                  min_similarity: float = 0.72,
+                  min_keyword_score: float = 0.35,
+                  min_keyword_matches: int = 2,
+                  exclude_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+                  enforce_domain_isolation: bool = True) -> dict:
     """Search all eligible notes and query variants in SQL, then fuse bounded relevant candidates."""
     constraints = {} if constraints is None else constraints
     _validate(owner_ids, query, query_vector, contract_id, constraints, status, limit,
-              offset, deadline, min_similarity, project)
-    where, params = _where(owner_ids, project, constraints, status, category, origin, kind)
+              offset, deadline, min_similarity, project,
+              min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches)
+    where, params = _where(owner_ids, project, constraints, status, category, origin, kind,
+                           query=query, exclude_ids=exclude_ids,
+                           enforce_domain_isolation=enforce_domain_isolation)
     terms = _terms(query)
     has_variants = bool(_execute(conn, "SELECT to_regclass('experience_query_variants') IS NOT NULL", [], deadline).fetchone()[0])
     diagnostics = {"mode": "hybrid" if query_vector is not None else "keywords_only",
@@ -245,7 +325,9 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
     if not terms and query_vector is None:
         _budget(conn, deadline)
         return {"items": [], "total": 0 if include_total else None, "diagnostics": diagnostics}
-    score, score_params, quality, quality_params = _keyword(query.strip(), terms)
+    score, score_params, quality, quality_params = _keyword(
+        query.strip(), terms, min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
+    )
     if not terms:
         quality, quality_params = "FALSE", []
     budget = min(6000, max(80, (offset + limit) * 4))
@@ -257,7 +339,10 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                                 "match_types": ["keyword"]} for nid, owner, s in lexical}
     diagnostics["keyword_candidates"] = len(lexical)
     if has_variants and terms:
-        v_score, v_sp, v_qual, v_qp = _keyword(query.strip(), terms, expr="v.query_text")
+        v_score, v_sp, v_qual, v_qp = _keyword(
+            query.strip(), terms, expr="v.query_text",
+            min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
+        )
         lex_var = _execute(conn,
             f"SELECT n.id,n.owner_id,MAX({v_score}) AS keyword_score "
             "FROM experience_query_variants v "
@@ -344,7 +429,10 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
             if "vector" not in item["match_types"]:
                 item["match_types"].append("vector")
 
-    variant_exprs = _variant_sql_expressions(query, terms, literal, contract_id, has_variants)
+    variant_exprs = _variant_sql_expressions(
+        query, terms, literal, contract_id, has_variants,
+        min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
+    )
     if include_total:
         complete = _complete_page(conn, where=where, params=params,
             keyword=(score,score_params,quality,quality_params),
@@ -395,7 +483,7 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
         row["match_types"] = matched
         row["score"] = max(row["keyword_score"], row["cosine"] or 0)
         fused.append(row)
-    fused.sort(key=lambda r: (-r["score"], -len(r["match_types"]), -bool(r["pinned"]),
+    fused.sort(key=lambda r: (-_rank_score(r), -r["score"], -len(r["match_types"]), -bool(r["pinned"]),
                               -r["importance"], r["owner_id"], r["id"]))
     _budget(conn, deadline)
     return {"items": fused[offset:offset + limit], "total": total, "diagnostics": diagnostics}

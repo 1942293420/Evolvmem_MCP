@@ -151,6 +151,21 @@ def changes_since(
     }
 
 
+def _shrink_preview_to_budget(preview: dict[str, Any], max_chars: int) -> dict[str, Any] | None:
+    """Trim only long text fields on the #1 hit when a caller passes a tight max_chars."""
+    trimmed = dict(preview)
+    for sol_cap, exp_cap, prob_cap in ((600, 300, 240), (320, 160, 180), (160, 80, 120), (80, 40, 80)):
+        trimmed['problem'] = str(preview.get('problem') or '')[:prob_cap]
+        trimmed['solution'] = str(preview.get('solution') or '')[:sol_cap]
+        trimmed['reusable_experience'] = str(preview.get('reusable_experience') or '')[:exp_cap]
+        trimmed['steps'] = [trimmed['solution'][:min(300, sol_cap)]]
+        trimmed['applicability'] = [trimmed['reusable_experience'][:min(150, exp_cap)]]
+        cost = len(json.dumps(trimmed, ensure_ascii=False, separators=(',', ':')))
+        if cost <= max_chars:
+            return trimmed
+    return None
+
+
 def recall_pg_experiences(
     conn,
     *,
@@ -159,7 +174,7 @@ def recall_pg_experiences(
     project: str = '',
     constraints: dict[str, Any] | None = None,
     mode: str = 'full',
-    max_chars: int = 2400,
+    max_chars: int = 3600,
     channel: str = 'mcp',
     session_id: str | None = None,
     agent_client: str = '',
@@ -182,11 +197,29 @@ def recall_pg_experiences(
         raise ValueError('invalid_recall_budget')
     owners = [owner_id] if authorized_owner_ids is None else authorized_owner_ids
     observed = {} if constraints is None else constraints
-    _validate(owners, query, None, None, observed, 'active', 3, 0, deadline, .72, project)
+    if mode == 'hook':
+        search_limit, min_similarity, min_keyword_score, min_keyword_matches = 2, 0.76, 0.55, 3
+    else:
+        search_limit, min_similarity, min_keyword_score, min_keyword_matches = 3, 0.72, 0.45, 2
+    _validate(
+        owners, query, None, None, observed, 'active', search_limit, 0,
+        deadline, min_similarity, project,
+        min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
+    )
     started = time.monotonic()
     until = min(started + 1.8, deadline) if deadline is not None else started + 1.8
     if until <= started:
         raise TimeoutError('experience_recall_deadline_exceeded')
+
+    exclude_ids: list[str] = []
+    if mode == 'hook' and session_id:
+        _budget(conn, until)
+        rows = conn.execute(
+            "SELECT DISTINCT item_uid FROM retrieval_impressions "
+            "WHERE recipient_id=%s AND session_id=%s AND delivery_state='delivered'",
+            (owner_id, session_id),
+        ).fetchall()
+        exclude_ids = [str(r[0]) for r in rows if r and r[0]]
 
     vector, contract, embedding_error = None, None, ''
     try:
@@ -204,9 +237,13 @@ def recall_pg_experiences(
         embedding_error = code if re.fullmatch(r'[a-z][a-z0-9_]{2,63}', code) else 'embedding_unavailable'
         vector, contract = None, None
     encoded = time.monotonic()
-    result = hybrid_search(conn, owner_ids=owners, query=query,
+    result = hybrid_search(
+        conn, owner_ids=owners, query=query,
         query_vector=vector, contract_id=contract, project=project, constraints=observed,
-        limit=3, deadline=until)
+        limit=search_limit, deadline=until,
+        min_similarity=min_similarity, min_keyword_score=min_keyword_score,
+        min_keyword_matches=min_keyword_matches, exclude_ids=exclude_ids or None,
+    )
     selected, used_chars = [], 0
     for note in result['items']:
         scope = note['scope'] if isinstance(note['scope'], dict) else {}
@@ -215,11 +252,11 @@ def recall_pg_experiences(
         verification = [e for e in evidence if isinstance(e, dict)]
         preview = {
             'id': note['id'], 'owner_id': note['owner_id'], 'project': scope_project,
-            'category': note['category'], 'problem': note['problem'][:240],
-            'solution': note['solution'][:360],
-            'reusable_experience': note['reusable_experience'][:240],
-            'conditions': scope, 'steps': [note['solution'][:240]],
-            'applicability': [note['reusable_experience'][:120]], 'exclusions': [],
+            'category': note['category'], 'problem': note['problem'][:300],
+            'solution': note['solution'][:1200],
+            'reusable_experience': note['reusable_experience'][:600],
+            'conditions': scope, 'steps': [note['solution'][:600]],
+            'applicability': [note['reusable_experience'][:300]], 'exclusions': [],
             'transferable': not bool(scope_project), 'parent_experience_id': None,
             'validation_level': ('user_authored' if note['origin'] == 'manual'
                 else 'evidence_available' if verification else 'active'),
@@ -237,7 +274,14 @@ def recall_pg_experiences(
         preview['delivery_id'] = str(uuid.uuid4())
         cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
         if used_chars + cost > max_chars:
-            continue
+            if not selected:
+                fitted = _shrink_preview_to_budget(preview, max_chars)
+                if fitted is None:
+                    continue
+                preview = fitted
+                cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
+            else:
+                continue
         selected.append(preview)
         used_chars += cost
         _budget(conn, until)
@@ -252,6 +296,7 @@ def recall_pg_experiences(
     _budget(conn, until)
     conn.commit()
     diagnostics = dict(result['diagnostics'])
+    diagnostics['session_dedup_excluded'] = len(exclude_ids)
     if embedding_error:
         diagnostics['embedding_error'] = embedding_error
     diagnostics.update(embedding_ms=round((encoded-started)*1000, 2),

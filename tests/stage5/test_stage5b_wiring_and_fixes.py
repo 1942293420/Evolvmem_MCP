@@ -569,3 +569,36 @@ def test_pg_capture_upload_recapture_same_request_id(tmp_path: Path) -> None:
             "total_bytes": len(raw_a), "offset": 0, "content_b64": base64.b64encode(raw_a).decode(),
             "extract": False, "request_id": req_a, "source_order": 250, "current_sha256": sha_a,
         })
+
+
+def test_pg_capture_status_exact_sha256_lookup(tmp_path: Path) -> None:
+    from evolvmem.history_pg.capture_store import PgCaptureStore
+
+    cfg = _base_pg_cfg(tmp_path)
+    store = PgCaptureStore(cfg)
+    dev_id, sess_id = f"dev-st-{uuid.uuid4().hex[:6]}", f"sess-st-{uuid.uuid4().hex[:6]}"
+    raw_a = ('{"type":"session_meta","payload":{"id":"' + sess_id + '"}}\n{"type":"event_msg","payload":{"text":"vA"}}\n').encode("utf-8")
+    raw_b = ('{"type":"session_meta","payload":{"id":"' + sess_id + '"}}\n{"type":"event_msg","payload":{"text":"vB"}}\n').encode("utf-8")
+    sha_a, sha_b = hashlib.sha256(raw_a).hexdigest(), hashlib.sha256(raw_b).hexdigest()
+
+    r1 = store.upload("jiangli", {
+        "device_id": dev_id, "session_id": sess_id, "project": "wb-proj", "sha256": sha_a,
+        "total_bytes": len(raw_a), "offset": 0, "content_b64": base64.b64encode(raw_a).decode(),
+        "extract": False, "request_id": f"st-{uuid.uuid4().hex[:8]}-a", "source_order": 100, "current_sha256": sha_a,
+    })
+    assert r1["status"] == "archived" and r1["current"] is True
+    r2 = store.upload("jiangli", {
+        "device_id": dev_id, "session_id": sess_id, "project": "wb-proj", "sha256": sha_b,
+        "total_bytes": len(raw_b), "offset": 0, "content_b64": base64.b64encode(raw_b).decode(),
+        "extract": False, "request_id": f"st-{uuid.uuid4().hex[:8]}-b", "source_order": 200, "current_sha256": sha_b,
+    })
+    assert r2["status"] == "archived" and r2["current"] is True
+
+    # Exact sha256 lookup verifies older archived snapshots even after head promoted elsewhere.
+    hist_a = store.status("jiangli", {"device_id": dev_id, "session_id": sess_id, "sha256": sha_a})
+    assert hist_a["status"] == "archived" and hist_a["source_sha256"] == sha_a and hist_a["archive_id"] == r1["archive_id"]
+    assert hist_a["payload_state"] == "available" and hist_a["current"] is False
+    miss = store.status("jiangli", {"device_id": dev_id, "session_id": sess_id, "sha256": "0" * 64})
+    assert miss["status"] == "not_found"
+    with pytest.raises(LanError, match="invalid_transcript_hash"):
+        store.status("jiangli", {"device_id": dev_id, "session_id": sess_id, "sha256": "not-a-sha"})

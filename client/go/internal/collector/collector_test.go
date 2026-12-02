@@ -16,6 +16,7 @@ import (
 
 	"evolvmem/agent/internal/config"
 	"evolvmem/agent/internal/mcp"
+	"evolvmem/agent/internal/platform"
 )
 
 func TestStreamingEvm3UploadAndExclusionsAndTitles(t *testing.T) {
@@ -1165,5 +1166,222 @@ func TestResumeRequiredRewindsOffset(t *testing.T) {
 	}
 	if len(seenOffsets) != 3 || seenOffsets[0] != ChunkBytes || seenOffsets[1] != 0 || seenOffsets[2] != ChunkBytes {
 		t.Fatalf("expected offset sequence [262144, 0, 262144], got %v", seenOffsets)
+	}
+}
+
+func seedLegacyQueueFixture(t *testing.T, clientHome, stem, sid, project string, order int64, payload []byte) (string, string, string) {
+	t.Helper()
+	qDir := filepath.Join(clientHome, "queue")
+	if err := os.MkdirAll(qDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := platform.ProtectBytesWithEntropy(payload, "evolvmem-codex-archive-v3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+	manPath := filepath.Join(qDir, stem+".json")
+	binPath := filepath.Join(qDir, stem+".bin")
+	if err := os.WriteFile(binPath, cipher, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	qm := legacyQueueManifest{
+		SessionID:   sid,
+		Project:     project,
+		SHA256:      shaHex,
+		TotalBytes:  int64(len(payload)),
+		SourceOrder: order,
+	}
+	if err := config.WriteJSONAtomic(manPath, &qm); err != nil {
+		t.Fatal(err)
+	}
+	return manPath, binPath, shaHex
+}
+
+func TestDrainLegacyQueueReconcilesUploadMetadataConflictViaStatus(t *testing.T) {
+	clientHome := t.TempDir()
+	sid1 := "01a1e001-leg-proj-000000000001"
+	sid2 := "01a1e001-leg-ord-000000000002"
+	pay1 := []byte(`{"type":"session_meta","payload":{"id":"` + sid1 + `"}}` + "\nmsg-1\n")
+	pay2 := []byte(`{"type":"session_meta","payload":{"id":"` + sid2 + `"}}` + "\nmsg-2\n")
+
+	man1, bin1, sha1 := seedLegacyQueueFixture(t, clientHome, "q-proj", sid1, "", 1796227700001, pay1)
+	man2, bin2, sha2 := seedLegacyQueueFixture(t, clientHome, "q-ord", sid2, "", 1796227700002, pay2)
+
+	var statusLookups []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		args := rpc.Params.Arguments
+		var res map[string]any
+		switch rpc.Params.Name {
+		case "session_archive_upload":
+			res = map[string]any{"authenticated_user": "user-1", "error": "upload_metadata_conflict"}
+		case "session_archive_status":
+			qsha, _ := args["sha256"].(string)
+			statusLookups = append(statusLookups, qsha)
+			switch qsha {
+			case sha1:
+				res = map[string]any{
+					"authenticated_user": "user-1", "status": "archived",
+					"source_sha256": sha1, "total_bytes": len(pay1),
+					"archive_id": 1001, "payload_state": "available",
+				}
+			case sha2:
+				res = map[string]any{
+					"authenticated_user": "user-1", "status": "archived",
+					"source_sha256": sha2, "total_bytes": len(pay2),
+					"archive_id": 1002, "payload_state": "available",
+				}
+			default:
+				res = map[string]any{"authenticated_user": "user-1", "status": "not_found"}
+			}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{URL: srv.URL, ExpectedUser: "user-1", DeviceID: "dev-1"}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	var sum SyncSummary
+	n := DrainLegacyQueue(context.Background(), clientHome, cfg, pol, client, &sum)
+	if n != 2 || sum.PendingFailed != 0 || len(statusLookups) != 2 {
+		t.Fatalf("expected 2 reconciled with 0 failures and 2 status lookups, got n=%d sum=%+v lookups=%v", n, sum, statusLookups)
+	}
+	for _, p := range []string{man1, bin1, man2, bin2} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected reconciled legacy file %s to be deleted", p)
+		}
+	}
+}
+
+func TestDrainLegacyQueueFallbackProjectAndOmitOrderOnConflict(t *testing.T) {
+	clientHome := t.TempDir()
+	sid := "01a1e001-leg-fb-000000000003"
+	pay := []byte(`{"type":"session_meta","payload":{"id":"` + sid + `"}}` + "\nmsg-fb\n")
+	man, bin, shaHex := seedLegacyQueueFixture(t, clientHome, "q-fb", sid, "", 1796227700003, pay)
+
+	if err := config.WriteJSONAtomic(SessionStatePath(clientHome, sid), &SessionState{
+		Version:   1,
+		SessionID: sid,
+		Project:   "wb-俄罗斯API",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenCalls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		args := rpc.Params.Arguments
+		var res map[string]any
+		switch rpc.Params.Name {
+		case "session_archive_status":
+			// Simulate an older server returning head with a different sha256.
+			res = map[string]any{
+				"authenticated_user": "user-1", "status": "archived",
+				"source_sha256": strings.Repeat("f", 64), "total_bytes": 999, "archive_id": 1,
+			}
+		case "session_archive_upload":
+			proj, _ := args["project"].(string)
+			_, hasOrder := args["source_order"]
+			reqID, _ := args["request_id"].(string)
+			seenCalls = append(seenCalls, fmt.Sprintf("%s|order=%v|req=%s", proj, hasOrder, reqID))
+			if proj == "wb-俄罗斯API" && !hasOrder {
+				res = map[string]any{
+					"authenticated_user": "user-1", "status": "archived",
+					"source_sha256": shaHex, "next_offset": len(pay), "archive_id": 2002,
+				}
+			} else {
+				res = map[string]any{"authenticated_user": "user-1", "error": "upload_metadata_conflict"}
+			}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{URL: srv.URL, ExpectedUser: "user-1", DeviceID: "dev-1"}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	var sum SyncSummary
+	n := DrainLegacyQueue(context.Background(), clientHome, cfg, pol, client, &sum)
+	if n != 1 || sum.PendingFailed != 0 {
+		t.Fatalf("expected fallback project retry to succeed, got n=%d sum=%+v calls=%v", n, sum, seenCalls)
+	}
+	if _, err := os.Stat(man); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be deleted after fallback archive", man)
+	}
+	if _, err := os.Stat(bin); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be deleted after fallback archive", bin)
+	}
+}
+
+func TestDrainLegacyQueueDoesNotDeleteUnarchivedOnConflict(t *testing.T) {
+	clientHome := t.TempDir()
+	sid := "01a1e001-leg-fail-000000000004"
+	pay := []byte(`{"type":"session_meta","payload":{"id":"` + sid + `"}}` + "\nmsg-keep\n")
+	man, bin, _ := seedLegacyQueueFixture(t, clientHome, "q-keep", sid, "", 1796227700004, pay)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		var res map[string]any
+		switch rpc.Params.Name {
+		case "session_archive_status":
+			res = map[string]any{"authenticated_user": "user-1", "status": "not_found"}
+		case "session_archive_upload":
+			res = map[string]any{"authenticated_user": "user-1", "error": "upload_metadata_conflict"}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{URL: srv.URL, ExpectedUser: "user-1", DeviceID: "dev-1"}
+	cfg.ApplyDefaults()
+	pol := &config.ServerPolicy{}
+	client := mcp.NewClient(cfg, pol, "tok-1", 0)
+
+	var sum SyncSummary
+	n := DrainLegacyQueue(context.Background(), clientHome, cfg, pol, client, &sum)
+	if n != 0 || sum.PendingFailed != 1 {
+		t.Fatalf("expected n=0 PendingFailed=1 when unarchived conflict persists, got n=%d sum=%+v", n, sum)
+	}
+	for _, p := range []string{man, bin} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected %s to remain preserved on unconfirmed conflict: %v", p, err)
+		}
 	}
 }

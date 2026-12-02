@@ -73,7 +73,13 @@ func DrainLegacyQueue(ctx context.Context, clientHome string, cfg *config.Config
 		}
 		var sessMeta SessionState
 		_ = config.ReadJSONFile(SessionStatePath(clientHome, qm.SessionID), &sessMeta)
-		if config.IsSessionExcluded(cfg, pol, qm.SessionID, sessMeta.WorkspacePath, qm.Project) {
+		var legacyMeta SessionState
+		_ = config.ReadJSONFile(LegacySessionStatePath(clientHome, qm.SessionID), &legacyMeta)
+		wsPath := sessMeta.WorkspacePath
+		if wsPath == "" {
+			wsPath = legacyMeta.WorkspacePath
+		}
+		if config.IsSessionExcluded(cfg, pol, qm.SessionID, wsPath, qm.Project) {
 			_ = os.Remove(manPath)
 			_ = os.Remove(binPath)
 			continue
@@ -99,38 +105,80 @@ func DrainLegacyQueue(ctx context.Context, clientHome string, cfg *config.Config
 			summary.Errors = append(summary.Errors, "legacy_checksum_mismatch")
 			continue
 		}
+		totalBytes := int64(len(plain))
+		if strings.EqualFold(sessMeta.AnchorConfirmedSHA256, shaHex) || strings.EqualFold(legacyMeta.AnchorConfirmedSHA256, shaHex) {
+			if confirmed, _ := confirmLegacyArchivedViaStatus(ctx, cfg, client, qm.SessionID, shaHex, totalBytes); confirmed {
+				_ = os.Remove(manPath)
+				_ = os.Remove(binPath)
+				uploaded++
+				continue
+			}
+		}
 		extractFlag := cfg.ExtractEnabled()
 		if qm.Extract != nil && !*qm.Extract {
 			extractFlag = false
 		}
 		offset := qm.NextOffset
-		if offset < 0 || offset >= int64(len(plain)) {
+		if offset < 0 || offset >= totalBytes {
 			offset = 0
 		}
+		activeProject := qm.Project
+		fbProjects := collectFallbackProjects(clientHome, qm.SessionID, activeProject)
+		fbProjIdx := 0
+		omitSourceOrder := false
+		attempt := 0
+		checkedStatus := false
+		resumeRetries := 0
 		ok := false
-		for offset < int64(len(plain)) {
+		for offset < totalBytes {
 			end := offset + ChunkBytes
-			if end > int64(len(plain)) {
-				end = int64(len(plain))
+			if end > totalBytes {
+				end = totalBytes
 			}
 			chunk := plain[offset:end]
 			reqID := fmt.Sprintf("leg-%s-%d", stem, offset)
+			if attempt > 0 {
+				reqID = fmt.Sprintf("%s-r%d", reqID, attempt)
+			}
 			args := map[string]any{
 				"device_id":   cfg.DeviceID,
 				"session_id":  qm.SessionID,
-				"project":     qm.Project,
+				"project":     activeProject,
 				"sha256":      shaHex,
-				"total_bytes": int64(len(plain)),
+				"total_bytes": totalBytes,
 				"offset":      offset,
 				"content_b64": base64.StdEncoding.EncodeToString(chunk),
 				"extract":     extractFlag,
 				"request_id":  reqID,
 			}
-			if qm.SourceOrder > 0 {
+			if qm.SourceOrder > 0 && !omitSourceOrder {
 				args["source_order"] = qm.SourceOrder
 			}
 			resp, rerr := client.CallTool(ctx, "session_archive_upload", args, reqID, 0)
 			if rerr != nil {
+				if strings.Contains(rerr.Error(), "upload_metadata_conflict") {
+					if !checkedStatus {
+						checkedStatus = true
+						if confirmed, _ := confirmLegacyArchivedViaStatus(ctx, cfg, client, qm.SessionID, shaHex, totalBytes); confirmed {
+							ok = true
+							break
+						}
+					}
+					if !omitSourceOrder && qm.SourceOrder > 0 {
+						omitSourceOrder = true
+						offset = 0
+						attempt++
+						continue
+					}
+					if fbProjIdx < len(fbProjects) {
+						activeProject = fbProjects[fbProjIdx]
+						fbProjIdx++
+						omitSourceOrder = true
+						offset = 0
+						attempt++
+						continue
+					}
+				}
 				summary.PendingFailed++
 				summary.Errors = append(summary.Errors, rerr.Error())
 				break
@@ -139,6 +187,20 @@ func DrainLegacyQueue(ctx context.Context, clientHome string, cfg *config.Config
 			if st == "archived" || st == "stale" {
 				ok = true
 				break
+			}
+			if st == "receiving" {
+				if reqResume, _ := resp["resume_required"].(bool); reqResume && resumeRetries < 2 {
+					resumeOff := int64(0)
+					if ro, hasRO := asInt64(resp["resume_offset"]); hasRO && ro >= 0 && ro < totalBytes {
+						resumeOff = ro
+					} else if no, hasNO := asInt64(resp["next_offset"]); hasNO && no >= 0 && no < totalBytes {
+						resumeOff = no
+					}
+					offset = resumeOff
+					resumeRetries++
+					attempt++
+					continue
+				}
 			}
 			offset = end
 		}
