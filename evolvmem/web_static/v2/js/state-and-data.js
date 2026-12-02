@@ -85,7 +85,7 @@
       editingUid: null,
       rejectBoxOpen: false,
       expSubtab: "list",
-      expFilters: { category: "all", origin: "all", status: "active", q: "" },
+      expFilters: { category: "all", origin: "all", status: "active", sort: "default", q: "" },
       selectedExpId: "manual-7c12a809f1b2401190c2",
       intFilters: { layer: "all", track: "all", category: "all", q: "" },
       selectedIntId: "prop-int-l2b-01",

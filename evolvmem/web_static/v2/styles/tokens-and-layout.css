@@ -1291,6 +1291,16 @@ tr:last-child td { border-bottom: 0; }
 .usage-tag { border: 1px solid currentColor; border-radius: 4px; padding: 1px 7px; font-size: 0.84rem; }
 .usage-used { color: var(--ok); background: var(--ok-soft); }
 .usage-failed { color: var(--danger); background: var(--danger-soft); }
+.usage-muted { color: var(--ink-muted); background: var(--bg-subtle); border-color: var(--line); }
+.usage-manual { color: var(--brand); background: var(--bg-subtle); border-color: var(--brand); }
+.usage-ai { color: var(--evolve, var(--brand)); background: var(--bg-subtle); border-color: var(--evolve, var(--brand)); }
+.usage-note { margin: 6px 0 9px; padding: 8px 10px; border-radius: 8px; background: var(--bg-subtle); border-left: 3px solid var(--brand); font-size: 0.9rem; line-height: 1.5; }
+.usage-actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 6px; }
+.usage-note-input { width: 100%; font-size: 0.85rem; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface-solid); color: var(--ink); margin-bottom: 6px; }
+.usage-filter-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.exp-recall-chip { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 5px; font-size: 11.5px; color: var(--ink-muted); font-family: var(--font-mono); }
+.exp-recall-chip .ok { color: var(--ok); font-weight: 600; }
+.exp-recall-chip .warn { color: var(--warn); font-weight: 600; }
 .usage-row .usage-reason { margin: 5px 0 9px; }
 .usage-context summary { cursor: pointer; }
 .usage-context p { margin: 6px 0; overflow-wrap: anywhere; }

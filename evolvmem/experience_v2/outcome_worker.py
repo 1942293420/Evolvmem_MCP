@@ -77,19 +77,48 @@ def _rows(stream, fmt, session):
         raise ArchiveIssue('archive_session_mismatch')
 
 
+_PROTECTED_CHECK_STATUSES = ('legacy_skipped', 'reported', 'manual_verified')
+_PROTECTED_REASONS = ('agent_explicit_report', 'owner_manual_feedback')
+
+
+def _default_llm_reviewer(db, *, owner_id, session_id, experience, rows, fmt, delivered_at, source_ref):
+    from .outcome_llm_review import (
+        extract_native_turn_excerpt,
+        outcome_llm_review_enabled,
+        review_delivery_with_llm,
+    )
+    if not outcome_llm_review_enabled():
+        return None
+    excerpt = extract_native_turn_excerpt(rows, fmt, delivered_at)
+    if not excerpt:
+        return None
+    return review_delivery_with_llm(
+        db,
+        owner_id=owner_id,
+        session_id=session_id,
+        experience=experience,
+        excerpt=excerpt,
+        source_ref=source_ref,
+        rules_version=RULES_VERSION,
+    )
+
+
 def _update_unavailable(db, tokens, reason):
     unknown = dict(adoption='unknown',outcome='unknown',reason=reason,evidence=[],llm_calls=0)
     # Keep verified evidence and its precise source revision if a later read fails.
     db.execute("""UPDATE retrieval_impressions SET outcome_check_status=%s,
             usage_result=CASE WHEN usage_result ? 'source' THEN usage_result ELSE %s END,
             outcome_due=clock_timestamp()+interval '2 minutes'
-            WHERE delivery_id=ANY(%s::uuid[])""", (reason, Jsonb(unknown), tokens))
+            WHERE delivery_id=ANY(%s::uuid[])
+              AND outcome_check_status NOT IN ('reported','manual_verified')
+              AND coalesce(usage_result->>'reason','') NOT IN ('agent_explicit_report','owner_manual_feedback')""",
+               (reason, Jsonb(unknown), tokens))
 
 
-def process_one(db, source):
+def process_one(db, source, *, llm_reviewer=None):
     candidate = db.execute("""SELECT recipient_id,session_id FROM retrieval_impressions
         WHERE delivery_state='delivered' AND outcome_due<=now()
-          AND outcome_check_status NOT IN ('legacy_skipped','reported')
+          AND outcome_check_status NOT IN ('legacy_skipped','reported','manual_verified')
         ORDER BY outcome_due,id LIMIT 1""").fetchone()
     if not candidate:
         return False
@@ -99,14 +128,23 @@ def process_one(db, source):
     if not locked:
         return False
     records = db.execute("""SELECT i.delivery_id::text,i.item_uid,i.delivered_at,i.outcome_command_keys,i.usage_result,
-               coalesce(n.problem,''),coalesce(n.solution,''),coalesce(n.reusable_experience,'')
+               coalesce(n.problem,''),coalesce(n.solution,''),coalesce(n.reusable_experience,''),
+               i.owner_id,coalesce(n.category,'')
         FROM retrieval_impressions i
         LEFT JOIN experience_notes n ON n.id=i.item_uid AND n.owner_id=i.owner_id
         WHERE i.recipient_id=%s AND i.session_id=%s AND i.delivery_state='delivered' ORDER BY i.id""", (recipient,session)).fetchall()
     exposures = [
         Exposure(t,n,at,tuple(keys),tuple(extract_experience_signatures(prob,sol,reusable)) if (prob or sol or reusable) else ())
-        for t,n,at,keys,_,prob,sol,reusable in records
+        for t,n,at,keys,_,prob,sol,reusable,_own,_cat in records
     ]
+    rec_by_token = {
+        r[0]: {
+            'note_id': r[1], 'delivered_at': r[2], 'prior': r[4] if isinstance(r[4], dict) else None,
+            'problem': r[5], 'solution': r[6], 'reusable_experience': r[7],
+            'owner_id': r[8], 'category': r[9],
+        }
+        for r in records
+    }
     tokens = [e.token for e in exposures]
     try:
         try:
@@ -117,27 +155,87 @@ def process_one(db, source):
             raise ArchiveIssue('archive_unavailable')
         archive, device, fmt, digest, path = head
         ref = dict(archive_id=archive, device_id=device, sha256=digest, format=fmt)
-        if any((not prior or prior.get('source') != ref or prior.get('rules_version') != RULES_VERSION)
-               and (not prior or prior.get('reason') != 'agent_explicit_report')
-               for _, _, _, _, prior, *_ in records):
+        needs_eval = any(
+            (not prior or prior.get('source') != ref or prior.get('rules_version') != RULES_VERSION
+             or (llm_reviewer is not None
+                 and prior.get('adoption') == 'unknown'
+                 and prior.get('reason') == 'insufficient_evidence'
+                 and int(prior.get('llm_calls') or 0) == 0))
+            and (not prior or prior.get('reason') not in _PROTECTED_REASONS)
+            for _, _, _, _, prior, *_ in records
+        )
+        if needs_eval:
+            rows_cache = None
             if hasattr(source, 'open'):
                 with source.open(path, digest) as stream:
-                    outcomes = attribute(_rows(stream,fmt,session),fmt,exposures)
+                    if llm_reviewer is not None:
+                        rows_cache = list(_rows(stream, fmt, session))
+                        outcomes = attribute(rows_cache, fmt, exposures)
+                    else:
+                        outcomes = attribute(_rows(stream, fmt, session), fmt, exposures)
             else:
                 import io
                 raw = source.read(path)
                 if hashlib.sha256(raw).hexdigest() != digest:
                     raise ArchiveIssue('archive_hash_mismatch')
-                outcomes = attribute(_rows(io.BytesIO(raw),fmt,session),fmt,exposures)
-            explicit_tokens = {t for t, _, _, _, prior, *_ in records if isinstance(prior, dict) and prior.get('reason') == 'agent_explicit_report'}
-            updates = [(Jsonb({**outcome,'source':ref,'rules_version':RULES_VERSION}), token)
-                       for token, outcome in outcomes.items() if token not in explicit_tokens]
+                if llm_reviewer is not None:
+                    rows_cache = list(_rows(io.BytesIO(raw), fmt, session))
+                    outcomes = attribute(rows_cache, fmt, exposures)
+                else:
+                    outcomes = attribute(_rows(io.BytesIO(raw), fmt, session), fmt, exposures)
+            protected_tokens = {
+                t for t, _, _, _, prior, *_ in records
+                if isinstance(prior, dict) and prior.get('reason') in _PROTECTED_REASONS
+            }
+            llm_budget_left = 2
+            updates = []
+            for token, outcome in outcomes.items():
+                if token in protected_tokens:
+                    continue
+                meta = rec_by_token.get(token) or {}
+                prior = meta.get('prior')
+                payload = {**outcome, 'source': ref, 'rules_version': RULES_VERSION}
+                if (
+                    llm_reviewer is not None
+                    and rows_cache is not None
+                    and outcome.get('adoption') == 'unknown'
+                    and outcome.get('outcome') == 'unknown'
+                    and outcome.get('reason') == 'insufficient_evidence'
+                ):
+                    if (
+                        isinstance(prior, dict)
+                        and prior.get('source') == ref
+                        and prior.get('reason') == 'llm_semantic_review'
+                        and int(prior.get('llm_calls') or 0) >= 1
+                    ):
+                        payload = prior
+                    elif llm_budget_left > 0 and (meta.get('problem') or meta.get('solution') or meta.get('reusable_experience')):
+                        reviewed = llm_reviewer(
+                            db,
+                            owner_id=meta.get('owner_id') or recipient,
+                            session_id=session,
+                            experience={
+                                'id': meta.get('note_id') or '',
+                                'category': meta.get('category') or '',
+                                'problem': meta.get('problem') or '',
+                                'solution': meta.get('solution') or '',
+                                'reusable_experience': meta.get('reusable_experience') or '',
+                            },
+                            rows=rows_cache,
+                            fmt=fmt,
+                            delivered_at=meta.get('delivered_at'),
+                            source_ref=ref,
+                        )
+                        llm_budget_left -= 1
+                        if isinstance(reviewed, dict):
+                            payload = reviewed
+                updates.append((Jsonb(payload), token))
             if updates:
                 with db.cursor() as cursor:
                     cursor.executemany("""UPDATE retrieval_impressions SET usage_result=%s
                                   WHERE delivery_id=%s AND delivery_state='delivered'
-                                    AND outcome_check_status <> 'reported'
-                                    AND coalesce(usage_result->>'reason','') <> 'agent_explicit_report'""", updates)
+                                    AND outcome_check_status NOT IN ('reported','manual_verified')
+                                    AND coalesce(usage_result->>'reason','') NOT IN ('agent_explicit_report','owner_manual_feedback')""", updates)
     except ArchiveIssue as exc:
         _update_unavailable(db,tokens,str(exc))
         return True
@@ -151,7 +249,7 @@ def process_one(db, source):
             WHEN delivered_at < now()-interval '1 day' THEN interval '1 day'
             WHEN delivered_at < now()-interval '1 hour' THEN interval '10 minutes'
             ELSE interval '30 seconds' END WHERE delivery_id=ANY(%s::uuid[])
-            AND outcome_check_status <> 'reported'""",(tokens,))
+            AND outcome_check_status NOT IN ('reported','manual_verified')""",(tokens,))
     return True
 
 
@@ -168,7 +266,7 @@ def start_worker(settings, capture):
             try:
                 for _ in range(32):
                     with open_experience_conn(settings()) as db:
-                        if not process_one(db,source):
+                        if not process_one(db, source, llm_reviewer=_default_llm_reviewer):
                             break
                     if stop.is_set():
                         break

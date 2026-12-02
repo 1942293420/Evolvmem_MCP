@@ -1242,6 +1242,45 @@
       return true;
     }
     if (act === "cmd-jump") { E.closeModal(); return E.applyAction("goto-tab", ds); }
+    if (act === "open-delivery-session") {
+      if (s.apiMode === "live" && E.api && typeof E.api.openHistorySession === "function") {
+        E.closeDrawer();
+        E.toast("正在定位当时会话…", "info");
+        E.api.openHistorySession(ds.session || "", ds.project || "").then(function (r) {
+          if (!current() || !r) return;
+          if (!r.found) E.toast("历史归档中暂未找到该会话（可能尚未同步归档或来自未接入归档的客户端）", "warn");
+        });
+      }
+      return false;
+    }
+    if (act === "rate-delivery") {
+      if (!E.canWrite() || s.apiMode !== "live" || !E.api) return false;
+      const impId = Number(ds.id);
+      if (!impId) return false;
+      const doc = root.document;
+      const noteEl = doc && doc.getElementById("delivery-note-" + impId);
+      const noteText = noteEl ? noteEl.value.trim() : "";
+      E.api.submitDeliveryFeedback(impId, ds.verdict || "", noteText).then(function (res) {
+        if (!current() || !res) return;
+        if (!res.ok) { E.toast("校准保存失败：" + (res.error || "未知错误"), "danger"); return; }
+        if (res.item && typeof E.updateDeliveryRow === "function") E.updateDeliveryRow(res.item);
+        E.toast("已保存你的反馈校准" + (res.confidence_updated ? "，经验置信度已同步更新" : ""));
+      });
+      return false;
+    }
+    if (act === "ai-review-delivery") {
+      if (!E.canWrite() || s.apiMode !== "live" || !E.api) return false;
+      const impId = Number(ds.id);
+      if (!impId) return false;
+      E.toast("正在调用轻量模型复核本次对话片段…", "info");
+      E.api.aiReviewDelivery(impId, ds.force === "1").then(function (res) {
+        if (!current() || !res) return;
+        if (!res.ok) { E.toast("AI 复核未完成：" + (res.error || "未知错误"), "warn"); return; }
+        if (res.item && typeof E.updateDeliveryRow === "function") E.updateDeliveryRow(res.item);
+        E.toast("AI 语义复核完成（仅供参考，可随时点击上方按钮人工校准）");
+      });
+      return false;
+    }
     if (act === "open-cmd") { E.openCmdPalette(); return false; }
     if (act === "reset-demo") { E.state = E.createInitialState(); E.closeDrawer(); E.toast("演示状态已恢复默认"); return true; }
     if (act.indexOf("pm-") === 0 && typeof E.handleProjectManagerAction === "function") {
@@ -1294,6 +1333,7 @@
       }
       else if (t.id === "exp-f-origin") { s.expFilters.origin = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
       else if (t.id === "exp-f-status") { s.expFilters.status = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
+      else if (t.id === "exp-f-sort") { s.expFilters.sort = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
       else if (t.id === "int-f-track") { s.intFilters.track = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
       else if (t.id === "int-f-cat") { s.intFilters.category = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
       else if (t.id === "int-f-q") { s.intFilters.q = t.value; if (s.apiMode === "live" && E.api) E.api.loadInterceptions().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }

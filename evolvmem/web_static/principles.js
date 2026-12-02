@@ -28,19 +28,19 @@
       <div class="diagram-node"><strong>写出完整经验</strong><small>保留最终进入响应或 Hook 上下文的条目</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认曝光</strong><small>按交付回执去重，可按会话核查</small></div></div>
     <h3>经验送出后，怎样判断有没有用</h3>
-    <div class="diagram-flow" role="img" aria-label="确认经验交付、核对同次任务的测试或用户反馈、保存结果和原文依据">
-      <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 调用 experience_feedback_report 显式回报，及零 token 规则推断工具/命令签名（含测试恢复与用户纠偏）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>保存证据与次数</strong><small>记录采用情况、成功或失败、累计使用次数、最近使用时间及依据；证据不足保留未知</small></div></div>
+    <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在经验库与进化工坊汇总展示">
+      <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，支持一键跳转当时历史对话核实</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及独立计量的轻量 AI 语义复核（仅对未知片段给带行号参考结论）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>汇总与溯源</strong><small>展示采用/不适用/成败、反馈说明、累计交付与使用次数，支持按召回与采纳排序定位高价值或噪音经验</small></div></div>
     <h3>可信反馈怎样影响主动推荐</h3>
     <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
-      <div class="diagram-node"><strong>核对结果</strong><small>有归档依据的成功或失败，同一会话最多一票</small></div><span class="diagram-arrow">→</span>
-      <div class="diagram-node"><strong>更新分数</strong><small>置信度为（成功数＋1）÷（成功数＋失败数＋2）。稳定度自最近一次可信交付起每 90 天减半。</small></div><span class="diagram-arrow">→</span>
+      <div class="diagram-node"><strong>核对结果</strong><small>归档证据、Agent 显式回报与本人人工校准计入可信票（同会话最多一票）；AI 语义复核仅供参考，不自动触发休眠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>更新分数</strong><small>置信度为（成功数＋1）÷（成功数＋失败数＋2）。稳定度自最近一次可信交付起每 90 天减半。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>休眠与唤醒</strong><small>至少三个会话有可信结果且稳定度低于 45% 才自动休眠，置顶条目豁免。本人可在经验库搜索休眠经验，唤醒后重新计分。</small></div>
     </div>
     <h3>候选入库的人工审核比例</h3><p>每个用户按新会话、历史回填以及四类经验分成八组。系统把明确的入库建议与你在审阅箱的决定逐条比较。累计可比样本达到 20 条、累计一致率达到 80%、最近 20 条达到 75%，该组可升为部分自动。达到 50 条、90%、85% 后可再升为自动处理。跌破当前档位门槛就退回人工审核。</p>
     <p>部分自动可放行高置信的新经验或合并高度相似的证据，两种自动档都保留约十分之一的人工抽查。进化工坊的「按类别自动晋升与回退」列出各组样本、档位和变更原因。</p>
-    <p>在进化工坊打开「查看曝光与采用记录」，可逐次核对采用情况和效果，点击问题标题可阅读经验库原文。</p>
+    <p>在进化工坊的「经验召回与实际效果排行」和经验库列表中，可按经验汇总查看交付、采用、成功/失败、不适用与未知次数；打开「曝光与采用记录」后，可按单条经验或状态筛选、查看反馈说明、一键跳转到当时历史会话、人工校准或触发 AI 语义复核。</p>
     <h3>常驻手册怎样发布</h3>
     <div class="diagram-flow" role="img" aria-label="按本人项目筛选来源、预览变更、由本人确认发布">
       <div class="diagram-node"><strong>选取来源</strong><small>本项目已生效的个人习惯，以及在不同会话反复验证成功的经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

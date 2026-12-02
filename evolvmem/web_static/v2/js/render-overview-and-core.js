@@ -546,6 +546,12 @@
             <option value="retired" ${effectiveStatus === "retired" ? "selected" : ""}>已退役</option>
             <option value="all" ${effectiveStatus === "all" ? "selected" : ""}>全部状态</option>` : ""}
           </select>
+          <select id="exp-f-sort" aria-label="排序方式">
+            <option value="default" ${(f.sort || "default") === "default" ? "selected" : ""}>默认排序</option>
+            <option value="delivered_desc" ${f.sort === "delivered_desc" ? "selected" : ""}>召回次数最多</option>
+            <option value="used_desc" ${f.sort === "used_desc" ? "selected" : ""}>确认采用最多</option>
+            <option value="noise_desc" ${f.sort === "noise_desc" ? "selected" : ""}>高召回待核实</option>
+          </select>
           <input type="search" id="exp-f-q" aria-label="搜索经验" placeholder="搜索经验问题、方案或准则…" value="${esc(f.q)}" style="flex:1;min-width:190px;max-width:340px" />
           <span class="badge" role="status" aria-live="polite">${s.expLoading ? "正在搜索…" : total + " 条"}</span>
         </div>
@@ -565,12 +571,20 @@
           <div id="split-list-scroll" class="list-scroll">
             ${visible.length === 0 ? `<div style="padding:28px" class="muted">${s.expLoading ? "正在搜索，请稍候。" : "没有符合当前筛选条件的经验。"}</div>` : visible.map(function (x) {
               const stCls = x.status === "active" ? "badge-ok" : x.status === "probation" ? "badge-warn" : "badge-danger";
+              const rs = x.recallStats;
+              const deliv = rs ? Number(rs.delivered_count || 0) : 0;
+              const adopt = rs ? Number(rs.adopted_count || 0) : 0;
+              const succ = rs ? Number(rs.success_count || 0) : 0;
+              const chip = deliv > 0
+                ? `<div class="exp-recall-chip"><span>交付 ${deliv}</span><span>采用 ${adopt}</span>${succ > 0 ? `<span class="ok">有效 ${succ}</span>` : (deliv >= 5 && adopt === 0 ? '<span class="warn">待核实</span>' : '')}</div>`
+                : "";
               return `<button type="button" class="list-entry ${sel && sel.id === x.id ? "active" : ""}" data-act="select-exp" data-id="${esc(x.id)}">
                 <div class="list-entry-meta">
                   <span style="display:flex;gap:5px;align-items:center">${E.catBadge(x.category)}<span class="badge ${stCls}">${esc(E.STATUS_ZH[x.status] || x.status)}</span></span>
                   <span class="mono">${esc(x.updatedAt)}</span>
                 </div>
                 <div class="list-entry-title">${esc(x.problem)}</div>
+                ${chip}
               </button>`;
             }).join("")}
           </div>
@@ -607,12 +621,30 @@
             </div>
             ${sel.misbelief ? `<div class="prose-section"><h3>常见误区对照</h3><p class="prose-body secondary">${esc(sel.misbelief)}</p></div>` : ""}
             <div class="tag-row"><span class="muted" style="font-size:12.6px">适用场景：</span>${E.scopeTags(sel.scope)}</div>
-            ${s.apiMode === "live" ? '<div class="prose-section"><h3>置信度与休眠</h3><p class="secondary" style="margin:0;font-size:13.5px">' +
-              (Number.isFinite(sel.betaA) && Number.isFinite(sel.betaB) && sel.betaA + sel.betaB > 2
+            ${s.apiMode === "live" ? (function () {
+              const rs = sel.recallStats || {};
+              const deliv = Number(rs.delivered_count || 0);
+              const adopt = Number(rs.adopted_count || 0);
+              const succ = Number(rs.success_count || 0);
+              const fail = Number(rs.failure_count || 0);
+              const inapp = Number(rs.inapplicable_count || 0);
+              const notUsed = Number(rs.not_used_count || 0);
+              const unk = Number(rs.unknown_count || 0);
+              const recallLine = deliv > 0
+                ? "累计交付 " + deliv + " 次 · 确认采用 " + adopt + " 次（验证成功 " + succ + " / 失败 " + fail + "）· 不适用 " + inapp + " · 未采用 " + notUsed + " · 未知 " + unk +
+                  (sel.useCount ? " · 已验证使用 " + sel.useCount + " 个会话" : "") +
+                  (sel.lastUsedAt ? " · 最近使用 " + esc(E.formatHistoryTime ? E.formatHistoryTime(sel.lastUsedAt) : String(sel.lastUsedAt).slice(0, 16)) : "")
+                : "尚无已确认的召回交付记录。";
+              const confLine = Number.isFinite(sel.betaA) && Number.isFinite(sel.betaB) && sel.betaA + sel.betaB > 2
                 ? "可信成功 " + (sel.betaA - 1) + " 次，失败 " + (sel.betaB - 1) + " 次。置信度 " + Math.round(100 * sel.betaA / (sel.betaA + sel.betaB)) + "%。稳定度 " + (sel.stability == null ? "待核对" : Math.round(100 * sel.stability) + "%") + "。"
-                : "暂无可计分的效果反馈。") + "</p>" +
-              (sel.status === "dormant" ? '<p class="secondary" style="margin:4px 0 0;font-size:13px">主动推荐已暂停。唤醒后重新累计反馈，历史记录可继续查看。</p>' : "") + "</div>" : ""}
+                : "暂无可计分的效果反馈。";
+              return '<div class="prose-section"><h3>召回与实际效果</h3>' +
+                '<p class="secondary" style="margin:0 0 4px;font-size:13.5px">' + recallLine + '</p>' +
+                '<p class="secondary" style="margin:0;font-size:13.5px">' + confLine + '</p>' +
+                (sel.status === "dormant" ? '<p class="secondary" style="margin:4px 0 0;font-size:13px">主动推荐已暂停。唤醒后重新累计反馈，历史记录可继续查看。</p>' : "") + '</div>';
+            })() : ""}
             <div class="l3-bar">
+              ${s.apiMode === "live" ? `<button type="button" class="btn btn-sm" data-act="open-impressions-l3" data-note-id="${esc(sel.id)}">查看本条召回记录</button>` : ""}
               <button type="button" class="btn btn-sm" data-act="open-exp-meta" data-id="${esc(sel.id)}">查看进化参数与溯源 (L3)</button>
             </div>
           `}

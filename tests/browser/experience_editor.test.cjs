@@ -5,8 +5,8 @@ const note={id:'manual-edit',revision:7,origin:'manual',status:'active',category
  problem:'原问题 <input>',solution:'原解决办法',reusable:'原可复用经验',scope:{project:'Evolvmem'}};
 function harness(){
  const context=vm.createContext({console,setTimeout,clearTimeout,location:{protocol:'http:',hash:''}});
- for(const [,file] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"]+)"/g))
-  if(!file.endsWith('sso-session.js'))vm.runInContext(fs.readFileSync(path.join(assets,file),'utf8'),context);
+ for(const [,rawFile] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"]+)"/g)){const file=rawFile.split('?')[0];
+  if(!file.endsWith('sso-session.js'))vm.runInContext(fs.readFileSync(path.join(assets,file),'utf8'),context);}
  const E=context.EvolvMemV2,fields={};
  for(const id of ['new-exp-cat','new-exp-prob','new-exp-sol','new-exp-reus','new-exp-status','new-exp-submit'])
   fields[id]={value:'',disabled:false,textContent:'',setAttribute(){},focus(){}};

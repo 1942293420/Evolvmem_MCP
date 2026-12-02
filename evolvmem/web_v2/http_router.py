@@ -20,10 +20,12 @@ from evolvmem.web_v2.api_team_access import build_windows_client_zip
 
 from evolvmem.web_v2.api_effects import get_effects, post_gate_control
 from evolvmem.web_v2.api_experiences import (
+    ai_review_delivery,
     get_experience_trace,
     list_delivery_records,
     handle_model_rollback,
     list_experiences,
+    submit_delivery_feedback,
     write_experience,
 )
 from evolvmem.web_v2.api_interceptions_and_inbox import (
@@ -103,6 +105,10 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
         return 200, get_overview(console, policy, session, params)
     if method == 'GET' and rel == '/experience-deliveries':
         return 200, list_delivery_records(console, session, params)
+    if method == 'POST' and rel == '/experience-deliveries/feedback':
+        return 200, submit_delivery_feedback(console, session, params)
+    if method == 'POST' and rel == '/experience-deliveries/ai-review':
+        return 200, ai_review_delivery(console, session, params)
     if method == 'GET' and rel == '/experiences':
         return 200, list_experiences(console, session, params)
 

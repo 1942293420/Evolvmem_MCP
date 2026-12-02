@@ -483,6 +483,40 @@
       }).join("") + '</tbody></table></div></section>';
   }
 
+  function renderEffectivenessBoard(items) {
+    const head = '<section class="panel" aria-label="经验召回与实际效果排行"><div class="panel-head"><h2>经验召回与实际效果排行</h2>' +
+      '<button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看全部交付流水</button></div>';
+    if (!Array.isArray(items)) return head + '<p class="muted">尚未读取经验召回排行数据。</p></section>';
+    if (!items.length) return head + '<p class="muted">当前还没有已确认交付的经验召回记录。</p></section>';
+    const rows = items.map(function (r) {
+      const deliv = Number(r.delivered_count || 0);
+      const adopt = Number(r.adopted_count || 0);
+      const succ = Number(r.success_count || 0);
+      const fail = Number(r.failure_count || 0);
+      const inapp = Number(r.inapplicable_count || 0);
+      const notUsed = Number(r.not_used_count || 0);
+      const unk = Number(r.unknown_count || 0);
+      let sigCls = "", sigTxt = "观察中";
+      if (fail > 0 && fail >= succ) { sigCls = "badge-danger"; sigTxt = "存在失败"; }
+      else if (succ > 0) { sigCls = "badge-ok"; sigTxt = "已验证有效"; }
+      else if (deliv >= 5 && adopt === 0) { sigCls = "badge-warn"; sigTxt = "高召回待核实"; }
+      else if (adopt > 0) { sigCls = "badge-brand"; sigTxt = "已采用待验证"; }
+      return '<tr>' +
+        '<td><button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="' + esc(r.note_id) + '">' + esc(r.problem || r.note_id) + '</button>' +
+        '<br><small class="muted mono">' + esc(r.note_id) + (r.use_count ? ' · 已验证使用 ' + esc(r.use_count) + ' 个会话' : '') + '</small></td>' +
+        '<td>' + esc(r.category || '') + '</td>' +
+        '<td class="mono"><strong>' + esc(deliv) + '</strong></td>' +
+        '<td class="mono">' + esc(adopt) + ' <small class="muted">(成 ' + esc(succ) + ' / 败 ' + esc(fail) + ')</small></td>' +
+        '<td class="mono"><small>不适用 ' + esc(inapp) + ' · 未用 ' + esc(notUsed) + ' · 未知 ' + esc(unk) + '</small></td>' +
+        '<td><span class="badge ' + sigCls + '">' + esc(sigTxt) + '</span></td>' +
+        '<td><button type="button" class="btn btn-sm" data-act="open-impressions-l3" data-note-id="' + esc(r.note_id) + '">核对记录</button></td>' +
+      '</tr>';
+    }).join('');
+    return head + '<p class="secondary" style="margin:0 0 10px;font-size:13px">按每条经验汇总已确认交付次数、采用与成败结果；点击「核对记录」可逐次人工校准、AI 语义复核或跳转当时会话。</p>' +
+      '<div class="table-wrap"><table><thead><tr><th>经验</th><th>分类</th><th>交付</th><th>采用（成/败）</th><th>其他状态</th><th>效果信号</th><th>操作</th></tr></thead><tbody>' +
+      rows + '</tbody></table></div></section>';
+  }
+
   E.views.evolution = function () {
     if (!E.isProduction()) return preview.evolution();
     const s = E.state, tabs = [["metrics", "进化指标与自动晋升"], ["habits", "个人习惯"], ["handbook", "常驻手册"], ["errsig", "报错避坑"]];
@@ -498,8 +532,9 @@
     if (s.evoSubtab === "errsig") return head + '<div class="stage-scroll">' + pitfallLog(s.liveEvolution?.pitfall_events, canOps, isOwn) + '</div>';
     return head + '<div class="stage-scroll">' + categoryGates(s.liveEvolution?.category_gates) +
       E.effectMetrics.render() +
+      renderEffectivenessBoard(s.liveEvolution?.experience_effectiveness) +
       '<div class="grid-2">' +
-        '<section class="panel"><div class="panel-head"><h2>经验采用情况</h2><button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看曝光与采用记录</button></div><p class="secondary" style="font-size:13.5px">每次交付单独记录采用情况和效果，点击经验标题可核对原文。</p></section>' +
+        '<section class="panel"><div class="panel-head"><h2>经验采用情况</h2><button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看曝光与采用记录</button></div><p class="secondary" style="font-size:13.5px">每次交付单独记录采用情况、说明和效果；支持本人一键校准、AI 语义复核及一键回看当时会话。</p></section>' +
         '<section class="panel"><div class="panel-head"><h2>休眠池与置信度</h2>' +
           (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="view-dormant">查看休眠经验</button>' : "") +
           '</div><p class="secondary" style="font-size:13.5px">至少有三个会话可计分且稳定度低于 45% 时，仅暂停主动推荐、绝不删除；置顶经验保留推荐。</p></section>' +

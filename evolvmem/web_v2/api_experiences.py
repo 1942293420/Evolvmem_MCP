@@ -1,9 +1,13 @@
 """Web Console v2 Experience Library (M3) & Model Rollback endpoints."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 import uuid
 
+from psycopg.types.json import Jsonb
+
+from evolvmem.experience_v2 import confidence as conf_mod
 from evolvmem.experience_v2.gate.propose import VALID_KINDS
 from evolvmem.experience_v2.gate.rollback import (
     ModelRollbackService,
@@ -14,6 +18,13 @@ from evolvmem.experience_v2.interception_store import (
     fetch_proposal_gate_chain,
     query_interception_funnel,
 )
+from evolvmem.experience_v2.llm_meter import BudgetDeferred, LlmTransportError
+from evolvmem.experience_v2.outcome_llm_review import (
+    extract_history_messages_excerpt,
+    extract_native_turn_excerpt,
+    review_delivery_with_llm,
+)
+from evolvmem.experience_v2.outcome_worker import RULES_VERSION, _rows as _outcome_archive_rows
 from evolvmem.experience_v2.writer import (
     CATEGORIES,
     ExperienceWriteError,
@@ -32,13 +43,82 @@ from evolvmem.web_v2.common import (
     resolve_actor_and_library,
 )
 
+_MANUAL_VERDICTS: dict[str, tuple[str, str]] = {
+    'helpful': ('used', 'success'),
+    'failed': ('used', 'failure'),
+    'used': ('used', 'unknown'),
+    'not_used': ('not_used', 'unknown'),
+    'inapplicable': ('inapplicable', 'unknown'),
+}
 
-def _format_note_row(row: tuple[Any, ...]) -> dict[str, Any]:
+
+def _empty_recall_stats() -> dict[str, Any]:
+    return {
+        'total_impressions': 0,
+        'delivered_count': 0,
+        'adopted_count': 0,
+        'success_count': 0,
+        'failure_count': 0,
+        'not_used_count': 0,
+        'inapplicable_count': 0,
+        'unknown_count': 0,
+        'last_delivered_at': None,
+    }
+
+
+def _fetch_note_recall_stats(
+    conn,
+    owner_id: str,
+    note_ids: list[str],
+    *,
+    recipient_filter: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    if not note_ids:
+        return {}
+    rec_clause = ' AND recipient_id = %s' if recipient_filter is not None else ''
+    args: list[Any] = [owner_id, note_ids]
+    if recipient_filter is not None:
+        args.append(recipient_filter)
+    rows = conn.execute(
+        f"""
+        SELECT item_uid,
+               COUNT(*)::int AS total_impressions,
+               COUNT(*) FILTER (WHERE delivery_state = 'delivered')::int AS delivered_count,
+               COUNT(*) FILTER (WHERE delivery_state = 'delivered' AND usage_result->>'adoption' = 'used')::int AS adopted_count,
+               COUNT(*) FILTER (WHERE delivery_state = 'delivered' AND usage_result->>'adoption' = 'used' AND usage_result->>'outcome' = 'success')::int AS success_count,
+               COUNT(*) FILTER (WHERE delivery_state = 'delivered' AND usage_result->>'adoption' = 'used' AND usage_result->>'outcome' = 'failure')::int AS failure_count,
+               COUNT(*) FILTER (WHERE delivery_state = 'delivered' AND usage_result->>'adoption' = 'not_used')::int AS not_used_count,
+               COUNT(*) FILTER (WHERE delivery_state = 'delivered' AND usage_result->>'adoption' = 'inapplicable')::int AS inapplicable_count,
+               COUNT(*) FILTER (WHERE delivery_state = 'delivered' AND (usage_result IS NULL OR COALESCE(usage_result->>'adoption', 'unknown') NOT IN ('used', 'not_used', 'inapplicable')))::int AS unknown_count,
+               MAX(delivered_at) FILTER (WHERE delivery_state = 'delivered') AS last_delivered_at
+        FROM retrieval_impressions
+        WHERE owner_id = %s AND item_uid = ANY(%s){rec_clause}
+        GROUP BY item_uid
+        """,
+        args,
+    ).fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        out[str(r[0])] = {
+            'total_impressions': int(r[1] or 0),
+            'delivered_count': int(r[2] or 0),
+            'adopted_count': int(r[3] or 0),
+            'success_count': int(r[4] or 0),
+            'failure_count': int(r[5] or 0),
+            'not_used_count': int(r[6] or 0),
+            'inapplicable_count': int(r[7] or 0),
+            'unknown_count': int(r[8] or 0),
+            'last_delivered_at': iso(r[9]),
+        }
+    return out
+
+
+def _format_note_row(row: tuple[Any, ...], *, recall_stats: dict[str, Any] | None = None) -> dict[str, Any]:
     (
         nid, category, kind, problem, solution, reusable, misbelief,
         scope, evidence, status, origin, src_agent, src_model,
         occ, imp, pinned, rev, valid_from, valid_until,
-        last_used, created_at, updated_at, confidence_a, confidence_b, stability,
+        last_used, use_cnt, created_at, updated_at, confidence_a, confidence_b, stability,
     ) = row
     ev_list = jval(evidence, [])
     return {
@@ -64,8 +144,39 @@ def _format_note_row(row: tuple[Any, ...]) -> dict[str, Any]:
         'valid_from': iso(valid_from),
         'valid_until': iso(valid_until),
         'last_used_at': iso(last_used),
+        'use_count': int(use_cnt or 0),
+        'recall_stats': recall_stats if recall_stats is not None else _empty_recall_stats(),
         'created_at': iso(created_at),
         'updated_at': iso(updated_at),
+    }
+
+
+def _format_delivery_row(row: tuple[Any, ...], *, can_rate: bool = False) -> dict[str, Any]:
+    rid, did, nid, available, problem, channel, client, model, stamp, usage, check, chat, project, hits = row
+    result = usage if isinstance(usage, dict) else {}
+    return {
+        'id': rid,
+        'delivery_id': str(did) if did else None,
+        'note_id': nid,
+        'has_note': bool(available),
+        'problem': problem or '',
+        'channel': channel,
+        'agent_client': client,
+        'model': model,
+        'delivered_at': iso(stamp),
+        'session_id': chat,
+        'project': project,
+        'hits': hits,
+        'check_status': check,
+        'adoption': result.get('adoption', 'unknown'),
+        'outcome': result.get('outcome', 'unknown'),
+        'reason': result.get('reason', 'awaiting_analysis'),
+        'note': str(result.get('note') or ''),
+        'review_model': str(result.get('review_model') or ''),
+        'llm_calls': int(result.get('llm_calls') or 0),
+        'can_rate': bool(can_rate),
+        'archive_id': (result.get('source') or {}).get('archive_id'),
+        'evidence_lines': [p['line'] for p in result.get('evidence', []) if isinstance(p, dict) and type(p.get('line')) is int],
     }
 
 
@@ -128,6 +239,9 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
     category = str(params.get('category') or '').strip()
     kind = str(params.get('kind') or '').strip()
     origin = str(params.get('origin') or '').strip()
+    sort_by = str(params.get('sort') or 'default').strip().lower()
+    if sort_by not in ('default', 'delivered_desc', 'used_desc', 'noise_desc'):
+        sort_by = 'default'
     if not isinstance(params.get('q', ''), str):
         raise V2ApiError('invalid_recall_query', 400)
     query = params.get('q', '').strip()
@@ -157,6 +271,7 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
 
     where_sql = ' AND '.join(clauses)
     role = 'coordinator' if can_ops else 'reader'
+    rec_filter = None if can_ops else str(actor['id'])
     with open_exp_pg(role=role) as (_settings, conn):
         searched = None
         if query:
@@ -167,30 +282,69 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
                 limit=limit, offset=offset)
             columns = ('id category kind problem solution reusable_experience misbelief scope evidence '
                        'status origin source_agent source_model occurrence_count importance pinned revision '
-                       'valid_from valid_until last_used_at created_at updated_at confidence_a confidence_b stability').split()
+                       'valid_from valid_until last_used_at use_count created_at updated_at confidence_a confidence_b stability').split()
+            note_ids = [str(note.get('id')) for note in searched['items'] if note.get('id')]
+            stats_map = _fetch_note_recall_stats(conn, owner_id, note_ids, recipient_filter=rec_filter)
             items = []
             for note in searched['items']:
-                item = _format_note_row(tuple(note.get(k) for k in columns))
+                nid = str(note.get('id') or '')
+                item = _format_note_row(tuple(note.get(k) for k in columns), recall_stats=stats_map.get(nid))
                 item.update({k: note[k] for k in ('match_types', 'cosine', 'keyword_score', 'score')})
                 items.append(item)
             total = searched['total']
         else:
             total_row = conn.execute(f'SELECT COUNT(*) FROM experience_notes WHERE {where_sql}', args).fetchone()
-            rows = conn.execute(
-                f"""
-                SELECT id, category, kind, problem, solution, reusable_experience, misbelief,
-                       scope, evidence, status, origin, source_agent, source_model,
-                       occurrence_count, importance, pinned, revision, valid_from, valid_until,
-                       last_used_at, created_at, updated_at, confidence_a, confidence_b, stability
-                FROM experience_notes
-                WHERE {where_sql}
-                ORDER BY pinned DESC, updated_at DESC, id ASC
-                LIMIT %s OFFSET %s
-                """,
-                [*args, limit, offset],
-            ).fetchall()
+            if sort_by == 'default':
+                rows = conn.execute(
+                    f"""
+                    SELECT id, category, kind, problem, solution, reusable_experience, misbelief,
+                           scope, evidence, status, origin, source_agent, source_model,
+                           occurrence_count, importance, pinned, revision, valid_from, valid_until,
+                           last_used_at, use_count, created_at, updated_at, confidence_a, confidence_b, stability
+                    FROM experience_notes
+                    WHERE {where_sql}
+                    ORDER BY pinned DESC, updated_at DESC, id ASC
+                    LIMIT %s OFFSET %s
+                    """,
+                    [*args, limit, offset],
+                ).fetchall()
+            else:
+                order_sql = {
+                    'delivered_desc': 'COALESCE(s.stat_delivered, 0) DESC, COALESCE(s.stat_adopted, 0) DESC, updated_at DESC, id ASC',
+                    'used_desc': 'COALESCE(s.stat_adopted, 0) DESC, use_count DESC, COALESCE(s.stat_delivered, 0) DESC, updated_at DESC, id ASC',
+                    'noise_desc': 'COALESCE(s.stat_unhelpful, 0) DESC, COALESCE(s.stat_delivered, 0) DESC, COALESCE(s.stat_adopted, 0) ASC, updated_at DESC, id ASC',
+                }[sort_by]
+                rec_sql = ' AND recipient_id = %s' if rec_filter is not None else ''
+                cte_args: list[Any] = [owner_id]
+                if rec_filter is not None:
+                    cte_args.append(rec_filter)
+                rows = conn.execute(
+                    f"""
+                    WITH imp_stats AS (
+                        SELECT item_uid,
+                               COUNT(*) FILTER (WHERE delivery_state = 'delivered')::int AS stat_delivered,
+                               COUNT(*) FILTER (WHERE delivery_state = 'delivered' AND usage_result->>'adoption' = 'used')::int AS stat_adopted,
+                               COUNT(*) FILTER (WHERE delivery_state = 'delivered' AND (usage_result IS NULL OR COALESCE(usage_result->>'adoption', 'unknown') <> 'used'))::int AS stat_unhelpful
+                        FROM retrieval_impressions
+                        WHERE owner_id = %s{rec_sql}
+                        GROUP BY item_uid
+                    )
+                    SELECT id, category, kind, problem, solution, reusable_experience, misbelief,
+                           scope, evidence, status, origin, source_agent, source_model,
+                           occurrence_count, importance, pinned, revision, valid_from, valid_until,
+                           last_used_at, use_count, created_at, updated_at, confidence_a, confidence_b, stability
+                    FROM experience_notes
+                    LEFT JOIN imp_stats s ON s.item_uid = experience_notes.id
+                    WHERE {where_sql}
+                    ORDER BY {order_sql}
+                    LIMIT %s OFFSET %s
+                    """,
+                    [*cte_args, *args, limit, offset],
+                ).fetchall()
             total = int(total_row[0]) if total_row else 0
-            items = [_format_note_row(r) for r in rows]
+            note_ids = [str(r[0]) for r in rows]
+            stats_map = _fetch_note_recall_stats(conn, owner_id, note_ids, recipient_filter=rec_filter)
+            items = [_format_note_row(r, recall_stats=stats_map.get(str(r[0]))) for r in rows]
         status_counts, cat_counts = _note_counts(conn, owner_id, is_owner=can_ops)
         funnel = query_interception_funnel(conn, owner_id=owner_id) if can_ops else None
 
@@ -218,35 +372,314 @@ def list_delivery_records(console: Any, session: Any, params: dict[str, Any]) ->
     if before and (not before.isascii() or not before.isdigit() or len(before) > 19
                    or not 0 < int(before) < 2**63):
         raise V2ApiError('invalid_delivery_cursor', 400)
+    note_id = str(params.get('note_id') or '').strip()
+    if len(note_id) > 128:
+        raise V2ApiError('invalid_note_id', 400)
+    adoption_filter = str(params.get('adoption') or '').strip().lower()
+    if adoption_filter not in ('', 'all', 'used', 'not_used', 'inapplicable', 'unknown'):
+        raise V2ApiError('invalid_delivery_filter', 400)
+    outcome_filter = str(params.get('outcome') or '').strip().lower()
+    if outcome_filter not in ('', 'all', 'success', 'failure', 'unknown'):
+        raise V2ApiError('invalid_delivery_filter', 400)
+
+    where_extra = ['d.id < %s']
+    extra_args: list[Any] = [int(before) if before else 2**63 - 1]
+    if note_id:
+        where_extra.append('d.item_uid = %s')
+        extra_args.append(note_id)
+    if adoption_filter and adoption_filter != 'all':
+        if adoption_filter == 'unknown':
+            where_extra.append("(d.usage_result IS NULL OR COALESCE(d.usage_result->>'adoption', 'unknown') NOT IN ('used', 'not_used', 'inapplicable'))")
+        else:
+            where_extra.append("d.usage_result->>'adoption' = %s")
+            extra_args.append(adoption_filter)
+    if outcome_filter and outcome_filter != 'all':
+        if outcome_filter == 'unknown':
+            where_extra.append("(d.usage_result IS NULL OR COALESCE(d.usage_result->>'outcome', 'unknown') NOT IN ('success', 'failure'))")
+        else:
+            where_extra.append("d.usage_result->>'outcome' = %s")
+            extra_args.append(outcome_filter)
+    where_sql = ' AND '.join(where_extra)
+
     with open_exp_pg(role='reader') as (_, conn):
-        rows = conn.execute("""
+        rows = conn.execute(
+            f"""
             WITH delivered AS (
-                SELECT i.id,i.item_uid,i.channel,i.agent_client,i.model,i.delivered_at,
+                SELECT i.id,i.delivery_id,i.item_uid,i.channel,i.agent_client,i.model,i.delivered_at,
                        i.usage_result,i.outcome_check_status,i.session_id,i.project,
                        count(*) OVER (PARTITION BY i.item_uid,i.channel,i.agent_client,i.model) AS hits
                 FROM retrieval_impressions i
                 WHERE i.recipient_id=%s AND i.owner_id=%s AND i.delivery_state='delivered'
             )
-            SELECT d.id,d.item_uid,n.id IS NOT NULL,n.problem,d.channel,d.agent_client,d.model,
+            SELECT d.id,d.delivery_id,d.item_uid,n.id IS NOT NULL,n.problem,d.channel,d.agent_client,d.model,
                    d.delivered_at,d.usage_result,d.outcome_check_status,d.session_id,d.project,d.hits
             FROM delivered d LEFT JOIN experience_notes n
                 ON n.owner_id=%s AND n.id=d.item_uid AND n.deleted_at IS NULL
                 AND (%s OR n.status='active')
-            WHERE d.id < %s ORDER BY d.id DESC LIMIT %s
-            """, (actor['id'],owner,owner,is_owner,int(before) if before else 2**63-1,limit+1)).fetchall()
-    items = []
-    for rid,nid,available,problem,channel,client,model,stamp,usage,check,chat,project,hits in rows[:limit]:
-        result = usage or {}
-        items.append({
-            'id': rid, 'note_id': nid, 'has_note': available, 'problem': problem or '',
-            'channel': channel, 'agent_client': client, 'model': model, 'delivered_at': iso(stamp),
-            'session_id': chat, 'project': project, 'hits': hits, 'check_status': check,
-            'adoption': result.get('adoption', 'unknown'), 'outcome': result.get('outcome', 'unknown'),
-            'reason': result.get('reason', 'awaiting_analysis'),
-            'archive_id': (result.get('source') or {}).get('archive_id'),
-            'evidence_lines': [p['line'] for p in result.get('evidence', []) if isinstance(p, dict) and type(p.get('line')) is int],
-        })
-    return {'ok': True, 'items': items, 'next_before_id': items[-1]['id'] if len(rows) > limit else None}
+            WHERE {where_sql} ORDER BY d.id DESC LIMIT %s
+            """,
+            (actor['id'], owner, owner, is_owner, *extra_args, limit + 1),
+        ).fetchall()
+    can_rate = bool(is_owner and str(actor['id']) == str(owner))
+    items = [_format_delivery_row(r, can_rate=can_rate) for r in rows[:limit]]
+    return {
+        'ok': True,
+        'items': items,
+        'note_id': note_id or None,
+        'next_before_id': items[-1]['id'] if len(rows) > limit else None,
+    }
+
+
+def submit_delivery_feedback(console: Any, session: Any, body: dict[str, Any]) -> dict[str, Any]:
+    actor, owner_id, _is_owner, _lib, _me = resolve_actor_and_library(
+        console, session, body.get('owner_id'), need_experience=True, require_write=True,
+    )
+    raw_id = body.get('impression_id')
+    if type(raw_id) is not int or not 0 < raw_id < 2**63:
+        raise V2ApiError('invalid_impression_id', 400)
+    verdict = str(body.get('verdict') or '').strip().lower()
+    if verdict not in _MANUAL_VERDICTS:
+        raise V2ApiError('invalid_delivery_verdict', 400)
+    note_text = str(body.get('note') or '').strip()[:400]
+    adoption, outcome = _MANUAL_VERDICTS[verdict]
+
+    with open_exp_pg(role='coordinator') as (settings, conn):
+        with conn.transaction():
+            row = conn.execute(
+                """
+                SELECT i.id, i.delivery_id, i.item_uid, i.usage_result
+                FROM retrieval_impressions i
+                WHERE i.id = %s AND i.owner_id = %s AND i.recipient_id = %s AND i.delivery_state = 'delivered'
+                FOR UPDATE
+                """,
+                (raw_id, owner_id, str(actor['id'])),
+            ).fetchone()
+            if not row:
+                raise V2ApiError('delivery_not_found', 404)
+            imp_id, _did, item_uid, prior = row
+            prior_source = prior.get('source') if isinstance(prior, dict) and isinstance(prior.get('source'), dict) else None
+            usage_result: dict[str, Any] = {
+                'adoption': adoption,
+                'outcome': outcome,
+                'reason': 'owner_manual_feedback',
+                'note': note_text,
+                'evidence': [{'kind': 'owner_manual', 'actor': str(actor['id'])}],
+                'reported_at': datetime.now(timezone.utc).isoformat(),
+                'rules_version': RULES_VERSION,
+                'llm_calls': 0,
+            }
+            if prior_source:
+                usage_result['source'] = prior_source
+            conn.execute(
+                """
+                UPDATE retrieval_impressions
+                SET usage_result = %s,
+                    outcome_check_status = 'manual_verified'
+                WHERE id = %s
+                """,
+                (Jsonb(usage_result), imp_id),
+            )
+        confidence_updated = False
+        try:
+            res = conf_mod.refresh_note(conn, settings.ticket_secret, owner_id, str(item_uid))
+            confidence_updated = 'experience' in (res or {})
+        except ExperienceWriteError:
+            confidence_updated = False
+
+        updated_row = conn.execute(
+            """
+            WITH delivered AS (
+                SELECT i.id,i.delivery_id,i.item_uid,i.channel,i.agent_client,i.model,i.delivered_at,
+                       i.usage_result,i.outcome_check_status,i.session_id,i.project,
+                       count(*) OVER (PARTITION BY i.item_uid,i.channel,i.agent_client,i.model) AS hits
+                FROM retrieval_impressions i
+                WHERE i.recipient_id=%s AND i.owner_id=%s AND i.delivery_state='delivered'
+            )
+            SELECT d.id,d.delivery_id,d.item_uid,n.id IS NOT NULL,n.problem,d.channel,d.agent_client,d.model,
+                   d.delivered_at,d.usage_result,d.outcome_check_status,d.session_id,d.project,d.hits
+            FROM delivered d LEFT JOIN experience_notes n
+                ON n.owner_id=%s AND n.id=d.item_uid AND n.deleted_at IS NULL
+            WHERE d.id = %s
+            """,
+            (str(actor['id']), owner_id, owner_id, imp_id),
+        ).fetchone()
+        note_row = conn.execute(
+            """
+            SELECT confidence_a, confidence_b, stability, use_count, last_used_at, status
+            FROM experience_notes WHERE owner_id = %s AND id = %s
+            """,
+            (owner_id, str(item_uid)),
+        ).fetchone()
+        stats = _fetch_note_recall_stats(conn, owner_id, [str(item_uid)]).get(str(item_uid), _empty_recall_stats())
+
+    return {
+        'ok': True,
+        'item': _format_delivery_row(updated_row, can_rate=True) if updated_row else None,
+        'confidence_updated': confidence_updated,
+        'recall_stats': stats,
+        'note_confidence': (
+            {
+                'confidence_a': note_row[0],
+                'confidence_b': note_row[1],
+                'stability': note_row[2],
+                'use_count': int(note_row[3] or 0),
+                'last_used_at': iso(note_row[4]),
+                'status': note_row[5],
+            }
+            if note_row else None
+        ),
+    }
+
+
+def _load_session_excerpt_for_review(
+    owner_id: str,
+    session_id: str,
+    delivered_at: Any,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str]:
+    """Load bounded dialogue excerpt from native archive first, then em_history messages."""
+    from evolvmem.history_pg.archive_native import ArchiveSource as StoredArchive, open_native_archive
+    from evolvmem.history_pg.candidate_reader import PgHistoryCandidateReader
+    from evolvmem.history_pg.config import load_pg_history_config
+
+    if not session_id:
+        return [], None, 'llm_review_line'
+    try:
+        cfg = load_pg_history_config()
+        dbname = cfg.resolve_user_history_db(owner_id)
+    except Exception:
+        return [], None, 'llm_review_line'
+
+    try:
+        with cfg.connect(dbname, role_kind='reader') as hconn:
+            heads = hconn.execute(
+                """
+                SELECT a.id, h.device_id, u.source_format, h.sha256, a.payload_path, a.payload_sha256,
+                       s.manifest_sha256, s.content_sha256, s.logical_bytes
+                FROM em_runtime.lan_session_heads h
+                JOIN em_runtime.lan_session_uploads u USING (device_id, session_id, sha256)
+                JOIN em_runtime.session_archives a ON a.id = u.archive_id
+                LEFT JOIN em_runtime.session_archive_storage s ON s.archive_id = a.id
+                WHERE h.session_id = %s AND a.state = 'available'
+                  AND NOT EXISTS (SELECT 1 FROM em_runtime.archive_source_exclusions x WHERE x.archive_id = a.id)
+                  AND u.received_bytes = u.total_bytes AND COALESCE(u.attribution_reason, '') != 'subagent_session'
+                ORDER BY a.id DESC LIMIT 1
+                """,
+                (session_id,),
+            ).fetchall()
+        if heads:
+            aid, device, fmt, digest, path, payload_sha, manifest, content, size = heads[0]
+            stored = StoredArchive(aid, path, payload_sha, manifest or '', content or '', size)
+            with open_native_archive(stored, namespace=dbname, cas_root=cfg.cas_root,
+                                     session_id=session_id, expected_native_sha=digest) as stream:
+                rows = list(_outcome_archive_rows(stream, fmt, session_id))
+            excerpt = extract_native_turn_excerpt(rows, fmt, delivered_at)
+            if excerpt:
+                ref = {'archive_id': aid, 'device_id': device, 'sha256': digest, 'format': fmt}
+                return excerpt, ref, 'llm_review_line'
+    except Exception:
+        pass
+
+    try:
+        with PgHistoryCandidateReader(cfg, dbname=dbname, user_id=owner_id) as reader:
+            resolved = reader.resolve_session(session_id)
+            if resolved.get('found') and isinstance(resolved.get('block'), dict):
+                bid = str(resolved['block']['block_id'])
+                page = reader.block_turn_page(bid, limit=80, tail=True)
+                if page.get('ok'):
+                    excerpt = extract_history_messages_excerpt(page.get('messages') or [], delivered_at)
+                    if excerpt:
+                        return excerpt, None, 'history_message'
+    except Exception:
+        pass
+    return [], None, 'llm_review_line'
+
+
+def ai_review_delivery(console: Any, session: Any, body: dict[str, Any]) -> dict[str, Any]:
+    actor, owner_id, _is_owner, _lib, _me = resolve_actor_and_library(
+        console, session, body.get('owner_id'), need_experience=True, require_write=True,
+    )
+    raw_id = body.get('impression_id')
+    if type(raw_id) is not int or not 0 < raw_id < 2**63:
+        raise V2ApiError('invalid_impression_id', 400)
+    force = bool(body.get('force', False))
+
+    with open_exp_pg(role='coordinator') as (_settings, conn):
+        row = conn.execute(
+            """
+            SELECT i.id, i.item_uid, i.session_id, i.delivered_at, i.outcome_check_status, i.usage_result,
+                   COALESCE(n.category, ''), COALESCE(n.problem, ''), COALESCE(n.solution, ''), COALESCE(n.reusable_experience, '')
+            FROM retrieval_impressions i
+            LEFT JOIN experience_notes n ON n.owner_id = i.owner_id AND n.id = i.item_uid
+            WHERE i.id = %s AND i.owner_id = %s AND i.recipient_id = %s AND i.delivery_state = 'delivered'
+            """,
+            (raw_id, owner_id, str(actor['id'])),
+        ).fetchone()
+        if not row:
+            raise V2ApiError('delivery_not_found', 404)
+        imp_id, item_uid, chat_id, delivered_at, check_status, _prior, cat, prob, sol, reusable = row
+        if check_status == 'manual_verified' and not force:
+            raise V2ApiError('manual_feedback_exists', 409, '该记录已有人工校准结论，如需重新 AI 复核请确认覆盖。')
+        if not (prob or sol or reusable):
+            raise V2ApiError('experience_not_found', 404)
+
+        excerpt, source_ref, ev_kind = _load_session_excerpt_for_review(owner_id, str(chat_id or ''), delivered_at)
+        if not excerpt:
+            raise V2ApiError('session_archive_unavailable', 404, '未在历史归档中找到该会话的对话片段，暂无法进行 AI 语义复核。')
+
+        try:
+            reviewed = review_delivery_with_llm(
+                conn,
+                owner_id=owner_id,
+                session_id=str(chat_id or ''),
+                experience={
+                    'id': str(item_uid),
+                    'category': str(cat),
+                    'problem': str(prob),
+                    'solution': str(sol),
+                    'reusable_experience': str(reusable),
+                },
+                excerpt=excerpt,
+                source_ref=source_ref,
+                evidence_kind=ev_kind,
+                rules_version=RULES_VERSION,
+                raise_on_unavailable=True,
+            )
+        except BudgetDeferred as exc:
+            raise V2ApiError('outcome_review_budget_deferred', 429, f'复核预算暂满：{exc.scope}') from None
+        except LlmTransportError as exc:
+            raise V2ApiError('outcome_review_llm_unavailable', 503, f'复核模型暂不可用：{exc}') from None
+        if not isinstance(reviewed, dict):
+            raise V2ApiError('outcome_review_failed', 502)
+
+        with conn.transaction():
+            conn.execute(
+                """
+                UPDATE retrieval_impressions
+                SET usage_result = %s,
+                    outcome_check_status = 'checked'
+                WHERE id = %s AND owner_id = %s AND recipient_id = %s AND delivery_state = 'delivered'
+                """,
+                (Jsonb(reviewed), imp_id, owner_id, str(actor['id'])),
+            )
+
+        updated_row = conn.execute(
+            """
+            WITH delivered AS (
+                SELECT i.id,i.delivery_id,i.item_uid,i.channel,i.agent_client,i.model,i.delivered_at,
+                       i.usage_result,i.outcome_check_status,i.session_id,i.project,
+                       count(*) OVER (PARTITION BY i.item_uid,i.channel,i.agent_client,i.model) AS hits
+                FROM retrieval_impressions i
+                WHERE i.recipient_id=%s AND i.owner_id=%s AND i.delivery_state='delivered'
+            )
+            SELECT d.id,d.delivery_id,d.item_uid,n.id IS NOT NULL,n.problem,d.channel,d.agent_client,d.model,
+                   d.delivered_at,d.usage_result,d.outcome_check_status,d.session_id,d.project,d.hits
+            FROM delivered d LEFT JOIN experience_notes n
+                ON n.owner_id=%s AND n.id=d.item_uid AND n.deleted_at IS NULL
+            WHERE d.id = %s
+            """,
+            (str(actor['id']), owner_id, owner_id, imp_id),
+        ).fetchone()
+    return {'ok': True, 'item': _format_delivery_row(updated_row, can_rate=True) if updated_row else None}
 
 
 def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -257,6 +690,7 @@ def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[
     )
     can_ops = can_inspect_owner_ops(actor, is_owner, _lib, inspect=inspect)
     role = 'coordinator' if can_ops else 'reader'
+    rec_filter = None if can_ops else str(actor['id'])
     extra_filter = " AND status = 'active' AND deleted_at IS NULL" if not can_ops else ''
     with open_exp_pg(role=role) as (_settings, conn):
         row = conn.execute(
@@ -264,7 +698,7 @@ def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[
             SELECT id, category, kind, problem, solution, reusable_experience, misbelief,
                    scope, evidence, status, origin, source_agent, source_model,
                    occurrence_count, importance, pinned, revision, valid_from, valid_until,
-                   last_used_at, created_at, updated_at, confidence_a, confidence_b, stability
+                   last_used_at, use_count, created_at, updated_at, confidence_a, confidence_b, stability
             FROM experience_notes
             WHERE owner_id = %s AND id = %s{extra_filter}
             """,
@@ -272,7 +706,8 @@ def get_experience_trace(console: Any, session: Any, note_id: str, params: dict[
         ).fetchone()
         if not row:
             raise V2ApiError('experience_not_found', 404)
-        note = _format_note_row(row)
+        stats_map = _fetch_note_recall_stats(conn, owner_id, [note_id], recipient_filter=rec_filter)
+        note = _format_note_row(row, recall_stats=stats_map.get(note_id))
 
         rel_rows = conn.execute(
             """

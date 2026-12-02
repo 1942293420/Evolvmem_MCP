@@ -31,6 +31,10 @@ VERIFIED_USAGE = """
             usage_result->>'reason' = 'agent_explicit_report'
             AND usage_result @? '$.evidence[*] ? (@.kind == "agent_report")'
         )
+        OR (
+            usage_result->>'reason' = 'owner_manual_feedback'
+            AND usage_result @? '$.evidence[*] ? (@.kind == "owner_manual")'
+        )
     )
     AND usage_result->>'outcome' IN ('success','failure')
 """
@@ -54,6 +58,10 @@ VERIFIED_USE_EVENT = """
         OR (
             usage_result->>'reason' = 'agent_explicit_report'
             AND usage_result @? '$.evidence[*] ? (@.kind == "agent_report")'
+        )
+        OR (
+            usage_result->>'reason' = 'owner_manual_feedback'
+            AND usage_result @? '$.evidence[*] ? (@.kind == "owner_manual")'
         )
     )
 """
@@ -120,7 +128,7 @@ def refresh_library(settings, stop):
                      SELECT 1 FROM retrieval_impressions i WHERE i.owner_id=n.owner_id AND i.item_uid=n.id
                         AND i.delivery_state='delivered'
                         AND (i.usage_result->>'outcome' IN ('success','failure')
-                             OR i.usage_result->>'reason' IN ('agent_explicit_report','rule_signature_referenced','rule_signature_matched_succeeded','rule_signature_matched_failed','user_reported_use'))))
+                             OR i.usage_result->>'reason' IN ('agent_explicit_report','owner_manual_feedback','rule_signature_referenced','rule_signature_matched_succeeded','rule_signature_matched_failed','user_reported_use'))))
                 ORDER BY n.id LIMIT 100
                 """,(cursor,)).fetchall()
         if not page:

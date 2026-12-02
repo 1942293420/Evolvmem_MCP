@@ -9,7 +9,8 @@ function client(fetch, protocol = 'http:') {
   const context = vm.createContext({ console, setTimeout, clearTimeout,
     location: { protocol, hash: '', pathname: '/v2/' }, fetch });
   const html = fs.readFileSync(path.join(assets, 'index.html'), 'utf8');
-  for (const [, file] of html.matchAll(/<script src="([^"]+)"/g)) {
+  for (const [, rawFile] of html.matchAll(/<script src="([^"]+)"/g)) {
+    const file = rawFile.split('?')[0];
     if (file.endsWith('sso-session.js')) continue; // Session transport has its own suite and the full-browser fixture.
     vm.runInContext(fs.readFileSync(path.join(assets, file), 'utf8'), context, { filename: file });
   }

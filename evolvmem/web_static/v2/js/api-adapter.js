@@ -108,7 +108,11 @@
       evidence: n.evidence || [], evidenceCount: n.evidence_count || (n.evidence ? n.evidence.length : 0),
       occurrenceCount: n.occurrence_count || 1, importance: n.importance || 5,
       pinned: !!n.pinned, betaA: n.confidence_a == null ? null : n.confidence_a, betaB: n.confidence_b == null ? null : n.confidence_b,
-      stability: n.stability == null ? null : n.stability, updatedAt: (n.updated_at || "").slice(0, 16)
+      stability: n.stability == null ? null : n.stability,
+      useCount: n.use_count == null ? 0 : Number(n.use_count),
+      lastUsedAt: n.last_used_at || null,
+      recallStats: n.recall_stats && typeof n.recall_stats === "object" ? n.recall_stats : null,
+      updatedAt: (n.updated_at || "").slice(0, 16)
     };
   }
 
@@ -312,7 +316,7 @@
       const oid=s.libraryCtx===s.ownerId ? "" : s.libraryCtx;
       const st=(typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite()) ? f.status : "active";
       const res=await req("GET", "/experiences"+qs({owner_id:oid,category:f.category,
-        origin:f.origin,status:st,q:f.q,limit:60,offset:s.expOffset || 0}), undefined, valid, options);
+        origin:f.origin,status:st,sort:f.sort && f.sort !== "default" ? f.sort : "",q:f.q,limit:60,offset:s.expOffset || 0}), undefined, valid, options);
       if (!valid()) return null;
       s.expLoading=false;
       if (res.status===200 && res.data.ok) {
@@ -1034,11 +1038,122 @@
       return true;
     },
 
-    async fetchDeliveryRecords(beforeId) {
+    async fetchDeliveryRecords(opts) {
       const scope=requestContext();
       if (E.state.apiMode !== "live") return null;
-      const res=await req("GET", "/experience-deliveries"+qs({owner_id:E.state.libraryCtx, before_id:beforeId || ""}));
+      const cfg = (opts && typeof opts === "object") ? opts : { beforeId: opts || "" };
+      const res=await req("GET", "/experience-deliveries"+qs({
+        owner_id:E.state.libraryCtx,
+        before_id:cfg.beforeId || "",
+        note_id:cfg.noteId || "",
+        adoption:cfg.adoption && cfg.adoption !== "all" ? cfg.adoption : "",
+        outcome:cfg.outcome && cfg.outcome !== "all" ? cfg.outcome : "",
+      }));
       return currentRequest(scope) && res.status===200 && res.data.ok ? res.data : null;
+    },
+
+    async submitDeliveryFeedback(impressionId, verdict, note) {
+      const scope = requestContext();
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const res = await req("POST", "/experience-deliveries/feedback", {
+        owner_id: E.state.libraryCtx,
+        impression_id: Number(impressionId),
+        verdict: String(verdict || ""),
+        note: String(note || "").trim(),
+      });
+      if (!currentRequest(scope)) return null;
+      if (res.status !== 200 || !res.data || !res.data.ok) {
+        return { ok: false, status: res.status, error: (res.data && (res.data.detail || res.data.error)) || String(res.status) };
+      }
+      const item = res.data.item;
+      const nc = res.data.note_confidence;
+      if (item && item.note_id) {
+        const exp = (E.state.experiences || []).find(function (x) { return x.id === item.note_id; });
+        if (exp) {
+          if (nc) {
+            exp.betaA = nc.confidence_a;
+            exp.betaB = nc.confidence_b;
+            exp.stability = nc.stability;
+            exp.useCount = nc.use_count;
+            exp.lastUsedAt = nc.last_used_at;
+            if (nc.status) exp.status = nc.status;
+          }
+          if (res.data.recall_stats) exp.recallStats = res.data.recall_stats;
+        }
+      }
+      if (E.state.route === "evolution") {
+        this.loadEvolutionAndSkills().then(function () { if (currentRequest(scope)) E.renderAll({ keepHead: true }); });
+      } else if (E.state.route === "experiences") {
+        E.renderAll({ onlyDetail: true });
+      }
+      return res.data;
+    },
+
+    async aiReviewDelivery(impressionId, force) {
+      const scope = requestContext();
+      if (E.state.apiMode !== "live") return { ok: false, error: "not_live" };
+      const res = await req("POST", "/experience-deliveries/ai-review", {
+        owner_id: E.state.libraryCtx,
+        impression_id: Number(impressionId),
+        force: !!force,
+      });
+      if (!currentRequest(scope)) return null;
+      if (res.status !== 200 || !res.data || !res.data.ok) {
+        return { ok: false, status: res.status, error: (res.data && (res.data.detail || res.data.error)) || String(res.status) };
+      }
+      if (E.state.route === "evolution") {
+        this.loadEvolutionAndSkills().then(function () { if (currentRequest(scope)) E.renderAll({ keepHead: true }); });
+      }
+      return res.data;
+    },
+
+    async openHistorySession(sessionId, projectHint) {
+      const scope = requestContext();
+      if (E.state.apiMode !== "live" || !sessionId) return { ok: false, found: false };
+      const s = E.state;
+      const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
+      const res = await req("GET", "/history" + qs({ view: "resolve_session", session_id: sessionId, owner_id: oid }));
+      if (!currentRequest(scope)) return null;
+      if (res.status !== 200 || !res.data || !res.data.ok || !res.data.found || !res.data.block) {
+        return { ok: true, found: false };
+      }
+      const blk = res.data.block;
+      s.route = "history";
+      s.histSubtab = "browse";
+      s.histQuery = "";
+      s.histDateFrom = "";
+      s.histDateTo = "";
+      s.histGrouping = "project";
+      if (blk.project) {
+        s.histScope = "projects";
+        s.selectedProjectKey = blk.project;
+      } else if (projectHint) {
+        s.histScope = "projects";
+        s.selectedProjectKey = projectHint;
+      } else {
+        s.histScope = "unassigned";
+      }
+      s.selectedBlockId = blk.block_id;
+      if (typeof root.location !== "undefined") root.location.hash = "#history";
+      E.renderAll();
+      await this.loadHistory();
+      if (!currentRequest(scope)) return null;
+      if (!s.historyBlocks.some(function (b) { return b.id === blk.block_id; })) {
+        s.historyBlocks = [{
+          id: blk.block_id,
+          project: blk.project || null,
+          workspacePath: "",
+          title: blk.title || blk.block_id,
+          sourceRef: "pg:" + blk.block_id,
+          ...historyMetadata(blk),
+          bm25: 0, trgm: 0, vector: 0, rrf: 1, hasAttachment: false, attachmentBytes: 0, transcript: [],
+        }].concat(s.historyBlocks || []);
+      }
+      s.selectedBlockId = blk.block_id;
+      await this.loadBlockTurns(blk.block_id);
+      if (!currentRequest(scope)) return null;
+      E.renderAll();
+      return { ok: true, found: true, block: blk };
     },
 
     async fetchExpTrace(noteId) {

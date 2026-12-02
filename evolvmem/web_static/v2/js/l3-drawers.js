@@ -51,6 +51,15 @@
     verification_failed:'对应的验证执行失败', targeted_test_passed:'对应的测试已通过', failed_then_passed:'同一项测试先失败、后通过',
     command_recovered:'同一校验命令先失败、后恢复', command_exit_zero_without_baseline:'命令执行成功，缺少此前失败的对照',
     exit_zero_without_test_result:'命令执行成功，缺少测试通过的证据', mixed_verification_results:'多项检查结果不一致',
+    rule_signature_matched_succeeded:'命令或规则特征命中且执行成功',
+    rule_signature_matched_failed:'命令或规则特征命中但执行失败',
+    rule_signature_referenced:'工具调用引用了该经验的特征',
+    agent_explicit_report:'智能体主动回报',
+    owner_manual_feedback:'本人人工校准',
+    llm_semantic_review:'AI 语义复核（基于会话片段，供参考）',
+    reported:'已收到显式反馈',
+    manual_verified:'已由本人人工校准',
+    legacy_skipped:'历史交付记录已跳过自动核对',
     user_declined:'用户明确表示未采用', user_reported_success:'用户确认采用后问题已解决',
     user_reported_failure:'用户反馈采用后问题仍在', user_reported_use:'用户确认已采用，尚无效果反馈',
     user_corrected_method:'用户纠正了执行的方法', user_reported_inapplicable:'用户反馈该经验不适用',
@@ -58,18 +67,23 @@
     archive_session_mismatch:'归档与会话不一致', archive_hash_mismatch:'归档完整性校验未通过',
     invalid_archive_record:'归档记录格式异常', unsupported_or_incomplete_archive:'归档格式待核对或内容尚不完整'
   };
+  let lastDeliveryCtx = { before: '', noteId: '', adoption: 'all' };
   function label(map, key, fallback) {
     return Object.prototype.hasOwnProperty.call(map,key) ? map[key] : fallback;
   }
-  function deliveryPageButton(text, before) {
-    return '<button type="button" class="btn btn-sm" data-act="open-impressions-l3" data-before="'+esc(before || '')+'">'+text+'</button>';
+  function deliveryPageButton(text, opts) {
+    const o = typeof opts === 'string' ? { before: opts, noteId: lastDeliveryCtx.noteId, adoption: lastDeliveryCtx.adoption } : (opts || {});
+    return '<button type="button" class="btn btn-sm' + (o.active ? ' btn-primary' : '') + '" data-act="open-impressions-l3" data-before="' +
+      esc(o.before || '') + '" data-note-id="' + esc(o.noteId || '') + '" data-adoption="' + esc(o.adoption || 'all') + '">' + text + '</button>';
   }
-  function renderDelivery(r, before) {
+  function renderDelivery(r, ctx) {
+    const c = ctx || lastDeliveryCtx;
     const title=r.problem || (r.has_note ? '查看经验原文' : '经验原文暂不可用');
     const action=r.has_note
-      ? '<button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="'+esc(r.note_id)+'" data-before="'+esc(before)+'">'+esc(title)+'</button>'
+      ? '<button type="button" class="usage-note-link" data-act="open-delivery-note" data-id="'+esc(r.note_id)+'" data-before="'+esc(c.before || '')+'" data-note-id="'+esc(c.noteId || '')+'" data-adoption="'+esc(c.adoption || 'all')+'">'+esc(title)+'</button>'
       : '<strong>'+esc(title)+'</strong>';
-    const adopted=label({used:'已采用',not_used:'未采用'},r.adoption,'采用情况未知');
+    const adopted=label({used:'已采用',not_used:'未采用',inapplicable:'本场景不适用'},r.adoption,'采用情况未知');
+    const adoptCls=r.adoption==='used' ? 'usage-used' : (r.adoption==='not_used' || r.adoption==='inapplicable') ? 'usage-muted' : '';
     const result=label({success:'验证成功',failure:'验证失败'},r.outcome,'效果未知');
     const reason=label(usageReasons,r.reason,'暂缺可核对的判断依据');
     const entry=label({'prompt-submit':'提交提示时','session-start':'会话启动时','instant-trigger':'报错即时提醒',mcp:'智能体主动查询'},r.channel,'其他入口');
@@ -77,33 +91,78 @@
     const model=r.model && r.model!=='unknown' ? r.model : '未记录';
     const time=r.delivered_at ? new Date(r.delivered_at) : null;
     const displayTime=time && !Number.isNaN(time.getTime()) ? time.toLocaleString('zh-CN',{hour12:false}) : '时间未记录';
-    const archived=r.archive_id ? '<p>归档 '+esc(r.archive_id)+(r.evidence_lines?.length ? ' · 原文第 '+esc(r.evidence_lines.join('、'))+' 行' : '')+'</p>' : '';
-    const latestCheck=r.check_status && !['checked','awaiting_analysis',r.reason].includes(r.check_status)
-      ? '<p>最近核对：'+esc(label(usageReasons,r.check_status,'暂未完成核对'))+'。此处保留上次结果。</p>' : '';
-    return '<article class="usage-row"><div class="usage-meta">'+esc(displayTime)+' · '+esc(entry)+'</div>'+action+
-      '<div class="usage-status"><span class="usage-tag '+(r.adoption==='used'?'usage-used':'')+'">'+adopted+'</span>'+
-      '<span class="usage-tag '+(r.outcome==='failure'?'usage-failed':r.outcome==='success'?'usage-used':'')+'">'+result+'</span></div>'+
-      '<p class="usage-reason">'+esc(reason)+'</p>'+latestCheck+
+    const archived=r.archive_id ? '<p>归档 '+esc(r.archive_id)+(r.evidence_lines?.length ? ' · 原文第 '+esc(r.evidence_lines.join('、'))+' 行' : '')+'</p>'
+      : (r.evidence_lines?.length ? '<p>会话消息序号：第 '+esc(r.evidence_lines.join('、'))+' 条</p>' : '');
+    const noteBox = r.note
+      ? '<p class="usage-note"><strong>' + (r.reason === 'llm_semantic_review' ? 'AI 复核结论：' : r.reason === 'owner_manual_feedback' ? '你的校准备注：' : '反馈说明：') + '</strong>' + esc(r.note) +
+        (r.review_model ? ' <small class="muted mono">(' + esc(r.review_model) + ')</small>' : '') + '</p>'
+      : '';
+    const latestCheck=r.check_status && !['checked','awaiting_analysis','reported','manual_verified','legacy_skipped',r.reason].includes(r.check_status)
+      ? '<p class="muted" style="font-size:12.5px">最近核对：'+esc(label(usageReasons,r.check_status,'暂未完成核对'))+'。此处保留上次结果。</p>' : '';
+    const sourceBadge = r.reason === 'owner_manual_feedback'
+      ? '<span class="usage-tag usage-manual">人工校准</span>'
+      : r.reason === 'llm_semantic_review'
+        ? '<span class="usage-tag usage-ai">AI 语义复核</span>'
+        : r.reason === 'agent_explicit_report'
+          ? '<span class="usage-tag">智能体回报</span>'
+          : '';
+    const jumpBtn = r.session_id
+      ? '<button type="button" class="btn btn-sm" data-act="open-delivery-session" data-session="'+esc(r.session_id)+'" data-project="'+esc(r.project || '')+'">打开当时对话 →</button>'
+      : '';
+    const canRate = !!r.can_rate && E.canWrite();
+    const rateBar = canRate
+      ? '<div class="usage-actions" role="group" aria-label="校准这条召回记录">' +
+          '<button type="button" class="btn btn-sm' + (r.adoption === 'used' && r.outcome === 'success' && r.reason === 'owner_manual_feedback' ? ' btn-ok' : '') + '" data-act="rate-delivery" data-id="' + esc(r.id) + '" data-verdict="helpful">✓ 有帮助</button>' +
+          '<button type="button" class="btn btn-sm' + (r.adoption === 'used' && r.outcome === 'failure' && r.reason === 'owner_manual_feedback' ? ' btn-danger' : '') + '" data-act="rate-delivery" data-id="' + esc(r.id) + '" data-verdict="failed">✕ 用后失败</button>' +
+          '<button type="button" class="btn btn-sm' + (r.adoption === 'not_used' && r.reason === 'owner_manual_feedback' ? ' btn-primary' : '') + '" data-act="rate-delivery" data-id="' + esc(r.id) + '" data-verdict="not_used">没用上</button>' +
+          '<button type="button" class="btn btn-sm' + (r.adoption === 'inapplicable' && r.reason === 'owner_manual_feedback' ? ' btn-primary' : '') + '" data-act="rate-delivery" data-id="' + esc(r.id) + '" data-verdict="inapplicable">不适用</button>' +
+          (r.session_id ? '<button type="button" class="btn btn-sm" data-act="ai-review-delivery" data-id="' + esc(r.id) + '" data-force="' + (r.check_status === 'manual_verified' ? '1' : '0') + '">' + (r.reason === 'llm_semantic_review' ? '重跑 AI 复核' : 'AI 复核对话') + '</button>' : '') +
+          jumpBtn +
+        '</div>' +
+        '<input type="text" id="delivery-note-' + esc(r.id) + '" class="usage-note-input" maxlength="400" placeholder="可选：补充一句原因（如“算利润时直接用上了”），再点上方按钮保存" value="' + esc(r.reason === 'owner_manual_feedback' ? (r.note || '') : '') + '" />'
+      : (jumpBtn ? '<div class="usage-actions">' + jumpBtn + '</div>' : '');
+    return '<article class="usage-row" data-delivery-row="'+esc(r.id)+'"><div class="usage-meta">'+esc(displayTime)+' · '+esc(entry)+'</div>'+action+
+      '<div class="usage-status"><span class="usage-tag '+adoptCls+'">'+adopted+'</span>'+
+      '<span class="usage-tag '+(r.outcome==='failure'?'usage-failed':r.outcome==='success'?'usage-used':'')+'">'+result+'</span>'+sourceBadge+'</div>'+
+      '<p class="usage-reason">'+esc(reason)+'</p>'+noteBox+latestCheck+rateBar+
       '<details class="usage-context"><summary>交付详情</summary><p>客户端：'+esc(client)+' · 模型：'+esc(model)+'</p>'+
       '<p>本组累计交付 '+esc(r.hits)+' 次（同一经验、入口、客户端和模型）</p>'+
       '<p>经验编号：'+esc(r.note_id)+'<br>交付记录：'+esc(r.id)+'<br>会话编号：'+esc(r.session_id || '未记录')+'</p>'+archived+'</details></article>';
   }
-  async function openDeliveryRecords(before) {
-    openD('经验曝光与采用记录','<p role="status">正在读取交付记录…</p>','进化工坊');
+  E.renderDeliveryRow = renderDelivery;
+  E.updateDeliveryRow = function (item) {
+    if (!item || typeof root.document === 'undefined') return;
+    const node = root.document.querySelector('[data-delivery-row="' + String(item.id) + '"]');
+    if (node) node.outerHTML = renderDelivery(item, lastDeliveryCtx);
+  };
+  async function openDeliveryRecords(opts) {
+    const ctx = typeof opts === 'string'
+      ? { before: opts, noteId: '', adoption: 'all' }
+      : { before: (opts && opts.before) || '', noteId: (opts && opts.noteId) || '', adoption: (opts && opts.adoption) || 'all' };
+    lastDeliveryCtx = ctx;
+    const title = ctx.noteId ? '单条经验召回与采用记录' : '经验曝光与采用记录';
+    openD(title, '<p role="status">正在读取交付记录…</p>', '进化工坊');
     const token=drawerToken();
     let page;
-    try { page=await E.api.fetchDeliveryRecords(before); } catch (_) { page=null; }
+    try { page=await E.api.fetchDeliveryRecords({ beforeId: ctx.before, noteId: ctx.noteId, adoption: ctx.adoption }); } catch (_) { page=null; }
     if (!page || !Array.isArray(page.items)) {
-      writeDrawer(token,'<p>采用记录读取失败。</p>'+deliveryPageButton('重新读取',before));
+      writeDrawer(token,'<p>采用记录读取失败。</p>'+deliveryPageButton('重新读取', ctx));
       return;
     }
-    const rows=page.items.map(r=>renderDelivery(r,before)).join('');
-    const nav=(before ? deliveryPageButton('返回最新记录','') : '')+
-      (page.next_before_id ? deliveryPageButton('查看更早记录',page.next_before_id) : '');
-    writeDrawer(token,(rows || '<p>当前知识库中暂无交付给你的经验记录。</p>')+'<div class="usage-nav">'+nav+'</div>');
+    const filterTabs = [['all','全部'],['used','已采用'],['inapplicable','不适用'],['not_used','未采用'],['unknown','未知']];
+    const filterBar = '<div class="usage-filter-bar" role="group" aria-label="按采用状态筛选">' +
+      filterTabs.map(([k, lbl]) => deliveryPageButton(lbl, { before: '', noteId: ctx.noteId, adoption: k, active: ctx.adoption === k })).join('') +
+      (ctx.noteId ? deliveryPageButton('查看全库全部记录', { before: '', noteId: '', adoption: 'all' }) : '') +
+      '</div>' +
+      (ctx.noteId ? '<div class="banner" style="margin-bottom:10px"><span>当前仅筛选经验 <code class="mono">' + esc(ctx.noteId) + '</code> 的召回交付记录。</span></div>' : '');
+    const rows=page.items.map(r=>renderDelivery(r, ctx)).join('');
+    const nav=(ctx.before ? deliveryPageButton('返回最新记录', { before: '', noteId: ctx.noteId, adoption: ctx.adoption }) : '')+
+      (page.next_before_id ? deliveryPageButton('查看更早记录', { before: page.next_before_id, noteId: ctx.noteId, adoption: ctx.adoption }) : '');
+    writeDrawer(token, filterBar + (rows || '<p class="muted">当前筛选条件下暂无交付记录。</p>') + '<div class="usage-nav">' + nav + '</div>');
   }
-  async function openDeliveryOriginal(id,before) {
-    const back=deliveryPageButton('返回采用记录',before);
+  async function openDeliveryOriginal(id, opts) {
+    const ctx = typeof opts === 'string' ? { before: opts, noteId: lastDeliveryCtx.noteId, adoption: lastDeliveryCtx.adoption } : (opts || lastDeliveryCtx);
+    const back=deliveryPageButton('返回采用记录', ctx);
     openD('经验原文',back+'<p role="status">正在读取经验库原文…</p>','进化工坊');
     const token=drawerToken();
     let response;
@@ -113,11 +172,17 @@
       writeDrawer(token, back+'<p>原文暂不可读取。请返回记录后重试。</p>');
       return;
     }
+    const rs = n.recall_stats || {};
     const fields=[['问题',n.problem],['解决办法',n.solution],['可复用经验',n.reusable_experience]];
-    writeDrawer(token,back+'<div class="usage-original">'+fields.map(([title,value])=>
+    writeDrawer(token,back+
+      '<div class="usage-actions" style="margin:10px 0">' + deliveryPageButton('只看本条经验的召回记录', { before: '', noteId: id, adoption: 'all' }) + '</div>' +
+      '<div class="usage-original">'+fields.map(([title,value])=>
       '<section><h3>'+title+'</h3><p>'+esc(value || '未填写')+'</p></section>').join('')+
-      '<details class="usage-context"><summary>经验信息</summary><p>经验编号：'+esc(id)+'<br>分类：'+esc(n.category || '未记录')+
-      '<br>当前版本：'+esc(n.revision || '未记录')+'</p></details></div>');
+      '<details class="usage-context"><summary>经验信息与召回统计</summary><p>经验编号：'+esc(id)+'<br>分类：'+esc(n.category || '未记录')+
+      '<br>当前版本：'+esc(n.revision || '未记录')+
+      '<br>累计交付：'+esc(rs.delivered_count || 0)+' 次 · 确认采用：'+esc(rs.adopted_count || 0)+' 次（成功 '+esc(rs.success_count || 0)+' / 失败 '+esc(rs.failure_count || 0)+'）'+
+      '<br>已验证独立使用会话：'+esc(n.use_count || 0)+' 次'+(n.last_used_at ? ' · 最近使用：'+esc(E.formatHistoryTime ? E.formatHistoryTime(n.last_used_at) : n.last_used_at) : '')+
+      '</p></details></div>');
   }
 
   function actualJson(value, missing) {
@@ -195,6 +260,9 @@
     const a = E.isProduction() ? t.note?.confidence_a : x.betaA;
     const b = E.isProduction() ? t.note?.confidence_b : x.betaB;
     const beta = Number.isFinite(a) && Number.isFinite(b) && a >= 1 && b >= 1 ? '('+a+', '+b+')' : '暂无可信反馈数据';
+    const rs = (t.note && t.note.recall_stats) || x.recallStats || null;
+    const useCount = t.note && t.note.use_count != null ? t.note.use_count : (x.useCount != null ? x.useCount : null);
+    const lastUsed = (t.note && t.note.last_used_at) || x.lastUsedAt || null;
     const evs = t.events || x.events || [];
     const rels = t.relations || x.relations || [];
     const imps = t.impressions || [];
@@ -205,12 +273,17 @@
     const rescued = x.origin === "manual_rescue" || evs.some(function (e) {
       return e.event_type === "manual_rescue" || e.action === "manual_rescue" || String(e.proposal_uid || "").indexOf("rescue") >= 0;
     });
+    const recallSummary = rs
+      ? `${rs.delivered_count || 0} 次交付 · ${rs.adopted_count || 0} 次采用（成功 ${rs.success_count || 0} / 失败 ${rs.failure_count || 0} / 不适用 ${rs.inapplicable_count || 0}）`
+      : "暂无召回统计";
     return `
       <div class="kv-grid">
         ${kvCell("经验 ID", esc(x.id), true)}${kvCell("版本号 / 状态", "rev." + x.revision + " · " + esc(x.status), true)}
         ${kvCell("经验分类/类型", esc(x.category + " / " + x.kind), false)}${kvCell("来源渠道 / 模型", esc(x.origin + " · " + x.model), true)}
         ${kvCell("证据支撑次数", x.evidenceCount == null ? "未返回" : x.evidenceCount + " 次", true)}${kvCell("Beta(α, β) 分布", beta, true)}
+        ${kvCell("召回与采用概况", esc(recallSummary), false)}${kvCell("已验证使用会话 / 最近使用", (useCount == null ? "0" : useCount) + " 个会话" + (lastUsed ? " · " + esc(E.formatHistoryTime ? E.formatHistoryTime(lastUsed) : String(lastUsed).slice(0, 16)) : ""), true)}
       </div>
+      ${E.isProduction() ? `<div class="usage-actions" style="margin:8px 0">${deliveryPageButton("查看本条召回与采用记录", { before: "", noteId: x.id, adoption: "all" })}</div>` : ""}
       ${chain.length ? E.reviewGates.renderStages(chain, {rescued}) : `<div class="muted" style="font-size:13px">${t._loading ? "正在读取 PG 完整 L0–L4 门控链与历史事件…" : "手动写入或他人只读视角不展示私有提议门控细节。"}</div>`}
       <div class="prose-section" style="margin-top:10px"><h3>生命周期事件轨迹 (${evs.length})</h3></div>
       ${evs.length ? evs.map(function (ev) {
@@ -315,8 +388,8 @@
       }
       if (act === "open-stage4-l3") return openD("旧经验清洗登记来源", '<p>历史批次登记不等于当前生效数，冷备可恢复性及误删率未核验。</p>' + actualJson(s.livePipeline && s.livePipeline.legacy_cleanups));
       if (act === "open-policy-l3") return openD("已读取的策略配置", actualJson((s.liveControl && s.liveControl.policy) || (s.livePipeline && s.livePipeline.policy)) + '<p>退役文件权限与路径尚未接入核验。</p>');
-      if (act === "open-impressions-l3") return openDeliveryRecords(d.before || '');
-      if (act === "open-delivery-note") return openDeliveryOriginal(d.id, d.before || '');
+      if (act === "open-impressions-l3") return openDeliveryRecords({ before: d.before || '', noteId: d.noteId || '', adoption: d.adoption || 'all' });
+      if (act === "open-delivery-note") return openDeliveryOriginal(d.id, { before: d.before || '', noteId: d.noteId || '', adoption: d.adoption || 'all' });
       if (act === "open-skill") {
         const k = (s.skills || []).find(function (x) { return x.id === d.id; });
         return k ? openD("Skill 目录信息 · " + k.name, `<p>${esc(k.summary || "目录未提供描述")}</p><p>SKILL.md 原文件尚未接入读取；目录摘要不作为源码。</p>`) : unavailable("Skill 目录信息", "没有找到当前目录项。");

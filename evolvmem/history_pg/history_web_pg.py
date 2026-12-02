@@ -17,6 +17,7 @@ _PROJ_SCAT_RE = re.compile(r"^/api/history-candidate/project/([^/]+)/scattered/?
 _BLK_RE = re.compile(r"^/api/history-candidate/block/([^/]+)/?$")
 _BLK_TURNS_RE = re.compile(r"^/api/history-candidate/block/([^/]+)/turns/?$")
 _BLK_CTX_RE = re.compile(r"^/api/history-candidate/block/([^/]+)/context/?$")
+_SESSION_RE = re.compile(r"^/api/history-candidate/session/([^/]+)/?$")
 _COV_RE = re.compile(r"^/api/history-candidate/coverage/([^/]+)/?$")
 _ATT_RE = re.compile(r"^/history/attachment/([0-9a-f]{16,128})/?$")
 
@@ -191,6 +192,10 @@ def dispatch_pg_history_api(
             if m := _BLK_RE.match(clean):
                 res = reader.block_page(m.group(1))
                 return (200 if res.get("ok") else 404), res
+            if m := _SESSION_RE.match(clean):
+                from urllib.parse import unquote
+                res = reader.resolve_session(unquote(m.group(1)))
+                return 200, res
             if m := _COV_RE.match(clean):
                 from urllib.parse import unquote
                 raw_cov = unquote(m.group(1))

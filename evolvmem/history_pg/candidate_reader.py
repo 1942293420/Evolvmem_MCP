@@ -81,6 +81,68 @@ class PgHistoryCandidateReader:
             ).fetchone()
             return row is not None
 
+    def resolve_session(self, session_id: str) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        if not sid or len(sid) > 128:
+            return {"ok": True, "found": False, "session_id": sid}
+        with self._cfg.connect(self._dbname, role_kind="reader") as conn:
+            row = conn.execute(
+                f"""
+                SELECT b.block_id, b.title, b.native_session_id, b.observed_first_at, b.observed_last_at,
+                       b.turn_count, b.message_count, b.adapter
+                FROM em_history.blocks b
+                WHERE {_VISIBLE_BLOCK_SQL}
+                  AND (
+                    b.native_session_id = %s
+                    OR EXISTS (
+                      SELECT 1 FROM em_history.sources s
+                      WHERE s.block_id = b.block_id
+                        AND (s.native_session_id = %s OR s.external_session_id = %s)
+                    )
+                  )
+                ORDER BY b.observed_last_at DESC NULLS LAST, b.block_id DESC
+                LIMIT 1
+                """,
+                (sid, sid, sid),
+            ).fetchone()
+            if not row:
+                return {"ok": True, "found": False, "session_id": sid}
+            bid = str(row[0])
+            projs = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT bp.project FROM em_history.block_projects bp "
+                    "WHERE bp.block_id = %s "
+                    f"AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind = 'project' AND {_TRASH_PROJ_SQL} = bp.project) "
+                    "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tpb WHERE tpb.kind = 'project_block' AND tpb.project = bp.project AND tpb.key = bp.block_id) "
+                    "ORDER BY bp.project",
+                    (bid,),
+                ).fetchall()
+            ]
+            wf_row = conn.execute(
+                "SELECT value FROM em_history.candidate_meta WHERE key = %s LIMIT 1",
+                ("workspace_projection:v1:folder:" + bid,),
+            ).fetchone()
+            ws_key = str(wf_row[0] or "") if wf_row else ""
+        return {
+            "ok": True,
+            "found": True,
+            "session_id": sid,
+            "block": {
+                "block_id": bid,
+                "title": str(row[1] or bid),
+                "native_session_id": str(row[2] or sid),
+                "observed_first_at": row[3],
+                "observed_last_at": row[4],
+                "turn_count": int(row[5] or 0),
+                "message_count": int(row[6] or 0),
+                "adapter": str(row[7] or ""),
+                "project": projs[0] if projs else None,
+                "projects": projs,
+                "workspace_key": ws_key,
+            },
+        }
+
     def visible_block_count(self) -> int:
         with self._cfg.connect(self._dbname, role_kind="reader") as conn:
             row = conn.execute(

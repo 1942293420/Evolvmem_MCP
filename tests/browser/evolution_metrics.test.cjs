@@ -5,7 +5,8 @@ const assets = path.resolve(__dirname, '../../evolvmem/web_static/v2');
 
 function page(fetch) {
   const context = vm.createContext({ location:{protocol:'http:',hash:'#evolution'}, fetch, setTimeout, clearTimeout, console });
-  for (const [, file] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"]+)"/g)) {
+  for (const [, rawFile] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"]+)"/g)) {
+    const file = rawFile.split('?')[0];
     if (!file.endsWith('sso-session.js')) vm.runInContext(fs.readFileSync(path.join(assets,file),'utf8'),context);
   }
   const E = context.EvolvMemV2;

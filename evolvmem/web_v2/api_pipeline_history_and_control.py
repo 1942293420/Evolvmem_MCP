@@ -484,6 +484,11 @@ def handle_history(console: Any, session: Any, method: str, params_or_body: dict
         if not blk or not _HISTORY_BLOCK_ID_RE.fullmatch(blk):
             raise V2ApiError('invalid_block_id', 400)
         path = f'/api/history-candidate/block/{blk}/turns'
+    elif view == 'resolve_session':
+        sid = str(params_or_body.get('session_id') or '').strip()
+        if not sid or len(sid) > 128 or '/' in sid or any(ord(c) < 32 for c in sid):
+            raise V2ApiError('invalid_session_id', 400)
+        path = f'/api/history-candidate/session/{quote(sid, safe="")}'
     else:
         raise V2ApiError('invalid_history_view', 400)
 
@@ -571,6 +576,52 @@ def get_evolution_and_skills(console: Any, session: Any, params: dict[str, Any])
                 (owner_id,),
             ).fetchall()
         ]
+        eff_sql = """
+            SELECT n.id, n.category, n.kind, n.problem, n.status, n.use_count, n.last_used_at,
+                   n.confidence_a, n.confidence_b, n.stability,
+                   COUNT(i.id)::int AS total_impressions,
+                   COUNT(i.id) FILTER (WHERE i.delivery_state = 'delivered')::int AS delivered_count,
+                   COUNT(i.id) FILTER (WHERE i.delivery_state = 'delivered' AND i.usage_result->>'adoption' = 'used')::int AS adopted_count,
+                   COUNT(i.id) FILTER (WHERE i.delivery_state = 'delivered' AND i.usage_result->>'adoption' = 'used' AND i.usage_result->>'outcome' = 'success')::int AS success_count,
+                   COUNT(i.id) FILTER (WHERE i.delivery_state = 'delivered' AND i.usage_result->>'adoption' = 'used' AND i.usage_result->>'outcome' = 'failure')::int AS failure_count,
+                   COUNT(i.id) FILTER (WHERE i.delivery_state = 'delivered' AND i.usage_result->>'adoption' = 'not_used')::int AS not_used_count,
+                   COUNT(i.id) FILTER (WHERE i.delivery_state = 'delivered' AND i.usage_result->>'adoption' = 'inapplicable')::int AS inapplicable_count,
+                   COUNT(i.id) FILTER (WHERE i.delivery_state = 'delivered' AND (i.usage_result IS NULL OR COALESCE(i.usage_result->>'adoption', 'unknown') NOT IN ('used', 'not_used', 'inapplicable')))::int AS unknown_count,
+                   MAX(i.delivered_at) FILTER (WHERE i.delivery_state = 'delivered') AS last_delivered_at
+            FROM experience_notes n
+            JOIN retrieval_impressions i ON i.owner_id = n.owner_id AND i.item_uid = n.id
+            WHERE n.owner_id = %s AND n.deleted_at IS NULL
+              AND (%s OR (n.status = 'active' AND i.recipient_id = %s))
+            GROUP BY n.id, n.category, n.kind, n.problem, n.status, n.use_count, n.last_used_at,
+                     n.confidence_a, n.confidence_b, n.stability
+            HAVING COUNT(i.id) FILTER (WHERE i.delivery_state = 'delivered') > 0
+            ORDER BY delivered_count DESC, adopted_count DESC, n.updated_at DESC
+            LIMIT 30
+        """
+        experience_effectiveness = [
+            {
+                'note_id': r[0],
+                'category': r[1],
+                'kind': r[2] or 'pitfall',
+                'problem': r[3] or '',
+                'status': r[4] or 'active',
+                'use_count': int(r[5] or 0),
+                'last_used_at': iso(r[6]),
+                'confidence_a': r[7],
+                'confidence_b': r[8],
+                'stability': r[9],
+                'total_impressions': int(r[10] or 0),
+                'delivered_count': int(r[11] or 0),
+                'adopted_count': int(r[12] or 0),
+                'success_count': int(r[13] or 0),
+                'failure_count': int(r[14] or 0),
+                'not_used_count': int(r[15] or 0),
+                'inapplicable_count': int(r[16] or 0),
+                'unknown_count': int(r[17] or 0),
+                'last_delivered_at': iso(r[18]),
+            }
+            for r in conn.execute(eff_sql, (owner_id, can_ops, str(actor['id']))).fetchall()
+        ]
         candidates = [
             {
                 'id': r[0], 'category': r[1], 'kind': r[2], 'problem': r[3],
@@ -613,6 +664,7 @@ def get_evolution_and_skills(console: Any, session: Any, params: dict[str, Any])
         'trials': trials,
         'relations': relations,
         'impressions': impressions,
+        'experience_effectiveness': experience_effectiveness,
         'habit_and_skill_candidates': candidates,
         'personal_habits': habits,
         'handbook_targets': handbook_targets,
