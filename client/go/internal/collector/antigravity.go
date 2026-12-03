@@ -182,7 +182,7 @@ for cid, title, ws_json, parent, depth, app_dir, mod in conn.execute(
         "app_data_dir": str(app_dir or "antigravity"),
         "last_modified_time": str(mod or ""),
     }
-print(json.dumps(rows, ensure_ascii=False))`
+print(json.dumps(rows, ensure_ascii=True))`
 
 func loadAgyDBSummary(clientHome string, cfg *config.Config) map[string]agyDBRow {
 	agyRoot := cfg.ResolveAntigravityRoot()
@@ -210,6 +210,7 @@ func loadAgyDBSummary(clientHome string, cfg *config.Config) map[string]agyDBRow
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, py, "-c", agyDBQueryScript, dbPath)
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
 	platform.HideChildWindow(cmd)
 	out, qerr := cmd.Output()
 	if qerr != nil {
