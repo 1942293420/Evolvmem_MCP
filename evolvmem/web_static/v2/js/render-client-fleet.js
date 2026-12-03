@@ -133,7 +133,7 @@
         </div>
         <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;align-items:center;font-size:13px">
           <span><b>采集源：</b>
-            ${["codex", "dsh", "kimi"].map(c => `<label style="margin-right:8px"><input type="checkbox" class="fleet-col-chk" value="${c}" ${cols.includes(c) ? "checked" : ""}/> ${c}</label>`).join("")}
+            ${["codex", "dsh", "kimi", "antigravity"].map(c => `<label style="margin-right:8px"><input type="checkbox" class="fleet-col-chk" value="${c}" ${cols.includes(c) ? "checked" : ""}/> ${c}</label>`).join("")}
           </span>
           <label>限速(KB/s) <input class="input" type="number" min="0" id="fleet-pol-rate" style="width:80px" value="${esc(feats.upload_rate_limit_kbps || 0)}"/></label>
           <label>时间窗 <input class="input" id="fleet-pol-win-start" placeholder="09:00" style="width:72px" value="${esc(feats.upload_window_start || "")}"/>–<input class="input" id="fleet-pol-win-end" placeholder="23:59" style="width:72px" value="${esc(feats.upload_window_end || "")}"/></label>

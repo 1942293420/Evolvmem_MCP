@@ -170,7 +170,7 @@ class SqliteHistoryReader:
     def _infer_format(adapter: str, upload_fmt: str | None) -> str:
         if upload_fmt:
             return str(upload_fmt)
-        return {'codex': 'codex-jsonl', 'dsh': 'dsh-session-jsonl-v1', 'kimi': 'kimi-wire-jsonl', 'claude': 'claude-jsonl'}.get(adapter, 'messages')
+        return {'codex': 'codex-jsonl', 'dsh': 'dsh-session-jsonl-v1', 'antigravity': 'antigravity-session-jsonl-v1', 'kimi': 'kimi-wire-jsonl', 'claude': 'claude-jsonl'}.get(adapter, 'messages')
 
     def _decrypt_archive_bytes(self, rel_path: str | None) -> bytes | None:
         if not rel_path or self.data_dir is None:

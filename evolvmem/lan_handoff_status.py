@@ -18,7 +18,7 @@ def handoff_status(capture, args):
     expected = args.get('handoff')
     if (not isinstance(expected, dict) or not {'sha256', 'project'} <= set(expected)
             or set(expected) - {'sha256', 'project', 'source_format'}
-            or expected.get('source_format', 'codex-jsonl') not in {'codex-jsonl', 'dsh-session-jsonl-v1'}
+            or expected.get('source_format', 'codex-jsonl') not in {'codex-jsonl', 'dsh-session-jsonl-v1', 'antigravity-session-jsonl-v1'}
             or not isinstance(expected['sha256'], str)
             or not re.fullmatch('[0-9a-f]{64}', expected['sha256'])
             or not isinstance(expected['project'], str)

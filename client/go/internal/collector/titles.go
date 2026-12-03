@@ -51,6 +51,15 @@ func formatSessionTitle(raw string) string {
 }
 
 func SyncSessionTitles(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client) (int, error) {
+	codexSynced, codexErr := syncCodexSessionTitles(ctx, clientHome, cfg, pol, client)
+	agySynced := 0
+	if config.CollectorEnabled(pol, "antigravity") {
+		agySynced, _ = syncAntigravityTitles(ctx, clientHome, cfg, pol, client)
+	}
+	return codexSynced + agySynced, codexErr
+}
+
+func syncCodexSessionTitles(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client) (int, error) {
 	indexPath := filepath.Join(cfg.ResolveCodexRoot(), "session_index.jsonl")
 	fi, err := os.Stat(indexPath)
 	if err != nil {

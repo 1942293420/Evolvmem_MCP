@@ -14,7 +14,7 @@ from evolvmem.experience_v2.pipeline.history_reader import HistorySession
 from evolvmem.lan_sharing import LanError
 
 _CODE_FENCE_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)")
-_EXIT_CODE_RE = re.compile(r"(?:process\s+exited\s+with\s+code\s+|exit[_\s]?code\s*[=:]?\s*)(\d+)", re.IGNORECASE)
+_EXIT_CODE_RE = re.compile(r"(?:(?:process|command)\s+exited\s+with\s+code\s+|exit[_\s]?code\s*[=:]?\s*)(\d+)", re.IGNORECASE)
 _ERROR_SIG_RE = re.compile(
     r"((?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]{0,127}(?:Error|Exception)|ECONNREFUSED|EACCES|ENOENT|TS\d{4}|error\[[A-Z0-9]+\]|Operation not permitted)"
 )
@@ -318,13 +318,80 @@ def _extract_from_kimi(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return norm
 
 
+def _unquote_agy_arg(val: Any) -> str:
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                decoded = json.loads(s)
+                if isinstance(decoded, str):
+                    return decoded
+            except ValueError:
+                pass
+        return val
+    return str(val or "")
+
+
+def _extract_from_antigravity(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from evolvmem.antigravity_transcript import HEADER_TYPE, clean_user_request, workspace_details as agy_details
+    header = next((r for r in rows if isinstance(r, dict) and r.get("type") == HEADER_TYPE), None)
+    worker = bool(header and agy_details([header])["subagent"])
+    norm: list[dict[str, Any]] = []
+    last_call_id = ""
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        rtype = str(row.get("type") or "")
+        if rtype == HEADER_TYPE:
+            continue
+        if rtype == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
+            text = clean_user_request(row.get("content"))
+            if text and not worker:
+                norm.append({"index": idx, "kind": "message", "role": "user", "text": text})
+        elif rtype == "PLANNER_RESPONSE":
+            content = row.get("content")
+            if isinstance(content, str) and content.strip():
+                norm.append({"index": idx, "kind": "message", "role": "assistant", "text": content.strip()})
+            tool_calls = row.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc_idx, tc in enumerate(tool_calls):
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get("name") or "")
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else _json_arg_dict(tc.get("args"))
+                    cid = f"agy-{idx}-{tc_idx}"
+                    last_call_id = cid
+                    cmd = _unquote_agy_arg(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")[:400]
+                    path = _unquote_agy_arg(args.get("Path") or args.get("path") or args.get("file_path") or "")
+                    action = "create" if tname == "write_file" else ("edit" if tname == "edit_file" else "")
+                    norm.append({
+                        "index": idx, "kind": "tool_call", "call_id": cid,
+                        "tool": tname, "command": cmd, "path": path, "action": action,
+                    })
+        elif rtype == "GENERIC":
+            text = str(row.get("content") or "")
+            err = str(row.get("error") or "")
+            combined = f"{text}\n{err}".strip() if err else text
+            rc = _extract_exit_code(combined)
+            if rc is None and err:
+                rc = 1
+            if combined:
+                norm.append({
+                    "index": idx, "kind": "tool_result", "call_id": last_call_id,
+                    "exit_code": rc, "text": combined,
+                })
+            last_call_id = ""
+    return norm
+
+
 def _normalize_events(session: HistorySession) -> list[dict[str, Any]]:
     s = session.summary
     if session.native_records:
         # PgHistoryReader already decoded the native rows for evidence. A second
         # decode retains two complete JSON trees for the same archive.
         extract = {'codex': _extract_from_codex, 'dsh': _extract_from_dsh,
-                   'claude': _extract_from_claude, 'kimi': _extract_from_kimi}.get(s.adapter)
+                   'claude': _extract_from_claude, 'kimi': _extract_from_kimi,
+                   'antigravity': _extract_from_antigravity}.get(s.adapter)
         if extract is not None:
             return extract([r.raw_event for r in session.records if isinstance(r.raw_event,dict)])
     if session.raw_bytes:
@@ -332,7 +399,11 @@ def _normalize_events(session: HistorySession) -> list[dict[str, Any]]:
         if fmt in transcript_formats.SOURCE_FORMATS:
             try:
                 rows, _ = transcript_formats.parse_transcript(session.raw_bytes, s.logical_session_id or s.session_id, format=fmt)
-                return _extract_from_dsh(rows) if fmt == transcript_formats.DSH_FORMAT else _extract_from_codex(rows)
+                if fmt == transcript_formats.DSH_FORMAT:
+                    return _extract_from_dsh(rows)
+                if fmt == transcript_formats.ANTIGRAVITY_FORMAT:
+                    return _extract_from_antigravity(rows)
+                return _extract_from_codex(rows)
             except LanError:
                 pass
         rows = _parse_json_lines(session.raw_bytes)
@@ -340,6 +411,8 @@ def _normalize_events(session: HistorySession) -> list[dict[str, Any]]:
             return _extract_from_claude(rows)
         if s.adapter == "kimi" or fmt.startswith("kimi"):
             return _extract_from_kimi(rows)
+        if fmt == transcript_formats.ANTIGRAVITY_FORMAT or s.adapter == "antigravity":
+            return _extract_from_antigravity(rows)
         if fmt == transcript_formats.DSH_FORMAT or s.adapter == "dsh":
             return _extract_from_dsh(rows)
         return _extract_from_codex(rows)

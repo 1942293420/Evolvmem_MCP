@@ -17,16 +17,33 @@ const (
 	FormatDSH   = "dsh-session-jsonl-v1"
 )
 
-// DiscoverSessions scans enabled collector directories (codex, dsh, kimi) respecting capture_since_utc.
-func DiscoverSessions(cfg *config.Config, pol *config.ServerPolicy) ([]SourceSession, []string) {
-	var out []SourceSession
-	var errs []string
+// DiscoverSessionsWithHome scans enabled collector directories (codex, dsh, kimi, antigravity) respecting capture_since_utc.
+func DiscoverSessionsWithHome(clientHome string, cfg *config.Config, pol *config.ServerPolicy) ([]SourceSession, []string) {
+	out, errs := DiscoverSessions(cfg, pol)
+	if config.CollectorEnabled(pol, "antigravity") && strings.TrimSpace(clientHome) != "" {
+		since := parseCaptureSince(cfg)
+		items, e := DiscoverAntigravitySessions(clientHome, cfg, since)
+		out = append(out, items...)
+		errs = append(errs, e...)
+	}
+	return out, errs
+}
+
+func parseCaptureSince(cfg *config.Config) time.Time {
 	var since time.Time
 	if s := strings.TrimSpace(cfg.CaptureSinceUTC); s != "" {
 		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 			since = t.UTC()
 		}
 	}
+	return since
+}
+
+// DiscoverSessions scans enabled collector directories (codex, dsh, kimi) respecting capture_since_utc.
+func DiscoverSessions(cfg *config.Config, pol *config.ServerPolicy) ([]SourceSession, []string) {
+	var out []SourceSession
+	var errs []string
+	since := parseCaptureSince(cfg)
 
 	if config.CollectorEnabled(pol, "codex") {
 		root := cfg.ResolveCodexRoot()

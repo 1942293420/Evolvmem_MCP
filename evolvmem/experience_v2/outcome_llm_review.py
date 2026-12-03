@@ -15,7 +15,7 @@ from evolvmem.experience_v2.llm_meter import (
     load_llm_endpoints_from_file,
     metered_llm,
 )
-from evolvmem.transcript_formats import CODEX_FORMAT, DSH_FORMAT
+from evolvmem.transcript_formats import ANTIGRAVITY_FORMAT, CODEX_FORMAT, DSH_FORMAT
 
 _FENCE_RE = re.compile(r'^\s*```(?:json)?\s*|\s*```\s*\Z', re.IGNORECASE)
 _INJECTION_PREFIXES = (
@@ -150,6 +150,29 @@ def _row_to_entry(row: Any, line: int, fmt: str) -> dict[str, Any] | None:
             if type(rc) is int or txt:
                 prefix = f'退出码={rc} ' if type(rc) is int else '工具返回 '
                 return {'line': line, 'at': at, 'role': 'tool', 'text': f'{prefix}{txt}'.strip()}
+    if fmt == ANTIGRAVITY_FORMAT:
+        from evolvmem.antigravity_transcript import HEADER_TYPE, clean_user_request
+        rtype = row.get('type')
+        if rtype == HEADER_TYPE:
+            return None
+        at = _parse_iso(row.get('created_at'))
+        if rtype == 'USER_INPUT' and row.get('source') == 'USER_EXPLICIT':
+            txt = clean_user_request(row.get('content'))
+            if txt and not _is_system_injection(txt):
+                return {'line': line, 'at': at, 'role': 'user', 'text': _clip(txt, 500)}
+        elif rtype == 'PLANNER_RESPONSE':
+            txt = str(row.get('content') or '').strip()
+            if txt:
+                return {'line': line, 'at': at, 'role': 'assistant', 'text': _clip(txt, 600)}
+            tcs = row.get('tool_calls')
+            if isinstance(tcs, list) and tcs:
+                names = [str(tc.get('name') or '') for tc in tcs if isinstance(tc, dict) and tc.get('name')]
+                if names:
+                    return {'line': line, 'at': at, 'role': 'tool', 'text': _clip('调用 ' + ', '.join(names), 240)}
+        elif rtype == 'GENERIC':
+            txt = _clip(str(row.get('content') or row.get('error') or '')[-400:], 240)
+            if txt:
+                return {'line': line, 'at': at, 'role': 'tool', 'text': f'工具返回 {txt}'.strip()}
     return None
 
 

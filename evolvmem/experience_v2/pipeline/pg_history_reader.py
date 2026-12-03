@@ -208,7 +208,7 @@ class PgHistoryReader:
         where_sql = " AND ".join(clauses)
         base_select = (
             "SELECT a.id, a.project, a.adapter, a.external_session_id, a.created_at, a.payload_path, a.cas_blob_sha256, "
-            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' ELSE a.adapter || '-jsonl' END) AS src_fmt, u.session_id AS logical_id, a.payload_sha256, COALESCE(u.total_bytes, st.logical_bytes), u.source_order "
+            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' WHEN a.adapter='antigravity' THEN 'antigravity-session-jsonl-v1' ELSE a.adapter || '-jsonl' END) AS src_fmt, u.session_id AS logical_id, a.payload_sha256, COALESCE(u.total_bytes, st.logical_bytes), u.source_order "
             "FROM em_runtime.session_archives a "
             "LEFT JOIN em_runtime.session_archive_storage st ON st.archive_id=a.id "
             "LEFT JOIN LATERAL ("
@@ -280,7 +280,7 @@ class PgHistoryReader:
             return []
         sql_txt = (
             "SELECT a.id, a.project, a.adapter, a.external_session_id, a.created_at, a.payload_path, a.cas_blob_sha256, "
-            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' ELSE a.adapter || '-jsonl' END) AS src_fmt, "
+            "COALESCE(u.source_format, CASE WHEN a.adapter='dsh' THEN 'dsh-jsonl' WHEN a.adapter='antigravity' THEN 'antigravity-session-jsonl-v1' ELSE a.adapter || '-jsonl' END) AS src_fmt, "
             "u.session_id AS logical_id, a.payload_sha256, COALESCE(u.total_bytes, st.logical_bytes), u.source_order "
             "FROM em_runtime.session_archives a "
             "LEFT JOIN em_runtime.session_archive_storage st ON st.archive_id=a.id "

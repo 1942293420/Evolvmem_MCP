@@ -16,7 +16,7 @@ from evolvmem.history_pg.archive_native import ArchiveSource as StoredArchive, o
 from evolvmem.history_pg.native_projection import OUTCOME, iter_records
 
 from evolvmem.lan_sharing import LanError
-from evolvmem.transcript_formats import CODEX_FORMAT, DSH_FORMAT
+from evolvmem.transcript_formats import ANTIGRAVITY_FORMAT, CODEX_FORMAT, DSH_FORMAT
 from .outcome_rules import Exposure, attribute, extract_experience_signatures
 from .pg_experience_store import open_experience_conn
 
@@ -61,7 +61,7 @@ class ArchiveIssue(ValueError):
 
 
 def _rows(stream, fmt, session):
-    if fmt not in (CODEX_FORMAT, DSH_FORMAT):
+    if fmt not in (CODEX_FORMAT, DSH_FORMAT, ANTIGRAVITY_FORMAT):
         raise ArchiveIssue('unsupported_or_incomplete_archive')
     identified = False
     for _, _, _, row in iter_records(stream, OUTCOME, require_complete=True, keep_blank=True):
@@ -70,6 +70,8 @@ def _rows(stream, fmt, session):
                 identified = (row.get('payload') or {}).get('id') == session
             elif fmt == DSH_FORMAT and row.get('type') == 'session':
                 identified = row.get('id') == session and row.get('isSeeded') is False
+            elif fmt == ANTIGRAVITY_FORMAT and row.get('type') == 'antigravity_session':
+                identified = row.get('id') == session and not row.get('parent_conversation_id') and int(row.get('nesting_depth') or 0) == 0
             if not identified:
                 raise ArchiveIssue('archive_session_mismatch')
         yield row

@@ -23,6 +23,13 @@ def payload_is_subagent(payload) -> bool:
             return dsh_details(rows)['subagent']
         except LanError:
             return True  # Malformed declared DSH is never admitted as ordinary dialogue.
+    if payload.get('source_format') == 'antigravity-session-jsonl-v1':
+        from evolvmem.antigravity_transcript import parse_transcript as parse_agy, workspace_details as agy_details
+        try:
+            rows, _ = parse_agy(payload['transcript'].encode(), payload.get('session_id', ''))
+            return agy_details(rows)['subagent']
+        except LanError:
+            return True  # Malformed declared Antigravity transcript is never admitted as ordinary dialogue.
     for raw in payload['transcript'].split('\n', 6)[:6]:
         try:
             row = json.loads(raw)

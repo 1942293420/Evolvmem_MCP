@@ -10,7 +10,7 @@ import ntpath
 import posixpath
 import re
 
-from evolvmem.transcript_formats import CODEX_FORMAT, DSH_FORMAT
+from evolvmem.transcript_formats import ANTIGRAVITY_FORMAT, CODEX_FORMAT, DSH_FORMAT
 
 # Only literal, scoped verification invocations. Store their hashes, never arguments.
 _RUNNER = re.compile(r'(?:python(?:3)? -m pytest|pytest|go test|cargo test|dotnet test|npm (?:run )?test) ')
@@ -19,7 +19,7 @@ _TARGET = re.compile(r'(?:[/\\]|::|[\w-]+\.(?:py|csproj|rs|[jt]sx?)\b|--test\s+[
 _PASSED = re.compile(r'(?im)^(?:=*\s*)?[1-9]\d* passed(?:[, ]|$)|^ok\s+\S+\s+[\d.]+s|^test result: ok\.\s+[1-9]\d* passed')
 _TERMINALS = {'task_complete':'closed','turn_complete':'closed','session_end':'closed',
               'turn_aborted':'interrupted','task_started':'start'}
-_SHELL = {'exec_command','functions.exec_command','shell','shell_command','bash','Bash','terminal'}
+_SHELL = {'exec_command','functions.exec_command','shell','shell_command','bash','Bash','terminal','run_command'}
 _READONLY_CMDS = re.compile(r'^\s*(?:cat|head|tail|less|more|grep|rg|ls|ll|find|stat|wc|echo|printf|pwd|which|type)\b')
 _SIG_EXCLUDED_RE = re.compile(r"不要|不能|禁止|避免|别(?:再)?(?:用|运行)|示例|反例|例如|假设|(?:do not|don't|never|avoid|example)\b", re.I)
 _CLI_STARTERS = frozenset({'python', 'python3', 'pytest', 'docker', 'systemctl', 'psql', 'pg_dump', 'pg_restore',
@@ -391,9 +391,80 @@ def _closed(exp, siblings, events, close, following):
     return _decision('used',reason='exit_zero_without_test_result',evidence=pointers)
 
 
+def _make_antigravity_parser():
+    from evolvmem.antigravity_transcript import HEADER_TYPE, clean_user_request
+    state = {'last_cid': ''}
+
+    def parse(row, line):
+        rtype = row.get('type')
+        if rtype == HEADER_TYPE:
+            return None
+        ts = str(row.get('created_at') or '')
+        if not ts:
+            return None
+        at = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+        if at.tzinfo is None:
+            return None
+        if rtype == 'USER_INPUT' and row.get('source') == 'USER_EXPLICIT':
+            txt = clean_user_request(row.get('content'))
+            if txt:
+                return [Event(line, at, 'start'), Event(line, at, 'user', text=txt[:1500])]
+            return Event(line, at, 'start')
+        if rtype == 'PLANNER_RESPONSE':
+            tool_calls = row.get('tool_calls')
+            if isinstance(tool_calls, list) and tool_calls:
+                emitted = []
+                for idx, tc in enumerate(tool_calls):
+                    if not isinstance(tc, dict):
+                        continue
+                    tname = str(tc.get('name') or '')
+                    raw_args = tc.get('args')
+                    if isinstance(raw_args, dict):
+                        norm_args = {}
+                        for k, v in raw_args.items():
+                            if isinstance(v, str) and len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                                try:
+                                    dec = json.loads(v)
+                                    norm_args[k] = dec if isinstance(dec, str) else v
+                                    continue
+                                except ValueError:
+                                    pass
+                            norm_args[k] = v
+                        if 'CommandLine' in norm_args and 'command' not in norm_args:
+                            norm_args['command'] = norm_args['CommandLine']
+                        if 'Path' in norm_args and 'path' not in norm_args:
+                            norm_args['path'] = norm_args['Path']
+                    else:
+                        norm_args = raw_args
+                    cid = f'agy-{line}-{idx}'
+                    state['last_cid'] = cid
+                    ev = _call(line, at, tname, cid, norm_args)
+                    if ev is not None:
+                        emitted.append(ev)
+                return emitted if emitted else None
+            if row.get('status') == 'DONE':
+                return Event(line, at, 'closed')
+            return None
+        if rtype == 'GENERIC':
+            cid = state['last_cid']
+            state['last_cid'] = ''
+            out = str(row.get('content') or '')
+            err = str(row.get('error') or '')
+            if cid:
+                m = re.search(r'(?:Command|Process)\s+exited\s+with\s+code\s+(-?\d+)', out, re.I)
+                rc = int(m[1]) if m else (1 if err else None)
+                if rc is not None:
+                    return Event(line, at, 'result', cid=cid, rc=rc, passed=bool(_PASSED.search(out[-3000:])))
+        if rtype == 'ERROR_MESSAGE':
+            return Event(line, at, 'interrupted')
+        return None
+
+    return parse
+
+
 def attribute(rows, fmt, exposures):
     """Attribute within a closed native turn, plus its first genuine follow-up."""
-    parser = {CODEX_FORMAT:_codex, DSH_FORMAT:_dsh}[fmt]
+    parser = {CODEX_FORMAT:_codex, DSH_FORMAT:_dsh, ANTIGRAVITY_FORMAT:_make_antigravity_parser()}[fmt]
     events = []
     cwd = None
     for line,row in enumerate(rows,1):
@@ -404,16 +475,19 @@ def attribute(rows, fmt, exposures):
             cwd=payload.get('cwd') or cwd
         elif fmt == DSH_FORMAT and row.get('type')=='session':
             cwd=row.get('cwd')
+        elif fmt == ANTIGRAVITY_FORMAT and row.get('type')=='antigravity_session':
+            cwd=row.get('cwd') or cwd
         try:
             event=parser(row,line)
         except (ValueError,TypeError,OverflowError,OSError,AttributeError):
             continue
-        if event and event.cwd:
-            paths=ntpath if ntpath.splitdrive(event.cwd)[0] else posixpath
-            if not cwd or paths.normcase(paths.normpath(event.cwd)) != paths.normcase(paths.normpath(cwd)):
-                continue
-        if event:
-            events.append(event)
+        batch = event if isinstance(event, list) else ([event] if event else [])
+        for item in batch:
+            if item.cwd:
+                paths=ntpath if ntpath.splitdrive(item.cwd)[0] else posixpath
+                if not cwd or paths.normcase(paths.normpath(item.cwd)) != paths.normcase(paths.normpath(cwd)):
+                    continue
+            events.append(item)
     boundaries=[(i,e) for i,e in enumerate(events) if e.kind in ('start','closed','interrupted')]
     stamps=[e.at for _,e in boundaries]
     if stamps != sorted(stamps):

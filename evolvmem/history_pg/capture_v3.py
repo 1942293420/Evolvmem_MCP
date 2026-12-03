@@ -20,7 +20,7 @@ from evolvmem.history_pg.archive_native import ArchiveReadError, ArchiveSource, 
 from evolvmem.history_pg.archive_v3 import _fsync_dir, _private_dir, open_version
 from evolvmem.lan_sharing import LanError
 from evolvmem.stream_json import JsonReader, ValueProbe
-from evolvmem.transcript_formats import CODEX_FORMAT, DSH_FORMAT, adapter_name
+from evolvmem.transcript_formats import ANTIGRAVITY_FORMAT, CODEX_FORMAT, DSH_FORMAT, adapter_name
 
 CHUNK = 262144
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -42,7 +42,7 @@ def declaration(args, sid, fmt, total, offset):
     enabled = {s.strip() for s in os.getenv("EVOLVMEM_V3_SESSIONS", "").split(",") if s.strip()}
     if "*" not in enabled and sid not in enabled:
         raise LanError("archive_format_not_enabled")
-    if fmt not in (CODEX_FORMAT, DSH_FORMAT):
+    if fmt not in (CODEX_FORMAT, DSH_FORMAT, ANTIGRAVITY_FORMAT):
         raise LanError("unsupported_source_format")
     digest, size = args.get("base_sha256"), args.get("base_bytes")
     if (not isinstance(digest, str) or type(size) is not int or size < 0 or size >= total
@@ -400,6 +400,13 @@ def validate_registered_native(stream, sid, size, fmt=CODEX_FORMAT):
         capture_dsh.validate(stream, sid)
         stream.seek(0)
         return
+    if fmt == ANTIGRAVITY_FORMAT:
+        try:
+            _validate_antigravity(stream, sid, require_lf=True, allow_bom=True)
+        except LanError:
+            raise LanError("archive_base_unavailable") from None
+        stream.seek(0)
+        return
     seen_meta = False
     for row in _fields(stream, require_lf=True, allow_bom=True):
         if row.get("type") == "session_meta" and not seen_meta:
@@ -433,11 +440,24 @@ def base_path(store, base, record, sid, fmt=CODEX_FORMAT):
         raise LanError("archive_base_unavailable") from None
 
 
-def _fields(stream, *, require_lf, allow_bom=False):
+_ANTIGRAVITY_SELECTOR = {
+    "type": True,
+    "version": True,
+    "id": True,
+    "cwd": True,
+    "workspace_paths": [True],
+    "parent_conversation_id": True,
+    "nesting_depth": True,
+    "app_data_dir": True,
+}
+
+
+def _fields(stream, *, require_lf, allow_bom=False, selector=None):
     # JsonReader validates oversized inline image and tool strings in blocks while
     # retaining only attribution fields. It tracks LF rather than Unicode separators.
-    selector = {"type": True, "payload": {"id": True, "cwd": True, "parent_thread_id": True,
-                                         "source": {"subagent": ValueProbe()}}}
+    if selector is None:
+        selector = {"type": True, "payload": {"id": True, "cwd": True, "parent_thread_id": True,
+                                              "source": {"subagent": ValueProbe()}}}
     text = io.TextIOWrapper(stream, encoding="utf-8-sig" if allow_bom else "utf-8", newline="")
     reader = JsonReader(text)
     def padding(previous_line):
@@ -528,6 +548,28 @@ def prefix_matches(stream, base):
     return digest.hexdigest() == base.digest
 
 
+def _validate_antigravity(stream, sid, *, parent=None, require_lf=True, allow_bom=False):
+    from evolvmem.antigravity_transcript import (
+        validate_event_row,
+        validate_header,
+        workspace_details as agy_workspace_details,
+    )
+    if parent is not None:
+        header = next(_fields(parent, require_lf=False, allow_bom=True, selector=_ANTIGRAVITY_SELECTOR), None)
+        validate_header(header, sid)
+        reason = agy_workspace_details([header])["attribution_reason"]
+        for row in _fields(stream, require_lf=require_lf, allow_bom=allow_bom, selector=_ANTIGRAVITY_SELECTOR):
+            validate_event_row(row)
+        return reason
+    rows = _fields(stream, require_lf=require_lf, allow_bom=allow_bom, selector=_ANTIGRAVITY_SELECTOR)
+    header = next(rows, None)
+    validate_header(header, sid)
+    reason = agy_workspace_details([header])["attribution_reason"]
+    for row in rows:
+        validate_event_row(row)
+    return reason
+
+
 def finish(store, tail, total, sha, sid, base, parent_info, *, fmt=CODEX_FORMAT, full_prefix=None):
     parent = base_path(store, base, parent_info, sid, fmt)
     if fmt == DSH_FORMAT:
@@ -538,6 +580,13 @@ def finish(store, tail, total, sha, sid, base, parent_info, *, fmt=CODEX_FORMAT,
             else:
                 with open_version(parent, base.digest) as prefix:
                     reason = capture_dsh.validate(source, sid, prefix)
+    elif fmt == ANTIGRAVITY_FORMAT:
+        with tail.open(total) as source:
+            if parent is None:
+                reason = _validate_antigravity(source, sid)
+            else:
+                with open_version(parent, base.digest) as prefix:
+                    reason = _validate_antigravity(source, sid, parent=prefix)
     else:
         reason = _attribution(tail, total, sid, parent, parent_info["attribution_reason"] if parent_info else "")
     with tail.open(total) as stream:

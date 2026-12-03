@@ -254,10 +254,35 @@ def dsh_messages(stream, session_id):
     return header, messages()
 
 
+def antigravity_messages(stream, session_id):
+    from evolvmem import antigravity_transcript as agy
+    from evolvmem.lan_sharing import LanError
+    selector = {
+        'type': True, 'version': True, 'id': True, 'cwd': True,
+        'workspace_paths': [True], 'parent_conversation_id': True, 'nesting_depth': True,
+        'app_data_dir': True, 'source': True, 'created_at': True, 'content': True,
+    }
+    rows = iter_records(stream, selector, require_complete=True, keep_blank=True)
+    header = next(rows, (0, 0, 0, None))[3]
+    agy.validate_header(header, session_id)
+
+    def messages():
+        for _, _, _, row in rows:
+            if row is None:
+                continue
+            agy.validate_event_row(row)
+            yield from agy.dialogue_messages((header, row))
+    return header, messages()
+
+
 OUTCOME_PART = {'type': True, 'text': _SUMMARY}
 OUTCOME_MSG = {'role': True, 'toolCallId': True, 'callId': True, 'exitCode': True,
                'content': [OUTCOME_PART], 'source': {'kind': True}}
-OUTCOME = {**_DSH_HEAD, 'timestamp': True, 'payload': {
+OUTCOME = {**_DSH_HEAD, 'timestamp': True,
+           'step_index': True, 'source': True, 'created_at': True, 'content': _SUMMARY,
+           'tool_calls': [{'name': True, 'args': _SUMMARY}], 'error': _SUMMARY,
+           'workspace_paths': [True], 'parent_conversation_id': True, 'nesting_depth': True,
+           'payload': {
     'type': True, 'id': True, 'cwd': True, 'role': True, 'call_id': True, 'name': True,
     'arguments': _SUMMARY, 'input': _SUMMARY, 'message': _SUMMARY, 'content': [OUTCOME_PART],
     'aggregated_output': _SUMMARY, 'output': _SUMMARY, 'exit_code': True},

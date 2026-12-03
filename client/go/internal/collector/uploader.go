@@ -79,7 +79,7 @@ func SyncAll(ctx context.Context, clientHome string, cfg *config.Config, pol *co
 		return summary
 	}
 
-	sessions, discErrs := DiscoverSessions(cfg, pol)
+	sessions, discErrs := DiscoverSessionsWithHome(clientHome, cfg, pol)
 	summary.Discovered = len(sessions)
 	summary.Errors = append(summary.Errors, discErrs...)
 

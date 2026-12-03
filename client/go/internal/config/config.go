@@ -27,6 +27,8 @@ type Config struct {
 	CodexRoot                 string            `json:"codex_root,omitempty"`
 	DSHRoot                   string            `json:"dsh_root,omitempty"`
 	KimiRoot                  string            `json:"kimi_root,omitempty"`
+	AntigravityRoot           string            `json:"antigravity_root,omitempty"`
+	AntigravityConfigRoot     string            `json:"antigravity_config_root,omitempty"`
 	CaptureSinceUTC           string            `json:"capture_since_utc,omitempty"`
 	UploadChunksPerSession    int               `json:"upload_chunks_per_session,omitempty"`
 	UploadRPCTimeoutSeconds   int               `json:"upload_rpc_timeout_seconds,omitempty"`
@@ -166,6 +168,31 @@ func (c *Config) ResolveKimiRoot() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".kimi")
+}
+
+func (c *Config) ResolveAntigravityRoot() string {
+	if s := strings.TrimSpace(c.AntigravityRoot); s != "" {
+		return filepath.Clean(s)
+	}
+	if s := strings.TrimSpace(os.Getenv("ANTIGRAVITY_HOME")); s != "" {
+		return filepath.Clean(s)
+	}
+	if up := strings.TrimSpace(os.Getenv("USERPROFILE")); up != "" {
+		return filepath.Join(up, ".gemini", "antigravity")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".gemini", "antigravity")
+}
+
+func (c *Config) ResolveAntigravityConfigRoot() string {
+	if s := strings.TrimSpace(c.AntigravityConfigRoot); s != "" {
+		return filepath.Clean(s)
+	}
+	if up := strings.TrimSpace(os.Getenv("USERPROFILE")); up != "" {
+		return filepath.Join(up, ".gemini", "config")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".gemini", "config")
 }
 
 // NormalizePath cleans paths consistently for prefix matching without resolving symlinks that might not exist.

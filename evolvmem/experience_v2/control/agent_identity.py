@@ -27,6 +27,10 @@ _CLIENT_ALIASES = {
     'dsh': 'dsh',
     'dsh-cli': 'dsh',
     'cursor': 'cursor',
+    'antigravity': 'antigravity',
+    'antigravity-cli': 'antigravity',
+    'antigravity-ide': 'antigravity',
+    'agy': 'antigravity',
 }
 _SAFE_CLIENT_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 _UNSAFE_MODEL_RE = re.compile(r'[\x00-\x1f\x7f]')
@@ -101,7 +105,7 @@ def normalize_client_slug(raw_name: object, *, default: str = 'unknown') -> str:
     cleaned = raw_name.strip().lower()
     if cleaned in _CLIENT_ALIASES:
         return _CLIENT_ALIASES[cleaned]
-    for prefix, canonical in (('claude', 'claude'), ('codex', 'codex'), ('kimi', 'kimi'), ('dsh', 'dsh')):
+    for prefix, canonical in (('claude', 'claude'), ('codex', 'codex'), ('kimi', 'kimi'), ('dsh', 'dsh'), ('antigravity', 'antigravity')):
         if cleaned.startswith(prefix + '-') or cleaned.startswith(prefix + '_'):
             return canonical
     slug = re.sub(r'[^a-z0-9._-]+', '-', cleaned).strip('-._')[:64]

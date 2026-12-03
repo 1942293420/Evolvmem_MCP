@@ -21,7 +21,7 @@ from evolvmem.history_pg.session_titles import (
     normalize_client_session_title,
     save_client_session_title,
 )
-from evolvmem.transcript_formats import CODEX_FORMAT, adapter_name, source_format, workspace_details
+from evolvmem.transcript_formats import ANTIGRAVITY_FORMAT, CODEX_FORMAT, adapter_name, source_format, workspace_details
 
 _SKIP_PREFIXES = ('# AGENTS.md instructions', '<environment_context>', '<permissions instructions>', '<collaboration_mode>')
 _GENERIC_DIRS = frozenset({'', 'chatgpt', 'documents', 'desktop', 'asus', 'users', 'temp', 'tmp', 'system32'})
@@ -126,6 +126,18 @@ def _extract_stream(
         det.update(cwd=det['workspace_path'], started_at=history.started_at, skipped_subagent=det['thread_kind'] == 'subagent')
         if det['skipped_subagent'] or det['reason'] == 'session_mismatch':
             return [], det
+    elif source_format(fmt) == ANTIGRAVITY_FORMAT:
+        from evolvmem.history_pg.native_projection import antigravity_messages
+        header, dialogue = antigravity_messages(stream, session_id)
+        det = workspace_details([header], fmt)
+        if det.get('subagent') or det.get('native_subagent') or det.get('attribution_reason') == 'subagent_session':
+            return [], {**det, 'skipped_subagent': True}
+        msgs = [
+            {'role': str(m['role']), 'content': str(m['content']), 'recorded_at': str(m.get('recorded_at') or '')}
+            for m in dialogue
+            if m.get('role') in ('user', 'assistant') and str(m.get('content') or '').strip()
+            and not _is_preamble(str(m.get('role')), str(m.get('content')))
+        ]
     else:
         from evolvmem.history_pg.native_projection import dsh_messages
         header, dialogue = dsh_messages(stream, session_id)

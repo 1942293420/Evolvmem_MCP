@@ -41,7 +41,7 @@ type agentStatusSnapshot struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: evolvmem-agent <daemon|hook|status|self-test|sync-now|discover-history|pause|resume|install|migrate-from-ps1|version>")
+		fmt.Fprintln(os.Stderr, "usage: evolvmem-agent <daemon|hook|agy-hook|mcp-proxy|status|self-test|sync-now|discover-history|pause|resume|install|migrate-from-ps1|version>")
 		os.Exit(2)
 	}
 	clientHome := config.ClientHome()
@@ -56,6 +56,22 @@ func main() {
 		out := hooks.Run(os.Args[2], clientHome, ev)
 		raw, _ := json.Marshal(out)
 		fmt.Println(string(raw))
+	case "agy-hook":
+		if len(os.Args) < 3 {
+			os.Exit(2)
+		}
+		ev, _ := hooks.ParseAntigravityEvent(os.Stdin)
+		out := hooks.RunAntigravity(os.Args[2], clientHome, ev)
+		raw, _ := json.Marshal(out)
+		fmt.Println(string(raw))
+	case "mcp-proxy":
+		fs := flag.NewFlagSet("mcp-proxy", flag.ContinueOnError)
+		agentFlag := fs.String("agent", "antigravity", "")
+		_ = fs.Parse(os.Args[2:])
+		if err := mcp.RunStdioProxy(clientHome, *agentFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "mcp-proxy error: %v\n", err)
+			os.Exit(1)
+		}
 	case "pause":
 		_ = os.MkdirAll(clientHome, 0o700)
 		_ = os.WriteFile(collector.PauseFlagPath(clientHome), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
@@ -159,6 +175,9 @@ func runInstall(clientHome string) error {
 	}
 	bootExe := bootstrapExePath(clientHome)
 	if _, err := hooks.RepairCodexConfig(cfg.ResolveCodexRoot(), bootExe); err != nil {
+		return err
+	}
+	if _, err := hooks.RepairAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe); err != nil {
 		return err
 	}
 	return platform.InstallAutostart(clientHome, bootExe)
@@ -332,6 +351,7 @@ func runDaemon(clientHome string) int {
 		}
 	}
 	_, _ = hooks.RepairCodexConfig(cfg.ResolveCodexRoot(), bootExe)
+	_, _ = hooks.RepairAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe)
 
 	client := mcp.NewClient(cfg, pol, tok, time.Duration(cfg.UploadRPCTimeoutSeconds)*time.Second)
 
@@ -389,6 +409,7 @@ func runDaemon(clientHome string) int {
 			}
 			pol = config.LoadServerPolicy(clientHome)
 			_, _ = hooks.RepairCodexConfig(cfg.ResolveCodexRoot(), bootExe)
+	_, _ = hooks.RepairAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe)
 			client = mcp.NewClient(cfg, pol, tok, time.Duration(cfg.UploadRPCTimeoutSeconds)*time.Second)
 			sctx, scancel := context.WithTimeout(context.Background(), 4*time.Minute)
 			sum := collector.SyncAll(sctx, clientHome, cfg, pol, client, true)

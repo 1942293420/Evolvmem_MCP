@@ -12,13 +12,13 @@ import uuid
 from psycopg.rows import dict_row
 
 from evolvmem.history_pg.archive_native import ArchiveReadError, ArchiveSource, open_native_archive
-from evolvmem.history_pg.native_projection import DIALOGUE, OUTCOME, dsh_messages, iter_records
+from evolvmem.history_pg.native_projection import DIALOGUE, OUTCOME, antigravity_messages, dsh_messages, iter_records
 from evolvmem.history_pg.codex_history import CodexThreadHistory
 from evolvmem.history_pg.config import PgHistoryConfig, PgHistoryPool, load_pg_history_config
 from evolvmem.history_pg.live_history_sync import _is_preamble, sync_pending_live_history
 from html import unescape
 import re
-from evolvmem.transcript_formats import CODEX_FORMAT, source_format, workspace_details
+from evolvmem.transcript_formats import ANTIGRAVITY_FORMAT, CODEX_FORMAT, source_format, workspace_details
 
 _TERMINAL_ARCHIVE_ERRORS = frozenset({"subagent_session", "session_mismatch", "invalid_archive_identity"})
 
@@ -66,6 +66,11 @@ def _source_summary(native, session_id, fmt):
                     previous = (*marker, row.get('type'))
                     yield msg
         messages = codex_messages()
+    elif source_format(fmt) == ANTIGRAVITY_FORMAT:
+        header, messages = antigravity_messages(native, session_id)
+        det = workspace_details([header], fmt)
+        if det.get('subagent'):
+            raise ArchiveReadError('subagent_session')
     else:
         header, messages = dsh_messages(native, session_id)
         det = workspace_details([header], fmt)
