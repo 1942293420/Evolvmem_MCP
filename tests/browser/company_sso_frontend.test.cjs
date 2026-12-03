@@ -145,3 +145,69 @@ test('an expired live identity still clears private data after an encoder failur
  await h.E.session.request('POST','/api/console-v2/experiences/write',{action:'update'});
  assert.equal(h.E.session.isReady(),false);assert.equal(h.E.state.experiences.length,0);
 });
+
+test('pending user can submit registration request, retain typing across unchanged polls, and auto-enter when approved',async()=>{
+ const h=harness();let renders=0;h.E.renderAll=()=>{renders++;};
+ const regInit={eligible:true,suggested_user_id:'zhangsan',department:'数智部',request:null};
+ h.queue.push({status:200,body:{...ready('scope-new').body,name:'张三',native_status:'pending',registration:regInit}});
+ await h.E.session.check({resume:false});
+ assert.equal(h.E.session.status,'pending');
+ assert.match(h.E.session.panel(),/提交注册申请/);
+ assert.match(h.E.session.panel(),/value="zhangsan"/);
+
+ h.E.session.syncRegDraft('reg-req-uid','zhang_san');
+ h.E.session.syncRegDraft('reg-req-reason','日常使用记忆库');
+ const beforePoll=renders;
+ h.queue.push({status:200,body:{...ready('scope-new').body,name:'张三',native_status:'pending',registration:regInit}});
+ await h.E.session.check({resume:false});
+ assert.equal(renders,beforePoll,'unchanged pending poll must not rebuild form DOM while typing');
+ assert.equal(h.E.session.regDraft.uid,'zhang_san');
+
+ const regSubmitted={eligible:true,suggested_user_id:'zhangsan',department:'数智部',request:{status:'pending',display_name:'张三',requested_user_id:'zhang_san',reason:'日常使用记忆库',department:'数智部',updated_at:'2026-12-03T09:00:00+00:00'}};
+ h.queue.push({status:200,body:{ok:true,registration:regSubmitted}});
+ const submitted=await h.E.session.submitRegistration();
+ assert.equal(submitted,true);
+ const postCall=h.calls.at(-1);
+ assert.equal(postCall.url,'/auth/registration-request');
+ assert.equal(postCall.opts.method,'POST');
+ assert.equal(postCall.opts.headers['X-CSRF-Token'],'csrf-test');
+ assert.deepEqual(JSON.parse(postCall.opts.body),{requested_user_id:'zhang_san',reason:'日常使用记忆库'});
+ assert.match(h.E.session.panel(),/待管理员审批/);
+ assert.doesNotMatch(h.E.session.panel(),/data-act="auth-submit-reg"/);
+
+ h.queue.push(ready('scope-new'));
+ await h.E.session.check({resume:false});
+ assert.equal(h.E.session.status,'ready');
+ assert.equal(h.E.session.registration,null);
+ assert.equal(h.E.session.regDraft.uid,'');
+});
+
+test('rejected registration request shows review note and allows resubmitting',async()=>{
+ const h=harness();
+ const regRejected={eligible:true,suggested_user_id:'lisi',department:'运营部',request:{status:'rejected',display_name:'李四',requested_user_id:'admin',reason:'申请开通',department:'运营部',review_note:'请使用姓名拼音作为账号 ID'}};
+ h.queue.push({status:200,body:{...ready('scope-rej').body,name:'李四',native_status:'pending',registration:regRejected}});
+ await h.E.session.check({resume:false});
+ const html=h.E.session.panel();
+ assert.match(html,/上次申请未通过：请使用姓名拼音作为账号 ID/);
+ assert.match(html,/提交注册申请/);
+});
+
+test('control view renders pending registration approval cards for admin',async()=>{
+ const h=harness(true);
+ for(const name of ['history-time','history-content','history-project-picker','render-overview-and-core','render-interceptions','render-pipeline-and-history','render-evolution-and-control','app-shell']){
+  vm.runInContext(fs.readFileSync(path.join(root,'js/'+name+'.js'),'utf8'),h.context);
+ }
+ h.queue.push(ready('scope-admin'));await h.E.session.check({resume:false});
+ h.E.session.dataReady=true;
+ h.E.state.ownerId='jiangli';h.E.state.libraryCtx='jiangli';
+ h.E.state.currentUser={id:'jiangli',is_admin:true};
+ h.E.state.availableLibraries=[{id:'jiangli',can_manage_experience:true,can_manage_history:true}];
+ h.E.state.controlUsers=[{id:'jiangli',displayName:'管理员',isAdmin:true,enabled:true,openId:'ou_admin'}];
+ h.E.state.registrationRequests={pending_count:1,items:[{open_id:'ou_new_1',display_name:'王五',requested_user_id:'wangwu',suggested_user_id:'wangwu',department:'研发部',reason:'需要沉淀项目经验',status:'pending',id_conflict:false,updated_at:'2026-12-03T09:10:00+00:00'}]};
+ h.E.state.route='control';
+ const html=h.E.renderMain();
+ assert.match(html,/新成员注册申请/);
+ assert.match(html,/1 条待审批/);
+ assert.match(html,/王五/);
+ assert.match(html,/通过并自动注册/);
+});

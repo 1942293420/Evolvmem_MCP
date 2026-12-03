@@ -467,6 +467,8 @@
         { id: "peer_dev", displayName: "研发协作者", isAdmin: false, enabled: true, activeSessions: 1 },
         { id: "audit_viewer", displayName: "系统观察审计员", isAdmin: false, enabled: true, activeSessions: 0 }
       ],
+      pendingRegCount: 0,
+      registrationRequests: { pending_count: 0, items: [] },
       grants: [
         { viewer: "peer_dev", owner: "owner_main", historyRead: true, experienceRead: true, revision: 2 },
         { viewer: "audit_viewer", owner: "owner_main", historyRead: false, experienceRead: true, revision: 1 }
@@ -537,6 +539,8 @@
     s.changesCursor = 0;
     s.interceptionFunnel = { layers: {}, total_intercepted: 0, rescued_total: 0 };
     s.teamAccess = null;
+    s.pendingRegCount = 0;
+    s.registrationRequests = { pending_count: 0, items: [] };
     s.histAttributionRules = null;
     s.attrSelectedKeys = [];
     s.attrPendingDrop = null;

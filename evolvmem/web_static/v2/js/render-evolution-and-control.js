@@ -522,6 +522,60 @@
         </div>
       </section>
 
+      ${(function () {
+        const regData = (s.registrationRequests && typeof s.registrationRequests === "object") ? s.registrationRequests : { pending_count: 0, items: [] };
+        const regItems = Array.isArray(regData.items) ? regData.items : [];
+        const pendingRegs = regItems.filter(function (r) { return r && r.status === "pending"; });
+        const reviewedRegs = regItems.filter(function (r) { return r && r.status !== "pending"; });
+        if (!pendingRegs.length && !reviewedRegs.length) return "";
+        return `<section class="panel">
+          <div class="panel-head">
+            <h2>新成员注册申请</h2>
+            <span class="badge ${pendingRegs.length ? "badge-warn" : ""}">${pendingRegs.length ? (pendingRegs.length + " 条待审批") : "暂无待审批"}</span>
+          </div>
+          ${pendingRegs.length
+            ? `<div class="reg-approval-list">` + pendingRegs.map(function (r, idx) {
+                const defaultUid = r.id_conflict ? (r.suggested_user_id || "") : (r.requested_user_id || r.suggested_user_id || "");
+                return `<div class="reg-approval-card">
+                  <div class="reg-approval-top">
+                    <div class="reg-approval-who">
+                      <b>${esc(r.display_name || "飞书用户")}</b>
+                      ${r.department ? `<span class="badge">${esc(r.department)}</span>` : ""}
+                      ${r.id_conflict ? `<span class="badge badge-warn">期望 ID ${esc(r.requested_user_id)} 已占用，已建议 ${esc(defaultUid)}</span>` : ""}
+                      <span class="muted mono" style="font-size:12px">${esc((r.updated_at || r.created_at || "").slice(0, 16).replace("T", " "))}</span>
+                    </div>
+                  </div>
+                  ${r.reason ? `<p class="reg-approval-reason">${esc(r.reason)}</p>` : ""}
+                  <div class="reg-approval-controls">
+                    <label class="reg-approval-uid">
+                      <span>账号 ID</span>
+                      <input type="text" id="reg-approve-uid-${idx}" value="${esc(defaultUid)}" placeholder="lowercase id" autocomplete="off" ${canAdminWrite ? "" : "disabled"} />
+                    </label>
+                    <label class="reg-approval-chk"><input type="checkbox" id="reg-approve-exp-${idx}" ${canAdminWrite ? "" : "disabled"} /> 允许读取我的经验库</label>
+                    <label class="reg-approval-chk"><input type="checkbox" id="reg-approve-mcp-${idx}" ${canAdminWrite ? "" : "disabled"} /> 同时签发 LAN MCP 凭据</label>
+                    <div class="reg-approval-btns">
+                      <button type="button" class="btn btn-sm btn-primary" data-act="team-reg-approve" data-oid="${esc(r.open_id)}" data-idx="${idx}" ${canAdminWrite ? "" : "disabled"}>通过并自动注册</button>
+                      <button type="button" class="btn btn-sm btn-danger-ghost" data-act="team-reg-reject" data-oid="${esc(r.open_id)}" data-name="${esc(r.display_name || "")}" ${canAdminWrite ? "" : "disabled"}>拒绝</button>
+                    </div>
+                  </div>
+                </div>`;
+              }).join("") + `</div>`
+            : `<p class="muted" style="margin:0 0 10px">当前没有待审批的注册申请。</p>`}
+          ${reviewedRegs.length
+            ? `<details class="reg-reviewed-details"><summary>最近审批记录（${reviewedRegs.length} 条）</summary><div class="reg-reviewed-list">` +
+              reviewedRegs.slice(0, 12).map(function (r) {
+                const approved = r.status === "approved";
+                return `<div class="reg-reviewed-row">
+                  <span><b>${esc(r.display_name || r.open_id)}</b>${r.department ? ` <span class="muted">(${esc(r.department)})</span>` : ""}</span>
+                  <span class="badge ${approved ? "badge-ok" : "badge-danger"}">${approved ? ("已通过 · " + esc(r.approved_user_id || "")) : "已拒绝"}</span>
+                  ${r.review_note ? `<span class="muted">${esc(r.review_note)}</span>` : ""}
+                  <span class="muted mono">${esc((r.reviewed_at || "").slice(0, 16).replace("T", " "))}</span>
+                </div>`;
+              }).join("") + `</div></details>`
+            : ""}
+        </section>`;
+      })()}
+
       <section class="panel">
         <div class="panel-head">
           <h2>成员账号、独立库与 MCP 凭据</h2>
@@ -1818,6 +1872,68 @@
       }).finally(function () {
         teamBusy = false;
         if (btn && btn.isConnected) syncCleanupModalState();
+      });
+      return false;
+    }
+    if (act === "team-reg-approve") {
+      if (teamBusy || !doc || s.apiMode !== "live" || !E.api) return false;
+      const oid = ds.oid || "";
+      const idx = ds.idx != null ? String(ds.idx) : "";
+      const uid = String(doc.getElementById("reg-approve-uid-" + idx)?.value || "").trim().toLowerCase();
+      if (!/^[a-z][a-z0-9_-]{1,31}$/.test(uid)) {
+        E.toast("账号 ID 需为 2~32 位小写字母/数字/下划线/连字符，且以字母开头", "warn");
+        return false;
+      }
+      const grantExp = !!doc.getElementById("reg-approve-exp-" + idx)?.checked;
+      const issueMcp = !!doc.getElementById("reg-approve-mcp-" + idx)?.checked;
+      teamBusy = true;
+      E.api.postControlTeamAction({
+        action: "approve_registration",
+        open_id: oid,
+        user_id: uid,
+        grant_admin_read: true,
+        grant_experience_read: grantExp,
+        issue_mcp_token: issueMcp
+      }, "已审批通过，已自动创建账号与独立历史库").then(function (data) {
+        if (data && data.ok && data.token && data.token.raw_token && data.user && data.user.id) {
+          sessionMintedTokens.set(data.user.id, data.token);
+          openTeamGuideModal(data.user.id, data.token, data.endpoints, data.db, data.user.principal_id || "");
+        }
+      }).finally(function () { teamBusy = false; });
+      return false;
+    }
+    if (act === "team-reg-reject") {
+      const oid = ds.oid || "";
+      const name = ds.name || "该同事";
+      E.openModal("拒绝注册申请", `<div class="team-modal-form">
+        <p class="secondary" style="margin:0">确认拒绝 <b>${esc(name)}</b> 的注册申请？对方仍可在修改后重新提交。</p>
+        <label class="team-field">
+          <span>拒绝说明（选填，将展示给申请人）</span>
+          <textarea id="reg-reject-note" rows="2" maxlength="300" placeholder="例如：请先在总控台确认部门权限，或更换英文账号 ID"></textarea>
+        </label>
+        <div class="team-modal-foot">
+          <button type="button" class="btn" data-act="close-modal">取消</button>
+          <button type="button" class="btn btn-danger" id="reg-reject-submit-btn" data-act="team-reg-reject-submit" data-oid="${esc(oid)}">确认拒绝</button>
+        </div>
+      </div>`);
+      return false;
+    }
+    if (act === "team-reg-reject-submit") {
+      if (teamBusy || !doc || s.apiMode !== "live" || !E.api) return false;
+      const oid = ds.oid || "";
+      const note = String(doc.getElementById("reg-reject-note")?.value || "").trim();
+      const btn = doc.getElementById("reg-reject-submit-btn");
+      teamBusy = true;
+      if (btn) { btn.disabled = true; btn.textContent = "处理中…"; }
+      E.api.postControlTeamAction({
+        action: "reject_registration",
+        open_id: oid,
+        review_note: note
+      }, "已拒绝该注册申请").then(function (data) {
+        if (data && data.ok) E.closeModal();
+      }).finally(function () {
+        teamBusy = false;
+        if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = "确认拒绝"; }
       });
       return false;
     }

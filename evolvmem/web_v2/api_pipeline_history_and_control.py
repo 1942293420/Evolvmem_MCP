@@ -19,6 +19,11 @@ from evolvmem.web_v2.api_experiences import (
     fetch_session_recall_summaries_for_history,
 )
 from evolvmem.web_v2.api_pitfall_events import latest_events
+from evolvmem.web_v2.api_registration_requests import (
+    approve_registration_request,
+    list_admin_registration_requests,
+    reject_registration_request,
+)
 from evolvmem.web_v2.api_team_access import (
     cleanup_colleague_resources,
     ensure_user_history_db,
@@ -230,6 +235,15 @@ def get_overview(console: Any, policy: Any, session: Any, params: dict[str, Any]
                 reputation = _model_reputation_rollup(conn, owner_id)
                 funnel = query_interception_funnel(conn, owner_id=owner_id)
 
+    pending_reg_count = 0
+    if actor.get('is_admin') and is_owner:
+        pg_store = getattr(console, '_pg_store', None)
+        if pg_store is not None and hasattr(pg_store, 'list_registration_requests'):
+            try:
+                pending_reg_count = len(pg_store.list_registration_requests(console._expected_owner_id, status='pending'))
+            except Exception:
+                pending_reg_count = 0
+
     return {
         'ok': True,
         'current_user': actor,
@@ -253,6 +267,7 @@ def get_overview(console: Any, policy: Any, session: Any, params: dict[str, Any]
             'promoted_groups': promoted_groups if can_ops else None,
             'pending_live': pending_live if can_ops else None,
             'pending_backfill': pending_backfill if can_ops else None,
+            'pending_registration_count': pending_reg_count if (actor.get('is_admin') and is_owner) else 0,
             'intercepted_total': (funnel or {}).get('total_intercepted', 0),
             'rescued_total': (funnel or {}).get('rescued_total', 0),
         },
@@ -873,6 +888,10 @@ def get_control(console: Any, policy: Any, session: Any, params: dict[str, Any])
         with open_exp_pg(role='coordinator') as (_settings, conn):
             reputation = _model_reputation_rollup(conn, owner_id)
 
+    registration_requests: dict[str, Any] = {'pending_count': 0, 'items': []}
+    if actor.get('is_admin') and is_owner:
+        registration_requests = list_admin_registration_requests(console, existing_users=users_data)
+
     return {
         'ok': True,
         'current_user': actor,
@@ -887,6 +906,7 @@ def get_control(console: Any, policy: Any, session: Any, params: dict[str, Any])
         'pending': pending_data,
         'grants': grants_data,
         'team_access': team_access,
+        'registration_requests': registration_requests,
         'model_reputation': reputation,
     }
 
@@ -1019,5 +1039,11 @@ def post_control_action(console: Any, session: Any, body: dict[str, Any]) -> dic
         return {'http_status': 200, **res}
     if action == 'cleanup_colleague':
         res = cleanup_colleague_resources(console, session, actor, owner_id, body)
+        return {'http_status': 200, **res}
+    if action == 'approve_registration':
+        res = approve_registration_request(console, session, actor, owner_id, body)
+        return {'http_status': 200, **res}
+    if action == 'reject_registration':
+        res = reject_registration_request(console, actor, body)
         return {'http_status': 200, **res}
     raise V2ApiError('invalid_control_action', 400)

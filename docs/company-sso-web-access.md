@@ -8,7 +8,12 @@ flowchart LR
     B --> C{当前用户获准进入 EvolvMem?}
     C -->|否| D[拒绝进入并隐藏资料]
     C -->|是| E{现有 EvolvMem 内部账号可用?}
-    E -->|待分配| F[显示内部权限待分配]
+    E -->|待分配| F[展示自助注册申请表单]
+    F --> F2[提交申请并通知管理员]
+    F2 --> F3{管理员一键审批?}
+    F3 -->|通过| F4[自动建号 + 建独立历史库]
+    F4 --> H
+    F3 -->|拒绝| F
     E -->|停用| G[显示内部账号已停用]
     E -->|可用| H[按原角色与知识库授权读取]
     H --> I[回到原页面和筛选]
@@ -28,11 +33,21 @@ sequenceDiagram
     B->>E: 携带共享父会话打开原页面
     E->>C: 通过固定 loopback 核对父会话与进入资格
     E->>N: 匹配原内部账号和启停状态
-    E-->>B: 返回页面，保留原 path/query/hash
-    B->>E: 读取原业务 API
-    E->>C: 通过固定 loopback 逐请求核对父会话与进入资格
-    E->>N: 执行原库、项目和业务权限检查
-    N-->>B: 仅返回已授权资料
+    alt 内部账号待分配 (native_status=pending)
+        E-->>B: 返回 pending 状态与注册申请表单（无业务载荷）
+        B->>E: POST /auth/registration-request (附带 Origin + CSRF)
+        E->>N: 写入 em_control.registration_requests 并异步通知管理员
+        Note over B,E: 待审批期间继续拦截 /api/* 业务接口 (403 account_pending)
+        Note over E,N: 管理员在「权限与底座」点击通过 → 自动建号 + 建独立 PG 历史库 + 授权
+        B->>E: 5 秒状态轮询 /api/auth/me 或 /auth/ops/status
+        E-->>B: native_status=ready → 自动进入工作台
+    else 内部账号可用
+        E-->>B: 返回页面，保留原 path/query/hash
+        B->>E: 读取原业务 API
+        E->>C: 通过固定 loopback 逐请求核对父会话与进入资格
+        E->>N: 执行原库、项目和业务权限检查
+        N-->>B: 仅返回已授权资料
+    end
     B->>E: 退出，附带 CSRF 校验
     E->>C: 撤销中央父会话
     E-->>B: 隐藏资料，保留手动登录入口

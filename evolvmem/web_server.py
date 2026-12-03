@@ -1367,6 +1367,14 @@ def make_handler(service: ContextService):
     auth.session_validator = session_identity_allowed
     auth.session_write_validator = session_write_allowed
     if company_sso:
+        from evolvmem.company_sso import AdmissionError
+        from evolvmem.experience_v2.control.pg_console_store import PgControlUnavailableError
+        from evolvmem.web_v2.api_registration_requests import (
+            read_applicant_registration_state,
+            submit_applicant_registration_request,
+        )
+        from evolvmem.web_v2.common import V2ApiError
+
         def native_account_status(open_id):
             try:
                 current = ensure_control_plane_ready()
@@ -1378,7 +1386,30 @@ def make_handler(service: ContextService):
                 raise
             except Exception:
                 raise SessionStoreError('pg_control_unavailable', message='PG 不可用') from None
+
+        def registration_reader(open_id, name):
+            try:
+                current = ensure_control_plane_ready()
+                if not hasattr(current._pg_store, 'get_registration_request'):
+                    return None
+                return read_applicant_registration_state(current, open_id, name)
+            except (PgControlUnavailableError, SessionStoreError):
+                raise AdmissionError('pg_control_unavailable', 503) from None
+            except (V2ApiError, ConsoleError) as exc:
+                raise AdmissionError(exc.code, exc.status) from None
+
+        def registration_submitter(open_id, name, body):
+            try:
+                current = ensure_control_plane_ready()
+                return submit_applicant_registration_request(current, open_id, name, body)
+            except (PgControlUnavailableError, SessionStoreError):
+                raise AdmissionError('pg_control_unavailable', 503) from None
+            except (V2ApiError, ConsoleError) as exc:
+                raise AdmissionError(exc.code, exc.status) from None
+
         auth.native_status = native_account_status
+        auth.registration_reader = registration_reader
+        auth.registration_submitter = registration_submitter
     try:
         ensure_control_plane_ready()
     except SessionStoreError as exc:

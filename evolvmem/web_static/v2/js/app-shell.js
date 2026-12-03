@@ -164,6 +164,9 @@
           const mgd = (s.histAttributionRules.all_projects || []).filter(function (p) { return p.managed && (p.lifecycle || "active") !== "archived" && (p.lifecycle || "active") !== "ignored"; }).length;
           badge = '<span class="nav-count">' + mgd + "</span>";
         }
+        else if (t.id === "control" && Number(s.pendingRegCount || 0) > 0) {
+          badge = '<span class="nav-count warn">' + Number(s.pendingRegCount) + "</span>";
+        }
       }
       return `<button type="button" class="nav-tab ${activeTab === t.id ? "active" : ""} ${dimmed ? "dimmed" : ""}" data-act="goto-tab" data-route="${t.id}"${activeTab === t.id ? ' aria-current="page"' : ""}>
         ${t.icon}<span>${esc(t.label)}</span>${badge}
@@ -447,6 +450,7 @@
     const current = currentResponse();
     if (act === "auth-logout") { if (E.session) E.session.logout(); return false; }
     if (act === "auth-retry") { if (E.session) E.session.check(); return false; }
+    if (act === "auth-submit-reg") { if (E.session && E.session.submitRegistration) E.session.submitRegistration(); return false; }
     if (act === "close-drawer") { E.closeDrawer(); return false; }
     if (act === "close-modal") { E.closeModal(); return false; }
     if (act === "retry-api") { if (E.api) E.api.bootstrap(); return false; }

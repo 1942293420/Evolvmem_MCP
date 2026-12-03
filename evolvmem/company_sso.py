@@ -103,6 +103,8 @@ class CompanyAuth(WebAuth):
         self.central_browser_origin = public
         self.system_id = hashlib.sha256(self.system_origin.encode()).hexdigest()[:16]
         self.native_status = None
+        self.registration_reader = None
+        self.registration_submitter = None
         self._memory_key = secrets.token_bytes(32)
 
     def _opaque(self, label, value):
@@ -222,12 +224,17 @@ class CompanyAuth(WebAuth):
         return False
 
     def _status(self, handler, identity, native):
-        handler._send_json({'enabled': True, 'central_sso': True, 'authenticated': True,
+        payload = {'enabled': True, 'central_sso': True, 'authenticated': True,
             'name': identity['name'], 'csrf_token': identity['csrf'],
             'user_scope': hashlib.sha256((self.system_origin + ':' + identity['open_id']).encode()).hexdigest(),
             'can_write': native == 'ready' and self.can_write(identity),
             'native_status': native, 'login_url': '/auth/login',
-            'central_console_url': self.central_browser_origin})
+            'central_console_url': self.central_browser_origin}
+        if native == 'pending' and callable(self.registration_reader):
+            registration = self.registration_reader(identity['open_id'], identity['name'])
+            if isinstance(registration, dict):
+                payload['registration'] = registration
+        handler._send_json(payload)
 
     def _logout(self, handler, identity, token, deadline):
         result = self._request('/api/ops/logout', token, deadline, 'POST', identity['_central_csrf'])
@@ -271,7 +278,8 @@ class CompanyAuth(WebAuth):
             path, method = parsed.path, handler.command
             status_path = path in ('/auth/ops/status', '/api/auth/me')
             auth_path = status_path or path in ('/login', '/auth/login', '/auth/feishu/callback')
-            if method in ('HEAD', 'OPTIONS') or (auth_path and method != 'GET') or (path == '/auth/logout' and method != 'POST'):
+            if (method in ('HEAD', 'OPTIONS') or (auth_path and method != 'GET')
+                    or (path in ('/auth/logout', '/auth/registration-request') and method != 'POST')):
                 raise AdmissionError('method_not_allowed', 405)
             if path == '/login':
                 target = _safe_next(parsed.query)
@@ -330,6 +338,21 @@ class CompanyAuth(WebAuth):
                     raise AdmissionError('invalid_csrf', 403)
             if path == '/auth/logout':
                 self._logout(handler, identity, token, deadline)
+                return True
+            if path == '/auth/registration-request':
+                if native == 'ready':
+                    raise AdmissionError('already_registered', 409)
+                if native != 'pending':
+                    raise AdmissionError('account_' + native, 403)
+                if not callable(self.registration_submitter):
+                    raise AdmissionError('registration_unavailable', 503)
+                body, failed = handler._read_body()
+                if failed:
+                    return True
+                if not isinstance(body, dict):
+                    raise AdmissionError('invalid_request', 400)
+                result = self.registration_submitter(identity['open_id'], identity['name'], body)
+                handler._send_json(result if isinstance(result, dict) else {'ok': True})
                 return True
             if path.startswith('/api/') and native != 'ready':
                 raise AdmissionError('account_' + native, 403)

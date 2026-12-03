@@ -8,7 +8,7 @@
   const uiKeys = ['route','theme','libraryCtx','stageFilter','inboxTrack','expSubtab','expFilters','expOffset','selectedExpId','intFilters','histQuery','histDateFrom','histDateTo','histSearchRange','histScope','histDb','histSubtab','selectedProjectKey','selectedBlockId','evoSubtab','ctrlSubtab'];
   const defaults = E.createInitialState();
   const standaloneState=E.state, standaloneCanWrite=E.canWrite;
-  const S = E.session = {status:'checking',scope:'',name:'',csrf:'',epoch:0,consoleURL:'http://192.168.1.135:9600',dataReady:false};
+  const S = E.session = {status:'checking',scope:'',name:'',csrf:'',epoch:0,consoleURL:'http://192.168.1.135:9600',dataReady:false,registration:null,regSubmitting:false,regError:'',regDraft:{uid:'',reason:'',touchedUid:false}};
   let checking = null, draft = null;
   const copy = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 
@@ -117,6 +117,7 @@
   }
   S.block = status => {
     S.save(); clearPrivate(); S.status=status;
+    if (status !== 'pending') { S.registration = null; S.regError = ''; S.regSubmitting = false; }
     if (E.renderAll) E.renderAll();
     S.syncHeader();
   };
@@ -131,11 +132,106 @@
     const nav=byId('top-nav');if(nav)nav.hidden=!S.isReady() || !S.dataReady;
     if(root.document && root.document.querySelectorAll)root.document.querySelectorAll('[data-act="open-cmd"],[data-act="open-diag"]').forEach(el=>{el.hidden=!S.isReady() || !S.dataReady;});
   };
+  S.syncRegDraft = (id, value) => {
+    const v = String(value == null ? '' : value);
+    if (id === 'reg-req-uid') {
+      S.regDraft.uid = v;
+      S.regDraft.touchedUid = true;
+    } else if (id === 'reg-req-reason') {
+      S.regDraft.reason = v;
+    }
+  };
+  S.submitRegistration = async () => {
+    if (S.status !== 'pending' || S.regSubmitting) return false;
+    const uidEl = byId('reg-req-uid');
+    const reasonEl = byId('reg-req-reason');
+    const fallbackUid = S.regDraft.touchedUid ? S.regDraft.uid : ((S.registration && S.registration.request && S.registration.request.requested_user_id) || (S.registration && S.registration.suggested_user_id) || '');
+    const requested_user_id = String(uidEl ? uidEl.value : fallbackUid).trim().toLowerCase();
+    const reason = String(reasonEl ? reasonEl.value : S.regDraft.reason).trim();
+    if (!/^[a-z][a-z0-9_-]{1,31}$/.test(requested_user_id)) {
+      S.regError = '账号 ID 需为 2~32 位小写字母、数字、下划线或连字符，且以字母开头。';
+      if (E.renderAll) E.renderAll();
+      return false;
+    }
+    S.regSubmitting = true;
+    S.regError = '';
+    if (E.renderAll) E.renderAll();
+    const epoch = S.epoch;
+    try {
+      const resp = await nativeFetch('/auth/registration-request', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': S.csrf },
+        body: JSON.stringify({ requested_user_id, reason })
+      });
+      let data = {};
+      try { data = await resp.json(); } catch (_) { data = {}; }
+      if (epoch !== S.epoch) return false;
+      if (resp.status === 200 && data && data.ok) {
+        S.registration = data.registration || S.registration;
+        S.regDraft = { uid: '', reason: '', touchedUid: false };
+        S.regError = '';
+        if (E.renderAll) E.renderAll();
+        return true;
+      }
+      if (resp.status === 409 && data.error === 'already_registered') {
+        S.regSubmitting = false;
+        return await S.check();
+      }
+      const errMap = {
+        invalid_user_id: '账号 ID 格式不合法（需 2~32 位小写字母/数字/下划线/连字符，字母开头）。',
+        user_id_already_exists: '该账号 ID 已被占用，请换一个再试。',
+        invalid_reason: '申请说明长度不能超过 300 字，且不能包含控制字符。',
+        account_disabled: '该 EvolvMem 账号已停用，请联系管理员。',
+        invalid_csrf: '登录校验已过期，请点击“重新核对”后重试。',
+        pg_control_unavailable: '暂时无法连接账号控制库，请稍后重试。',
+      };
+      S.regError = errMap[data.error] || data.detail || ('提交失败：' + (data.error || resp.status));
+    } catch (_) {
+      S.regError = '网络暂不可用，请稍后重试。';
+    } finally {
+      S.regSubmitting = false;
+      if (epoch === S.epoch && E.renderAll) E.renderAll();
+    }
+    return false;
+  };
   S.panel = () => {
     const messages={checking:['正在核对登录',''],login:['请通过飞书登录','登录后回到当前页面。'],pending:['尚未分配 EvolvMem 内部权限','已通过总控台验证，请联系管理员分配 EvolvMem 内部账号和知识库权限。'],disabled:['EvolvMem 内部账号已停用','请联系管理员核对账号状态。'],forbidden:['当前无法进入 EvolvMem','请到总控台核对系统访问权限。'],unavailable:['暂时无法核对访问权限','服务恢复后会自动重试。']};
     const item=messages[S.status] || ['正在读取你的知识库',''];
     const esc=E.esc || (x => String(x));
-    return '<section class="panel session-panel" role="status"><h1>'+esc(item[0])+'</h1>'+(item[1]?'<p>'+esc(item[1])+'</p>':'')+'<div class="session-actions">'+(S.status==='login'?'<a class="btn btn-primary" href="'+esc(S.loginURL())+'">飞书登录</a>':'')+(S.status!=='checking'?'<a class="btn" href="'+esc(S.consoleURL)+'">总控台</a><button class="btn" type="button" data-act="auth-retry">重新核对</button>':'')+'</div></section>';
+    const reg = S.status === 'pending' && S.registration && S.registration.eligible !== false ? S.registration : null;
+    const req = reg && reg.request ? reg.request : null;
+    const isPendingReq = !!(req && req.status === 'pending');
+    const isRejectedReq = !!(req && req.status === 'rejected');
+    let bodyHtml = item[1] ? '<p>'+esc(item[1])+'</p>' : '';
+    let submitBtnHtml = '';
+    if (reg) {
+      if (isPendingReq) {
+        bodyHtml = '<p>已通过总控台验证。你已提交注册申请，管理员审批通过后将自动为你建号并创建个人历史库，本页面会自动进入 EvolvMem。</p>' +
+          '<div class="reg-request-status">' +
+            '<div class="reg-request-meta"><span class="badge badge-warn">待管理员审批</span><b>'+esc(req.display_name || S.name || '飞书用户')+'</b>'+(req.department?'<span class="badge">'+esc(req.department)+'</span>':'')+'</div>' +
+            '<div class="reg-request-kv"><span>期望账号 ID</span><code class="mono">'+esc(req.requested_user_id || reg.suggested_user_id || '—')+'</code></div>' +
+            (req.reason ? '<div class="reg-request-kv"><span>申请说明</span><span>'+esc(req.reason)+'</span></div>' : '') +
+            (req.updated_at ? '<div class="reg-request-kv"><span>提交时间</span><span class="mono">'+esc(req.updated_at.slice(0, 19).replace('T', ' '))+' UTC</span></div>' : '') +
+          '</div>';
+      } else {
+        const defaultUid = S.regDraft.touchedUid ? S.regDraft.uid : ((req && req.requested_user_id) || reg.suggested_user_id || '');
+        const defaultReason = S.regDraft.reason || (isRejectedReq && req.reason ? req.reason : '');
+        const deptBadge = reg.department ? '<span class="badge">'+esc(reg.department)+'</span>' : '';
+        const rejectBanner = isRejectedReq ? '<div class="banner banner-warn">上次申请未通过'+(req.review_note ? '：'+esc(req.review_note) : '')+'。可修改期望账号 ID 或说明后重新提交。</div>' : '';
+        bodyHtml = '<p>已通过总控台验证。填写期望账号 ID 后提交注册申请，管理员在控制台通过后即可直接进入。</p>' +
+          rejectBanner +
+          '<div class="reg-request-form">' +
+            '<div class="reg-request-identity"><span>飞书身份</span><b>'+esc(S.name || '飞书用户')+'</b>'+deptBadge+'</div>' +
+            '<label class="reg-field" for="reg-req-uid"><span>期望账号 ID <small class="muted">(2~32 位小写字母/数字/下划线，字母开头)</small></span><input id="reg-req-uid" type="text" value="'+esc(defaultUid)+'" placeholder="例如：zhangsan" autocomplete="off" /></label>' +
+            '<label class="reg-field" for="reg-req-reason"><span>申请说明（选填）</span><textarea id="reg-req-reason" rows="2" maxlength="300" placeholder="说明工作用途或需要开通的原因…">'+esc(defaultReason)+'</textarea></label>' +
+            (S.regError ? '<p class="reg-error" role="alert">'+esc(S.regError)+'</p>' : '') +
+          '</div>';
+        submitBtnHtml = '<button class="btn btn-primary" type="button" data-act="auth-submit-reg"'+(S.regSubmitting?' disabled':'')+'>'+(S.regSubmitting?'正在提交…':'提交注册申请')+'</button>';
+      }
+    }
+    return '<section class="panel session-panel" role="status"><h1>'+esc(item[0])+'</h1>'+bodyHtml+'<div class="session-actions">'+submitBtnHtml+(S.status==='login'?'<a class="btn btn-primary" href="'+esc(S.loginURL())+'">飞书登录</a>':'')+(S.status!=='checking'?'<a class="btn" href="'+esc(S.consoleURL)+'">总控台</a><button class="btn" type="button" data-act="auth-retry">重新核对</button>':'')+'</div></section>';
   };
 
   S.check = options => {
@@ -162,7 +258,14 @@
         }
         if(typeof me.user_scope!=='string' || !/^[a-zA-Z0-9_-]{8,128}$/.test(me.user_scope)){S.block('unavailable');return false;}
         const nextStatus=me.native_status==='ready'?'ready':me.native_status==='disabled'?'disabled':'pending';
-        const replaceView=previousScope!==me.user_scope || !wasReady || nextStatus!=='ready';
+        const nextReg=(nextStatus==='pending' && me.registration && typeof me.registration==='object')?me.registration:null;
+        const samePending=previousScope===me.user_scope && S.status==='pending' && nextStatus==='pending';
+        const regChanged=JSON.stringify(S.registration)!==JSON.stringify(nextReg);
+        const replaceView=samePending ? regChanged : (previousScope!==me.user_scope || !wasReady || nextStatus!=='ready');
+        if(nextStatus!=='pending' || previousScope!==me.user_scope){
+          S.regDraft={uid:'',reason:'',touchedUid:false};S.regError='';S.regSubmitting=false;
+        }
+        S.registration=nextReg;
         if(replaceView){
           S.save();clearPrivate();S.scope=me.user_scope;restore();applyURLRoute();
         }
@@ -214,5 +317,5 @@
   root.addEventListener('pageshow',event => {if(event.persisted && S.active!==false){S.block('checking');S.check();}});
   root.addEventListener('pagehide',S.save);
   root.setInterval(() => S.check(),5000);
-  if(root.document){root.document.addEventListener('visibilitychange',() => {if(!root.document.hidden)S.check();});root.document.addEventListener('input',S.save);root.document.addEventListener('change',S.save);}
+  if(root.document){root.document.addEventListener('visibilitychange',() => {if(!root.document.hidden)S.check();});root.document.addEventListener('input',ev => {if(ev && ev.target && (ev.target.id==='reg-req-uid' || ev.target.id==='reg-req-reason')){S.syncRegDraft(ev.target.id, ev.target.value);}else{S.save();}});root.document.addEventListener('change',S.save);}
 })(typeof window !== 'undefined' ? window : globalThis);

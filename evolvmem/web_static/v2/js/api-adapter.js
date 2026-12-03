@@ -329,6 +329,9 @@
           metrics._categoryCounts = res.data.category_counts;
         }
         s.liveMetrics = metrics;
+        if (typeof metrics.pending_registration_count === "number") {
+          s.pendingRegCount = metrics.pending_registration_count;
+        }
         s.overviewNotes = Array.isArray(res.data.overview_notes) ? res.data.overview_notes.map(normalizeExp) : [];
         s.overviewReputation = Array.isArray(res.data.model_reputation) ? res.data.model_reputation : [];
         s.overviewCircuits = Array.isArray(res.data.circuits) ? res.data.circuits : [];
@@ -959,6 +962,13 @@
       if (res.status === 200 && res.data.ok) {
         s.liveControl = res.data;
         s.teamAccess = res.data.team_access || null;
+        if (res.data.registration_requests && typeof res.data.registration_requests === "object") {
+          s.registrationRequests = res.data.registration_requests;
+          s.pendingRegCount = Number(res.data.registration_requests.pending_count || 0);
+        } else {
+          s.registrationRequests = { pending_count: 0, items: [] };
+          s.pendingRegCount = 0;
+        }
         if (res.data.current_user && res.data.current_user.is_admin && !res.data.scoped_to_owner) {
           this.loadClientFleet({ preserveOnError: true }).then(function () {
             if (currentRequest(requestScope) && E.state.route === "control") E.renderAll();

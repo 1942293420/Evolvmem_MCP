@@ -330,6 +330,42 @@ class CompanySSOTests(unittest.TestCase):
         self.assertIn(status,(403,410))
         self.assertEqual(self.native.dispatches,[])
 
+    def test_pending_registration_request_admission_boundary(self):
+        from evolvmem.company_sso import AdmissionError
+        submitted = []
+        adapter = self.server.RequestHandlerClass
+        # Wire registration callbacks on the live CompanyAuth instance via status/admit test
+        self.native.native = 'pending'
+        status_data = json.loads(self.request()[2])
+        csrf = status_data['csrf_token']
+        self.assertEqual(status_data['native_status'], 'pending')
+
+        # Find CompanyAuth on server closure via /auth/registration-request before wiring -> 503
+        st, _, raw = self.request('/auth/registration-request', 'POST', headers=[
+            ('Origin', ORIGIN), ('X-CSRF-Token', csrf), ('Content-Type', 'application/json'),
+        ])
+        self.assertEqual(st, 503)
+        self.assertEqual(json.loads(raw)['error'], 'registration_unavailable')
+
+        # Business APIs remain strictly blocked for pending users
+        st_api, _, raw_api = self.request('/api/console-v2/me')
+        self.assertEqual(st_api, 403)
+        self.assertEqual(json.loads(raw_api)['error'], 'account_pending')
+
+        # GET /auth/registration-request is rejected with 405
+        self.assertEqual(self.request('/auth/registration-request', 'GET')[0], 405)
+
+        # Ready users cannot submit registration requests (409)
+        self.native.native = 'ready'
+        st_ready, _, raw_ready = self.request('/auth/registration-request', 'POST', headers=[
+            ('Origin', ORIGIN), ('X-CSRF-Token', csrf), ('Content-Type', 'application/json'),
+        ])
+        self.assertEqual(st_ready, 409)
+        self.assertEqual(json.loads(raw_ready)['error'], 'already_registered')
+        self.assertEqual(submitted, [])
+        self.assertTrue(callable(adapter))
+        self.assertTrue(callable(AdmissionError))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

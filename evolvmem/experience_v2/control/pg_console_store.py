@@ -108,6 +108,10 @@ def _map_pg_exception(exc: Exception):
         ('account_disabled', 403),
         ('session_identity_rejected', 403),
         ('session_token_conflict', 409),
+        ('already_registered', 409),
+        ('registration_request_not_found', 404),
+        ('registration_request_already_resolved', 409),
+        ('invalid_registration_decision', 400),
     ):
         if code in msg:
             raise ConsoleError(code, status) from None
@@ -482,3 +486,71 @@ class PgConsoleStore:
             ),
         )
         return bool(rows and rows[0]['allowed'])
+
+    @staticmethod
+    def _format_registration_row(r: dict) -> dict:
+        def _iso(v) -> str:
+            if v is None:
+                return ''
+            return v.astimezone(timezone.utc).isoformat(timespec='seconds') if hasattr(v, 'astimezone') else str(v)
+
+        return {
+            'open_id': str(r['open_id'] or ''),
+            'display_name': str(r['display_name'] or ''),
+            'requested_user_id': str(r['requested_user_id'] or ''),
+            'reason': str(r['reason'] or ''),
+            'department': str(r['department'] or ''),
+            'status': str(r['status'] or 'pending'),
+            'approved_user_id': str(r['approved_user_id'] or ''),
+            'reviewed_by': str(r['reviewed_by'] or ''),
+            'review_note': str(r['review_note'] or ''),
+            'created_at': _iso(r.get('created_at')),
+            'updated_at': _iso(r.get('updated_at')),
+            'reviewed_at': _iso(r.get('reviewed_at')),
+        }
+
+    def submit_registration_request(
+        self,
+        expected_owner_id: str | None,
+        open_id: str,
+        display_name: str,
+        *,
+        requested_user_id: str = '',
+        reason: str = '',
+        department: str = '',
+    ) -> dict:
+        rows = self.mutate(
+            'SELECT * FROM em_control.submit_registration_request(%s,%s,%s,%s,%s,%s)',
+            (expected_owner_id, open_id, display_name, requested_user_id, reason, department),
+        )
+        return self._format_registration_row(rows[0])
+
+    def get_registration_request(self, expected_owner_id: str | None, open_id: str) -> dict | None:
+        rows = self.query(
+            'SELECT * FROM em_control.get_registration_request(%s,%s)',
+            (expected_owner_id, open_id),
+        )
+        return self._format_registration_row(rows[0]) if rows else None
+
+    def list_registration_requests(self, expected_owner_id: str | None, *, status: str | None = None) -> list[dict]:
+        rows = self.query(
+            'SELECT * FROM em_control.list_registration_requests(%s,%s)',
+            (expected_owner_id, status),
+        )
+        return [self._format_registration_row(r) for r in rows]
+
+    def resolve_registration_request(
+        self,
+        expected_owner_id: str | None,
+        actor_id: str,
+        open_id: str,
+        *,
+        decision: str,
+        approved_user_id: str = '',
+        review_note: str = '',
+    ) -> dict:
+        rows = self.mutate(
+            'SELECT * FROM em_control.resolve_registration_request(%s,%s,%s,%s,%s,%s)',
+            (expected_owner_id, actor_id, open_id, decision, approved_user_id, review_note),
+        )
+        return self._format_registration_row(rows[0])

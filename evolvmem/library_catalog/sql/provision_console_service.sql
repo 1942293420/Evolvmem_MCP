@@ -84,4 +84,18 @@ GRANT EXECUTE ON FUNCTION
   TO :"service_role";
 \endif
 \endif
+
+SELECT EXISTS (SELECT 1 FROM em_control.schema_migrations WHERE version >= 10) AS has_v10 \gset
+\if :has_v10
+GRANT EXECUTE ON FUNCTION
+    em_control.get_registration_request(text, text),
+    em_control.list_registration_requests(text, text)
+  TO :"service_role";
+\if :can_coordinate
+GRANT EXECUTE ON FUNCTION
+    em_control.submit_registration_request(text, text, text, text, text, text),
+    em_control.resolve_registration_request(text, text, text, text, text, text)
+  TO :"service_role";
+\endif
+\endif
 COMMIT;

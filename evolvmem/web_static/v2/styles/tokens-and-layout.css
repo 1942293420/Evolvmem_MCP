@@ -325,6 +325,41 @@ body {
 .session-panel h1 { font-size: 24px; }
 .session-panel p { font-size: 15.5px; line-height: 1.7; }
 .session-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+.reg-request-form, .reg-request-status {
+  display: grid; gap: 12px; padding: 14px 16px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg-subtle);
+}
+.reg-request-identity, .reg-request-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; }
+.reg-request-kv { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 13.5px; }
+.reg-request-kv > span:first-child { color: var(--ink-muted); min-width: 72px; }
+.reg-field { display: grid; gap: 6px; font-size: 13.5px; }
+.reg-field input, .reg-field textarea {
+  width: 100%; padding: 8px 10px; border-radius: var(--control-radius);
+  border: 1px solid var(--line-strong); background: var(--surface-solid); color: var(--ink);
+}
+.reg-error { margin: 0; font-size: 13.5px; color: var(--danger); font-weight: 600; }
+.reg-approval-list { display: grid; gap: 10px; }
+.reg-approval-card {
+  display: grid; gap: 8px; padding: 12px 14px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg-subtle);
+}
+.reg-approval-who { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.reg-approval-reason { margin: 0; font-size: 13px; color: var(--ink-secondary); }
+.reg-approval-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.reg-approval-uid { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.reg-approval-uid input {
+  width: 148px; padding: 5px 8px; border-radius: var(--control-radius);
+  border: 1px solid var(--line-strong); background: var(--surface-solid); font-family: var(--font-mono); font-size: 12.5px;
+}
+.reg-approval-chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12.6px; color: var(--ink-secondary); cursor: pointer; }
+.reg-approval-btns { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.reg-reviewed-details { margin-top: 10px; font-size: 12.8px; color: var(--ink-secondary); }
+.reg-reviewed-details summary { cursor: pointer; font-weight: 600; }
+.reg-reviewed-list { display: grid; gap: 6px; margin-top: 8px; }
+.reg-reviewed-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface-solid);
+}
 .sso-flow { display: flex; align-items: stretch; gap: 12px; padding: 0; list-style: none; flex-wrap: wrap; }
 .sso-flow li { flex: 1 1 180px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; font-size: 14.5px; }
 .sso-flow strong { display: block; margin-bottom: 6px; }
