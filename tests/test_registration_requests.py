@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 
+import psycopg
 import pytest
 
 from evolvmem.company_sso import CompanyAuth
@@ -27,7 +28,13 @@ from evolvmem.web_v2.api_registration_requests import (
     submit_applicant_registration_request,
 )
 from evolvmem.web_v2.common import V2ApiError
-from tests.stage1.pg_stage1_harness import create_isolated_control_db, drop_isolated_db
+from tests.stage1.pg_stage1_harness import (
+    TEST_PG_HOST,
+    TEST_PG_PORT,
+    create_isolated_control_db,
+    drop_isolated_db,
+    superuser_password,
+)
 from tests.test_company_sso import CentralHandler, ORIGIN
 
 
@@ -44,8 +51,21 @@ def pg_v10(tmp_path):
 
 def test_pg_v10_registration_requests_lifecycle_and_rls(pg_v10):
     env, store = pg_v10
-    versions = [r["version"] for r in store.query("SELECT version FROM em_control.schema_migrations ORDER BY version")]
-    assert 10 in versions
+    with psycopg.connect(
+        host=TEST_PG_HOST,
+        port=TEST_PG_PORT,
+        dbname=env.database,
+        user="postgres",
+        password=superuser_password(),
+        sslmode="disable",
+    ) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT version FROM em_control.schema_migrations ORDER BY version")
+            assert [int(r[0]) for r in cur.fetchall()] == list(range(1, 11))
+
+    # Reader has zero direct table privileges
+    with pytest.raises(Exception):
+        store.query("SELECT * FROM em_control.registration_requests")
 
     # Reader cannot mutate registration_requests
     with pytest.raises(Exception):
@@ -248,7 +268,13 @@ def test_http_handler_registration_roundtrip(tmp_path):
                 return row
 
         pg_store = _Store()
-        console = SimpleNamespace(pg_mode=True, _expected_owner_id="jiangli", _pg_store=pg_store, login_allowed=lambda *_: True)
+        console = SimpleNamespace(
+            pg_mode=True,
+            _expected_owner_id="jiangli",
+            _pg_store=pg_store,
+            registry_ready=lambda: True,
+            login_allowed=lambda *_: True,
+        )
         sess_store = SimpleNamespace(initialize=lambda: None, prune=lambda: None, get=lambda *_: None)
 
         with (
