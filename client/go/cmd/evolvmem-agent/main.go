@@ -323,6 +323,14 @@ func runDaemon(clientHome string) int {
 		return 1
 	}
 	bootExe := bootstrapExePath(clientHome)
+	if runtime.GOOS == "windows" {
+		if exePath, eerr := os.Executable(); eerr == nil {
+			_, _ = updater.SyncRootBinaries(clientHome, filepath.Dir(exePath), []string{updater.TrayBinaryName(), "evolvmem-bootstrap.exe"})
+		}
+		if os.Getenv("EVOLVMEM_NO_AUTOSTART_REPAIR") == "" {
+			go func() { _ = platform.EnsureAutostartSilent(clientHome, bootExe) }()
+		}
+	}
 	_, _ = hooks.RepairCodexConfig(cfg.ResolveCodexRoot(), bootExe)
 
 	client := mcp.NewClient(cfg, pol, tok, time.Duration(cfg.UploadRPCTimeoutSeconds)*time.Second)

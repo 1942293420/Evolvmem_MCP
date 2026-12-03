@@ -42,3 +42,16 @@ func lockPath(lockDir, scope string, nonBlocking bool) (func(), error) {
 	}, scope)
 	return flockFile(filepath.Join(lockDir, safe+".lock"), nonBlocking)
 }
+
+// BuildWindowsAutostartSpec computes the HKCU Run value and Scheduled Task action for Windows.
+func BuildWindowsAutostartSpec(clientHome, bootstrapExe string, trayExists bool) (runVal, taskExe, taskArgs string) {
+	if trayExists {
+		sep := string(filepath.Separator)
+		if strings.Contains(clientHome, `\`) {
+			sep = `\`
+		}
+		trayExe := strings.TrimRight(clientHome, `\/`) + sep + "evolvmem-tray.exe"
+		return fmt.Sprintf(`"%s"`, trayExe), trayExe, "--ensure-daemon"
+	}
+	return fmt.Sprintf(`"%s" run-daemon`, bootstrapExe), bootstrapExe, "run-daemon"
+}

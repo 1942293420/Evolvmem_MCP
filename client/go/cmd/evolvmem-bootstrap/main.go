@@ -27,6 +27,7 @@ func main() {
 	sub := os.Args[1]
 	clientHome := config.ClientHome()
 	if sub == "run-daemon" {
+		platform.DetachConsoleForDaemon()
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		os.Exit(runDaemonLoop(ctx, clientHome))
@@ -150,8 +151,10 @@ func runDaemonLoop(ctx context.Context, clientHome string) int {
 
 		cmd := exec.Command(agentExe, "daemon")
 		platform.HideChildWindow(cmd)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		if runtime.GOOS != "windows" || os.Getenv("EVOLVMEM_FOREGROUND") == "1" {
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+		}
 		if err := cmd.Start(); err != nil {
 			if isPending {
 				performRollback(clientHome, ptr, "start_failed")

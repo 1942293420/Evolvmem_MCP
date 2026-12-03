@@ -101,3 +101,7 @@ func SpawnBackgroundDaemon(exePath string, args ...string) error {
 }
 
 func HideChildWindow(_ *exec.Cmd) {}
+
+func DetachConsoleForDaemon() {}
+
+func EnsureAutostartSilent(_, _ string) error { return nil }

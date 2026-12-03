@@ -339,3 +339,22 @@ def test_feishu_dm_alerts_sustained_threshold_and_recovery(pg_v9, tmp_path: Path
     )
     assert r45["sent"] == 1
     assert dms[-1][0] == "ou_test_owner" and "恢复正常" in dms[-1][1]
+
+
+def test_tray_pe_subsystem_guard(tmp_path: Path) -> None:
+    import struct
+    from scripts.release_windows_client import _assert_windows_gui_subsystem
+
+    def _make_pe(subsystem: int) -> bytes:
+        buf = bytearray(256)
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, 0x80)
+        buf[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", buf, 0x80 + 24 + 68, subsystem)
+        return bytes(buf)
+
+    tray_path = tmp_path / "evolvmem-tray.exe"
+    _assert_windows_gui_subsystem(tray_path, _make_pe(2))
+    _assert_windows_gui_subsystem(tray_path, b"non-pe-mock-payload")
+    with pytest.raises(ValueError, match="tray_not_windows_gui_subsystem"):
+        _assert_windows_gui_subsystem(tray_path, _make_pe(3))

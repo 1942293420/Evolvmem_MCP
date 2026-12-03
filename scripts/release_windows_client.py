@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -76,12 +77,26 @@ def _build_readme(*, version: str, mcp_url: str, tls_url: str, zip_url: str, sso
     )
 
 
+def _assert_windows_gui_subsystem(path: Path, raw: bytes) -> None:
+    if len(raw) < 0x40 or raw[:2] != b"MZ":
+        return
+    pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+    if pe_off + 24 + 70 > len(raw) or raw[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return
+    subsystem = struct.unpack_from("<H", raw, pe_off + 24 + 68)[0]
+    if subsystem != 2:
+        raise ValueError(f"tray_not_windows_gui_subsystem:{path.name}:{subsystem}")
+
+
 def _pack_platform_archive(bin_dir: Path, fmt: str, bin_names: tuple[str, ...]) -> bytes | None:
     files = []
     for name in bin_names:
         p = bin_dir / name
         if p.is_file():
-            files.append((name, p.read_bytes()))
+            raw = p.read_bytes()
+            if name == "evolvmem-tray.exe":
+                _assert_windows_gui_subsystem(p, raw)
+            files.append((name, raw))
     if not any(n.startswith("evolvmem-agent") for n, _ in files) or not any(n.startswith("evolvmem-bootstrap") for n, _ in files):
         return None
     buf = io.BytesIO()
@@ -145,6 +160,8 @@ def cmd_sign(
                 bp = win_bin_dir / bname
                 if bp.is_file():
                     raw_b = bp.read_bytes()
+                    if bname == "evolvmem-tray.exe":
+                        _assert_windows_gui_subsystem(bp, raw_b)
                     arc_b = f"evolvmem-windows-client/agent/{bname}"
                     zf.writestr(arc_b, raw_b)
                     agent_files_meta[bname] = {"sha256": hashlib.sha256(raw_b).hexdigest(), "bytes": len(raw_b), "zip_entry": arc_b}

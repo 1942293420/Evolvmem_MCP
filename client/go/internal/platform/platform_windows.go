@@ -27,6 +27,7 @@ var (
 	procGetDiskFreeSpaceExW = modKernel32.NewProc("GetDiskFreeSpaceExW")
 	procLockFileEx          = modKernel32.NewProc("LockFileEx")
 	procUnlockFileEx        = modKernel32.NewProc("UnlockFileEx")
+	procFreeConsole         = modKernel32.NewProc("FreeConsole")
 )
 
 const (
@@ -35,6 +36,8 @@ const (
 	credPersistLocalMachine  = 2
 	lockfileFailImmediately  = 0x01
 	lockfileExclusiveLock    = 0x02
+	createNoWindow           = 0x08000000
+	createNewProcessGroup    = 0x00000200
 )
 
 type dataBlob struct {
@@ -250,14 +253,13 @@ func flockFile(path string, nonBlocking bool) (func(), error) {
 	}, nil
 }
 
-// InstallAutostart registers HKCU Run startup + per-user Scheduled Task Watchdog and disables old PS1 task.
-func InstallAutostart(clientHome, bootstrapExe string) error {
-	trayExe := filepath.Join(clientHome, "evolvmem-tray.exe")
-	runVal := fmt.Sprintf(`"%s" run-daemon`, bootstrapExe)
-	if _, err := os.Stat(trayExe); err == nil {
-		runVal = fmt.Sprintf(`"%s"`, trayExe)
-	}
-	psScript := fmt.Sprintf(`
+func windowsAutostartConfig(clientHome, bootstrapExe string) (runVal, taskExe, taskArgs string) {
+	_, err := os.Stat(filepath.Join(clientHome, "evolvmem-tray.exe"))
+	return BuildWindowsAutostartSpec(clientHome, bootstrapExe, err == nil)
+}
+
+func installAutostartPSScript(clientHome, runVal, taskExe, taskArgs string) string {
+	return fmt.Sprintf(`
 $ErrorActionPreference = 'Stop'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 foreach ($oldName in @('EvolvMem Codex Sync')) {
@@ -270,15 +272,18 @@ foreach ($oldName in @('EvolvMem Codex Sync')) {
 $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if (-not (Test-Path $runPath)) { New-Item -Path $runPath -Force | Out-Null }
 Set-ItemProperty -Path $runPath -Name 'EvolvMemAgent' -Value '%s' -Type String
-$action = New-ScheduledTaskAction -Execute '%s' -Argument 'run-daemon' -WorkingDirectory '%s'
+$action = New-ScheduledTaskAction -Execute '%s' -Argument '%s' -WorkingDirectory '%s'
 $minute = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
 $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName 'EvolvMem Agent Watchdog' -Action $action -Trigger @($minute, $logon) -Principal $principal -Settings $settings -Force | Out-Null
-`, strings.ReplaceAll(runVal, "'", "''"), strings.ReplaceAll(bootstrapExe, "'", "''"), strings.ReplaceAll(clientHome, "'", "''"))
+`, strings.ReplaceAll(runVal, "'", "''"), strings.ReplaceAll(taskExe, "'", "''"), strings.ReplaceAll(taskArgs, "'", "''"), strings.ReplaceAll(clientHome, "'", "''"))
+}
+
+func runHiddenPowerShell(psScript string) error {
 	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000, HideWindow: true}
+	HideChildWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("register_scheduled_task_failed:%v:%s", err, strings.TrimSpace(string(out)))
@@ -286,15 +291,47 @@ Register-ScheduledTask -TaskName 'EvolvMem Agent Watchdog' -Action $action -Trig
 	return nil
 }
 
-// SpawnBackgroundDaemon starts bootstrap run-daemon hidden without blocking.
+// InstallAutostart registers HKCU Run startup + per-user Scheduled Task Watchdog and disables old PS1 task.
+func InstallAutostart(clientHome, bootstrapExe string) error {
+	runVal, taskExe, taskArgs := windowsAutostartConfig(clientHome, bootstrapExe)
+	return runHiddenPowerShell(installAutostartPSScript(clientHome, runVal, taskExe, taskArgs))
+}
+
+// EnsureAutostartSilent repairs legacy HKCU Run or Scheduled Task Watchdog entries if they do not match the expected silent spec.
+func EnsureAutostartSilent(clientHome, bootstrapExe string) error {
+	runVal, taskExe, taskArgs := windowsAutostartConfig(clientHome, bootstrapExe)
+	checkAndInstall := fmt.Sprintf(`
+$ErrorActionPreference = 'Stop'
+$expectedExe = '%s'
+$expectedArgs = '%s'
+$expectedRun = '%s'
+$t = Get-ScheduledTask -TaskName 'EvolvMem Agent Watchdog' -ErrorAction SilentlyContinue
+$r = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'EvolvMemAgent' -ErrorAction SilentlyContinue).EvolvMemAgent
+if ($t -and $t.State -ne 'Disabled' -and $t.Actions.Count -eq 1 -and ([string]$t.Actions[0].Execute -ieq $expectedExe) -and ([string]$t.Actions[0].Arguments -ceq $expectedArgs) -and ([string]$r -ceq $expectedRun)) {
+    exit 0
+}
+%s
+`, strings.ReplaceAll(taskExe, "'", "''"), strings.ReplaceAll(taskArgs, "'", "''"), strings.ReplaceAll(runVal, "'", "''"), installAutostartPSScript(clientHome, runVal, taskExe, taskArgs))
+	return runHiddenPowerShell(checkAndInstall)
+}
+
+// DetachConsoleForDaemon detaches the background daemon from any inherited console unless EVOLVMEM_FOREGROUND=1.
+func DetachConsoleForDaemon() {
+	if strings.TrimSpace(os.Getenv("EVOLVMEM_FOREGROUND")) == "1" {
+		return
+	}
+	_, _, _ = procFreeConsole.Call()
+}
+
+// SpawnBackgroundDaemon starts a background process hidden without blocking.
 func SpawnBackgroundDaemon(exePath string, args ...string) error {
 	cmd := exec.Command(exePath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000 | 0x00000008, HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow | createNewProcessGroup, HideWindow: true}
 	return cmd.Start()
 }
 
 func HideChildWindow(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000, HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: true}
 }
 
 func WriteDiagnosticsHint(clientHome string, extra map[string]any) {

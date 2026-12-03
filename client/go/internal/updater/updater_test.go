@@ -112,3 +112,57 @@ func TestCheckAndStageSignedArtifact(t *testing.T) {
 		t.Fatalf("unexpected pointer: %+v err=%v", ptr, err)
 	}
 }
+
+func TestSyncRootBinaries(t *testing.T) {
+	home := t.TempDir()
+	verDir := filepath.Join(home, "versions", "2.0.6")
+	if err := os.MkdirAll(verDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	trayBytes := []byte("tray-v2.0.6")
+	bootBytes := []byte("boot-v2.0.6")
+	if err := os.WriteFile(filepath.Join(verDir, "evolvmem-tray.exe"), trayBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(verDir, "evolvmem-bootstrap.exe"), bootBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Existing older tray binary and stale .old file in root
+	if err := os.WriteFile(filepath.Join(home, "evolvmem-tray.exe"), []byte("tray-old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleOld := filepath.Join(home, "evolvmem-tray.exe.old.12345")
+	if err := os.WriteFile(staleOld, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	names := []string{"evolvmem-tray.exe", "evolvmem-bootstrap.exe", "missing.exe"}
+	updated, err := SyncRootBinaries(home, verDir, names)
+	if err != nil {
+		t.Fatalf("SyncRootBinaries failed: %v", err)
+	}
+	if len(updated) != 2 {
+		t.Fatalf("expected 2 updated binaries, got %v", updated)
+	}
+	if _, err := os.Stat(staleOld); !os.IsNotExist(err) {
+		t.Fatalf("expected stale old file removed, err=%v", err)
+	}
+	gotTray, err := os.ReadFile(filepath.Join(home, "evolvmem-tray.exe"))
+	if err != nil || !bytes.Equal(gotTray, trayBytes) {
+		t.Fatalf("unexpected tray bytes: %q err=%v", gotTray, err)
+	}
+	gotBoot, err := os.ReadFile(filepath.Join(home, "evolvmem-bootstrap.exe"))
+	if err != nil || !bytes.Equal(gotBoot, bootBytes) {
+		t.Fatalf("unexpected bootstrap bytes: %q err=%v", gotBoot, err)
+	}
+
+	// Second call must be idempotent (0 updates)
+	updated2, err := SyncRootBinaries(home, verDir, names)
+	if err != nil {
+		t.Fatalf("second SyncRootBinaries failed: %v", err)
+	}
+	if len(updated2) != 0 {
+		t.Fatalf("expected 0 updates on identical binaries, got %v", updated2)
+	}
+}

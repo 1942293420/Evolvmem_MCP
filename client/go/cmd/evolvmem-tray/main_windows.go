@@ -14,6 +14,7 @@ import (
 
 	"evolvmem/agent/internal/collector"
 	"evolvmem/agent/internal/config"
+	"evolvmem/agent/internal/platform"
 )
 
 var (
@@ -265,7 +266,29 @@ func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 	return ret
 }
 
+func ensureDaemonRunning(home string) {
+	bootExe := filepath.Join(home, "evolvmem-bootstrap.exe")
+	if _, serr := os.Stat(bootExe); serr != nil {
+		return
+	}
+	unlock, err := platform.TryAcquireFileLock(filepath.Join(home, "locks"), "bootstrap-daemon")
+	if err != nil {
+		return
+	}
+	unlock()
+	_ = platform.SpawnBackgroundDaemon(bootExe, "run-daemon")
+}
+
 func main() {
+	home := config.ClientHome()
+	for _, arg := range os.Args[1:] {
+		if arg == "--ensure-daemon" || arg == "--watchdog" {
+			ensureDaemonRunning(home)
+			return
+		}
+	}
+	ensureDaemonRunning(home)
+
 	runtime.LockOSThread()
 	mName, _ := syscall.UTF16PtrFromString(`Local\EvolvMemTrayMutex`)
 	_, _, err := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(mName)))
@@ -273,13 +296,7 @@ func main() {
 		return
 	}
 
-	clientHome = config.ClientHome()
-	bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
-	if _, serr := os.Stat(bootExe); serr == nil {
-		bcmd := exec.Command(bootExe, "run-daemon")
-		bcmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000 | 0x00000008, HideWindow: true}
-		_ = bcmd.Start()
-	}
+	clientHome = home
 	iconGreen = makeCircleIcon(34, 197, 94)
 	iconYellow = makeCircleIcon(234, 179, 8)
 	iconRed = makeCircleIcon(239, 68, 68)
