@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const assets = path.resolve(__dirname, '../../evolvmem/web_static/v2');
-function createClient(fetchImpl, drawerBody, documentOverride) {
+function createClient(fetchImpl, documentOverride) {
   const context = vm.createContext({fetch:fetchImpl, console, setTimeout, clearTimeout, location: {protocol:'http:', hash:'#recall-analytics', pathname:'/v2/'}});
   const index = fs.readFileSync(path.join(assets,'index.html'),'utf8');
   for (const [, src] of index.matchAll(/<script src="([^"]+)"/g)) {
@@ -13,12 +13,96 @@ function createClient(fetchImpl, drawerBody, documentOverride) {
     if (!file.endsWith('sso-session.js')) vm.runInContext(fs.readFileSync(path.join(assets,file),'utf8'),context,{filename:file});
   }
   if (documentOverride) context.document = documentOverride;
-  else if (drawerBody) context.document = {getElementById: id => id === 'drawer-body' ? drawerBody : null};
   const E = context.EvolvMemV2;
   E.state.apiMode = 'live';
   E.state.ownerId = E.state.libraryCtx = 'alice';
   E.state.route = 'recall-analytics';
   return E;
+}
+function createRecallWorkspace(fetchImpl) {
+  const listeners = {};
+  const classList = () => {
+    const values = new Set();
+    return {
+      contains: v => values.has(v), add: v => values.add(v), remove: v => values.delete(v),
+      toggle(v, force = !values.has(v)) { if (force) values.add(v); else values.delete(v); return force; }
+    };
+  };
+  const modalBody = {innerHTML:''}, modalTitle = {textContent:''};
+  const modalBackdrop = {classList:classList(),querySelector:()=>null};
+  const drawerBackdrop = {classList:classList(),querySelector:()=>null};
+  const drawerBody = {innerHTML:''}, drawerTitle = {textContent:''};
+  let markup = '', stageView = null, stageScroll = null, search = null, scrollCount = 0;
+  function replaceSearch(html) {
+    if (search) {
+      search.isConnected = false;
+      if (doc.activeElement === search) doc.activeElement = null;
+    }
+    search = html.includes('id="recall-stage-q"') ? {
+      id:'recall-stage-q',tagName:'INPUT',isConnected:true,selectionStart:0,selectionEnd:0,
+      getClientRects:()=>[{}],focus(){doc.activeElement = this;},
+      setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end;}
+    } : null;
+  }
+  function makeStage(html) {
+    return {
+      id:'ra-stage-view',
+      get innerHTML(){return html;},
+      set innerHTML(value){html=value;replaceSearch(value);if(stageScroll)stageScroll.scrollTop=0;},
+      setAttribute(){},removeAttribute(){},
+      querySelector(selector){return selector === '#recall-stage-q' ? search : null;}
+    };
+  }
+  const main = {
+    id:'workspace-main',dataset:{},classList:classList(),
+    contains: el => el != null && el === search,
+    get innerHTML(){return markup;},
+    set innerHTML(html){
+      markup=html;
+      stageScroll=html.includes('class="stage-scroll"') ? {scrollTop:0} : null;
+      stageView=html.includes('id="ra-stage-view"') ? makeStage(html) : null;
+      replaceSearch(html);
+    },
+    querySelector: selector => selector === '.stage-scroll' ? stageScroll : selector === '#ra-stage-view' ? stageView : null,
+    querySelectorAll:()=>[]
+  };
+  const doc = {
+    activeElement:null,documentElement:{classList:classList(),setAttribute(){}},
+    getElementById(id) {
+      return ({
+        'workspace-main':main,'ra-stage-view':stageView,'recall-stage-q':search,
+        'drawer-backdrop':drawerBackdrop,'drawer-body':drawerBody,'drawer-title':drawerTitle,
+        'modal-backdrop':modalBackdrop,'modal-body':modalBody,'modal-title':modalTitle,
+        'recall-traces': markup.includes('id="recall-traces"') ? {scrollIntoView(){scrollCount++;}} : null
+      })[id] || null;
+    },
+    querySelector: selector => main.querySelector(selector),
+    querySelectorAll:()=>[],
+    addEventListener(event,fn){(listeners[event] ||= []).push(fn);}
+  };
+  const E = createClient(fetchImpl,doc);
+  const openDrawer = E.openDrawer;
+  let drawerCalls = 0, modalCalls = 0;
+  // Keep actual overlay behavior enabled, and guard against any drawer invocation.
+  E.openDrawer = (...args) => {drawerCalls++;return openDrawer(...args);};
+  const openModal = E.openModal;
+  E.openModal = (...args) => {modalCalls++;return openModal(...args);};
+  E.bindAttributionWorkbenchDnD = () => {};
+  E.bindProjectManagerEvents = () => {};
+  E.bindProjectSessionModalEvents = () => {};
+  E.bindEvents();
+  const emit = (event,payload) => {for (const fn of listeners[event] || []) fn(payload);};
+  const click = (act,dataset={}) => {
+    const button = {id:'',tagName:'BUTTON',dataset,closest:()=>button,getAttribute:()=>act};
+    emit('click',{target:button});
+  };
+  return {
+    E,doc,emit,click,main,modalBody,modalTitle,modalBackdrop,drawerBackdrop,
+    get stageHtml(){return stageView?.innerHTML || '';},
+    get scroll(){return stageScroll;},get search(){return search;},
+    get drawerCalls(){return drawerCalls;},get modalCalls(){return modalCalls;},
+    get scrollCount(){return scrollCount;}
+  };
 }
 const row = {
   id:37, note_id:'n-2', problem:'核对订单件数', solution:'逐单核对订单行', reusable_experience:'从明细合计件数',
@@ -82,7 +166,7 @@ test('empty live cohorts never use sandbox data and distinguish zero from unmeas
   E.state.liveRecallAnalytics = null;
   assert.match(E.views['recall-analytics'](),/暂未取得召回统计/);
 });
-test('five-step drawer renders escaped local dialogue and highlights the evidence line, with calibration at step five', () => {
+test('five-step modal renders escaped local dialogue and highlights the evidence line, with calibration at step five', () => {
   const E = createClient();
   const chain = {
     impression:row,experience:row,receipt:{...row,delivery_id:'rcpt-37',delivery_evidence:{status:'injected'},latency_ms:1000},
@@ -91,6 +175,16 @@ test('five-step drawer renders escaped local dialogue and highlights the evidenc
     ]},outcome:row
   };
   const html = E.renderRecallChainDrawer(chain,false);
+  assert.match(html,/class="ra-chain-modal"/);
+  assert.match(html,/class="ra-chain-grid"/);
+  const left = html.indexOf('ra-chain-col-left'), right = html.indexOf('ra-chain-col-right');
+  assert.ok(left >= 0 && right > left);
+  for (const title of ['触发与匹配','注入的完整经验正文','送达回执与耗时','实效判定与原地人工校准']) {
+    const at = html.indexOf(title);
+    assert.ok(at > left && at < right,title+' must be in left column');
+  }
+  assert.ok(html.indexOf('当轮对话现场摘录') > right);
+  assert.ok(html.indexOf('去历史会话看完整上下文 →') > right);
   for (const part of ['触发与匹配','注入的完整经验正文','送达回执与耗时','当轮对话现场摘录','实效判定与原地人工校准',
     '1000 ms','rcpt-37','逐单核对订单行','从明细合计件数','订单有几件？','&lt;已核对&gt; 25 件','智能体主动回报',
     '件数吻合','去历史会话看完整上下文 →','data-act="ai-review-delivery"','data-act="rate-delivery"']) assert.ok(html.includes(part),part);
@@ -107,9 +201,9 @@ test('five-step drawer renders escaped local dialogue and highlights the evidenc
   assert.doesNotMatch(denied,/订单有几件|已核对&gt;|open-delivery-session|rate-delivery|ai-review-delivery/);
 });
 test('API serializes the cohort filters, appends only trace pages, and rereads the open chain after each verdict change', async () => {
-  const requests = [], drawerBody = {innerHTML:''};
+  const requests = [];
   let reason = 'agent_explicit_report';
-  const E = createClient(async (url, init) => {
+  const ui = createRecallWorkspace(async (url, init) => {
     const u = new URL(url, 'http://fixture');
     const endpoint = u.pathname.replace('/api/console-v2/', '');
     const body = init.body ? JSON.parse(init.body) : null;
@@ -126,9 +220,8 @@ test('API serializes the cohort filters, appends only trace pages, and rereads t
     const page = data();
     if (u.searchParams.get('before_id')) page.traces = {items:[{...row,id:24}],total_matching:2,next_before_id:null};
     return success(page);
-  },drawerBody);
-  E.renderAll = () => {};
-  E.openDrawer = (_title,html) => { drawerBody.innerHTML = html; };
+  });
+  const {E,modalBody,modalBackdrop} = ui;
   E.state.recallFilters = {days:'7',client:'antigravity',channel:'session-start',project:'门店',category:'业务经验',verdict:'helpful',noteId:'n-2',q:'订单 & 件数'};
   await E.api.loadRecallAnalytics();
   assert.deepEqual(requests[0].params,{
@@ -141,13 +234,19 @@ test('API serializes the cohort filters, appends only trace pages, and rereads t
   assert.equal(E.state.liveRecallAnalytics.traces.total_matching,2);
   assert.equal(E.state.liveRecallAnalytics.funnel.delivered_total,8);
   await E.openL3Drawer('open-recall-chain',{id:37});
-  assert.match(drawerBody.innerHTML,/智能体主动回报/);
+  assert.match(modalBody.innerHTML,/智能体主动回报/);
+  assert.match(modalBody.innerHTML,/class="ra-chain-modal"/);
+  assert.match(modalBody.innerHTML,/class="ra-chain-grid"/);
+  assert.equal(ui.modalCalls,1);
+  assert.equal(ui.drawerCalls,0);
+  assert.ok(modalBackdrop.classList.contains('open'));
+  assert.ok(!ui.drawerBackdrop.classList.contains('open'));
   const calibrated = await E.api.submitDeliveryFeedback(37,'helpful','已核实');
   assert.equal(calibrated.ok,true);
-  assert.match(drawerBody.innerHTML,/本人人工校准/);
+  assert.match(modalBody.innerHTML,/本人人工校准/);
   const updated = await E.api.aiReviewDelivery(37,true);
   assert.equal(updated.ok,true);
-  assert.match(drawerBody.innerHTML,/AI 语义复核/);
+  assert.match(modalBody.innerHTML,/AI 语义复核/);
   assert.deepEqual(requests.slice(3).map(r=>r.endpoint),[
     'experience-deliveries/feedback','recall-analytics','recall-analytics/chain',
     'experience-deliveries/ai-review','recall-analytics','recall-analytics/chain'
@@ -155,14 +254,29 @@ test('API serializes the cohort filters, appends only trace pages, and rereads t
   assert.deepEqual(requests[3].body,{owner_id:'alice',impression_id:37,verdict:'helpful',note:'已核实'});
   assert.deepEqual(requests[6].body,{owner_id:'alice',impression_id:37,force:true});
   assert.equal(requests[8].params.impression_id,'37');
+  assert.equal(ui.drawerCalls,0);
+  assert.equal(ui.modalCalls,3);
+  E.closeModal();
+  assert.equal(E.state.selectedRecallChainId,null);
+  assert.equal(E.state.recallChainDetail,null);
+  assert.equal(E.state.recallChainLoading,false);
+  assert.ok(!modalBackdrop.classList.contains('open'));
+  delete E.state.recallFilters.days;
+  await E.api.loadRecallAnalytics();
+  assert.equal(requests.at(-1).params.days,'30','absent day filter must retain the default query period');
 });
 const attrs = tag => Object.fromEntries(Array.from(tag.matchAll(/([\w-]+)="([^"]*)"/g), m => [m[1], m[2]]));
 function stageButtons(html, className) {
   return Array.from(html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g), m => ({...attrs(m[1]), content:m[2]}))
     .filter(b => (b.class || '').split(/\s+/).includes(className));
 }
-test('all five stage cards, nine source and footnote chips, and six KPI cards open the correct buckets', () => {
-  const E = createClient();
+test('all five stage cards, nine source and footnote chips, and six KPI cards open the correct buckets in-page', async () => {
+  const requests = [];
+  const ui = createRecallWorkspace(async url => {
+    requests.push(new URL(url,'http://fixture').searchParams);
+    return fixtureResponse(data());
+  });
+  const {E} = ui;
   E.state.liveRecallAnalytics = {...data(), verification_sources:{
     owner_manual_feedback:1, agent_explicit_report:2, archive_rule:1, llm_semantic_review:2, pending_unknown:2
   }};
@@ -197,6 +311,22 @@ test('all five stage cards, nine source and footnote chips, and six KPI cards op
   const verdictOptions = html.match(/<select id="recall-f-verdict"[^>]*>([\s\S]*?)<\/select>/)[1];
   for (const verdict of ['recalled','delivered','evaluated','unused','legacy_unverified'])
     assert.ok(verdictOptions.includes('value="'+verdict+'"'), verdict);
+  E.renderAll();
+  for (const b of [...stages,...chips,...kpis]) {
+    ui.click(b['data-act'],{stage:b['data-stage'],source:b['data-source'] || '',title:b['data-title']});
+    assert.equal(E.state.recallStageDrawer.stage,b['data-stage']);
+    assert.equal(E.state.recallStageDrawer.source,b['data-source'] || '');
+    await until(()=>!E.state.recallStageDrawer.loading);
+    assert.match(ui.stageHtml,/<table class="ra-drill-table"/);
+    assert.equal(requests.at(-1).get('verdict'),b['data-stage']);
+    assert.equal(requests.at(-1).get('source'),b['data-source'] || null);
+    assert.equal(ui.drawerCalls,0);
+    assert.ok(!ui.drawerBackdrop.classList.contains('open'));
+    assert.equal(ui.modalCalls,0);
+    ui.click('close-recall-stage');
+    assert.equal(E.views['recall-analytics'](),html);
+  }
+  assert.equal(requests.length,20);
 });
 
 function fixtureResponse(payload) { return {status:200,json:async () => ({ok:true,...payload})}; }
@@ -206,70 +336,112 @@ async function until(condition, message) {
     if (condition()) return;
     await nextTick();
   }
-  assert.fail(message || 'asynchronous drawer update did not finish');
+  assert.fail(message || 'asynchronous view update did not finish');
 }
-test('stage drawer inherits page filters, keeps funnel intact, and preserves the stage on five-step chain back navigation', async () => {
-  const requests = [], drawerBody = {innerHTML:''};
-  const detail = {...row, category:'业务经验', solution:'<核验> '+ '逐单比较订单行。'.repeat(50), note:'<完整> 件数吻合'};
-  let finishStage;
-  const E = createClient(async (url, init) => {
+test('stage view inherits cohort filters, quick-switches with overview counts, and opens a modal without losing the stage', async () => {
+  const requests = [];
+  const detail = {...row, category:'业务经验', solution:'<核验> '+ '逐单比较订单行。'.repeat(50),
+    note:'<完整> 件数吻合', verification_source:'agent_explicit_report', review_model:'review-model'};
+  let finishStage, holdStage = true;
+  const ui = createRecallWorkspace(async (url, init) => {
     const u = new URL(url,'http://fixture'), endpoint = u.pathname.replace('/api/console-v2/','');
     requests.push({endpoint,params:Object.fromEntries(u.searchParams)});
     if (endpoint === 'recall-analytics/chain') return fixtureResponse({chain:{impression:detail,experience:detail,receipt:detail,dialogue:{permitted:true},outcome:detail}});
-    const page = {...data(),traces:{items:[detail],total_matching:73,next_before_id:37}};
-    return new Promise(resolve => { finishStage = () => resolve(fixtureResponse(page)); });
-  },drawerBody);
-  E.renderAll = () => {};
-  E.openDrawer = (_title,html) => {drawerBody.innerHTML = html;};
+    const page = {...data(),funnel:{recalled_total:99,delivered_total:77},traces:{items:[detail],total_matching:73,next_before_id:37}};
+    if (holdStage) return new Promise(resolve => { finishStage = () => resolve(fixtureResponse(page)); });
+    return fixtureResponse(page);
+  });
+  const {E,modalBody,modalBackdrop} = ui;
   E.state.liveRecallAnalytics = data();
   E.state.recallFilters = {days:'30',client:'all',channel:'all',project:'门店',category:'业务经验',verdict:'all',noteId:'n-2',q:''};
   const original = E.views['recall-analytics']();
+  E.renderAll();
+  ui.scroll.scrollTop = 235;
   const pending = E.openL3Drawer('open-recall-stage',{stage:'delivered',source:'agent_explicit_report',title:'智能体回报'});
-  assert.match(drawerBody.innerHTML,/正在读取该阶段详细数据/);
-  assert.equal(E.views['recall-analytics'](),original);
+  assert.match(ui.stageHtml,/正在读取该阶段详细数据/);
+  assert.match(E.views['recall-analytics'](),/class="ra-page ra-stage-view" id="ra-stage-view"/);
+  assert.equal(E.state.recallStageDrawer.overviewScrollTop,235);
+  assert.equal(ui.drawerCalls,0);
+  assert.ok(!ui.drawerBackdrop.classList.contains('open'));
   await until(() => typeof finishStage === 'function','stage request was not made');
   finishStage();
   await pending;
+  holdStage = false;
   assert.deepEqual(requests[0].params,{days:'30',client:'all',channel:'all',project:'门店',category:'业务经验',
     verdict:'delivered',note_id:'n-2',owner_id:'alice',scope:'my_agent',source:'agent_explicit_report',limit:'50'});
-  const html = drawerBody.innerHTML;
-  for (const part of ['ra-stage-drawer','智能体回报','共 73 条','30天','我的 AI 召回实效','Antigravity (反重力)',
+  const html = ui.stageHtml;
+  assert.match(E.views['recall-analytics'](),/<table class="ra-drill-table"/);
+  for (const part of ['ra-stage-topbar','ra-stage-tabs','ra-drill-toolbar','ra-drill-table','智能体回报','共 73 条',
+    '← 返回召回实效总览','30天','我的 AI 召回实效','Antigravity (反重力)',
     '按会话归档识别','chat-model','会话启动','门店','sid-1','核对订单件数','业务经验','匹配度 75%',
     '&lt;核验&gt;','从明细合计件数','&lt;完整&gt; 件数吻合','智能体主动回报','recall-stage-note-37',
-    '2026-12-02','16:12','data-act="rate-delivery"','data-act="ai-review-delivery"','data-act="recall-stage-more"','data-act="recall-apply-stage-filter"'])
+    '2026-12-02','16:12','北京时间','review-model','反馈 / 智能体回报说明',
+    'data-act="rate-delivery"','data-act="ai-review-delivery"','data-act="recall-stage-more"','data-act="recall-apply-stage-filter"'])
     assert.ok(html.includes(part),part);
-  assert.match(html,/<details\b/);
+  const labels = ['时间与来源','项目与会话','召回经验与内容预览','五步状态','核验依据与说明','操作与校准'];
+  assert.deepEqual(Array.from(html.matchAll(/<td[^>]*data-label="([^"]+)"/g),m=>m[1]),labels);
+  for (const label of labels) assert.ok(html.includes(label));
+  assert.match(html,/<details><summary>展开完整关联经验正文<\/summary>/);
   assert.match(html,/class="ra-status"/);
   assert.match(html,/data-act="open-recall-chain" data-id="37" data-from-stage="1"/);
   assert.match(html,/id="recall-stage-q"/);
   assert.doesNotMatch(html,/<核验>|<完整>/);
+  const quickTabs = html => Array.from(html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g),m=>({...attrs(m[1]),content:m[2]}))
+    .filter(b=>b['data-act']==='open-recall-stage');
+  const tabs = quickTabs(html);
+  const stages = ['recalled','delivered','evaluated','adopted','helpful','offered_only','unknown','unused','legacy_unverified'];
+  assert.deepEqual(tabs.map(b=>b['data-stage']),stages);
+  for (const [i,count] of [10,8,6,4,3,2,2,2,7].entries()) {
+    const tabText = tabs[i].content.replace(/<[^>]+>/g,' ');
+    assert.match(tabText,new RegExp('(?:^|\\s)'+count+'(?:\\s|$)'),'overview count for '+stages[i]);
+  }
+  assert.ok(tabs.every(b=>b['aria-pressed'] !== 'true'),'source bucket is not a stage tab');
+  ui.scroll.scrollTop = 40;
+  await E.openL3Drawer('open-recall-stage',{stage:'helpful',title:'实测真正帮到'});
+  assert.equal(E.state.recallStageDrawer.overviewScrollTop,235,'switching stages retains overview offset');
+  assert.equal(quickTabs(ui.stageHtml).filter(b=>b['aria-pressed']==='true').map(b=>b['data-stage']).join(','),'helpful');
   const stage = E.state.recallStageDrawer;
+  const beforeModal = E.views['recall-analytics']();
+  const epoch = E.modalEpoch || 0;
+  ui.scroll.scrollTop = 86;
   await E.openL3Drawer('open-recall-chain',{id:'37',fromStage:'1'});
-  assert.match(drawerBody.innerHTML,/← 返回「智能体回报」详细数据/);
-  assert.match(drawerBody.innerHTML,/class="ra-chain"/);
+  assert.match(ui.modalTitle.textContent,/单次召回五步全链路/);
+  assert.match(modalBody.innerHTML,/来自「实测真正帮到」详细数据 · 关闭弹窗即返回原列表/);
+  assert.match(modalBody.innerHTML,/class="ra-chain-modal"/);
+  assert.match(modalBody.innerHTML,/class="ra-chain-grid"/);
+  assert.ok(modalBackdrop.classList.contains('open'));
+  assert.ok(!ui.drawerBackdrop.classList.contains('open'));
+  assert.equal(ui.drawerCalls,0);
+  assert.equal(E.modalEpoch,epoch+1);
   assert.equal(E.state.recallStageDrawer,stage);
-  E.applyAction('recall-stage-back',{});
+  assert.equal(ui.scroll.scrollTop,86);
+  assert.equal(E.views['recall-analytics'](),beforeModal);
+  E.closeModal();
+  assert.equal(E.modalEpoch,epoch+2);
   assert.equal(E.state.selectedRecallChainId,null);
-  assert.match(drawerBody.innerHTML,/class="ra-stage-drawer"/);
-  assert.match(drawerBody.innerHTML,/共 73 条/);
-  assert.equal(requests.length,2,'returning to the cached stage needs no additional request');
-  assert.equal(E.views['recall-analytics'](),original);
-  E.closeDrawer();
+  assert.equal(E.state.recallChainDetail,null);
+  assert.equal(E.state.recallChainLoading,false);
+  assert.equal(E.state.recallStageDrawer,stage);
+  assert.equal(E.views['recall-analytics'](),beforeModal);
+  assert.equal(ui.scroll.scrollTop,86);
+  assert.ok(!modalBackdrop.classList.contains('open'));
+  assert.equal(requests.length,3,'closing the modal uses the cached stage');
+  assert.equal(E.applyAction('close-recall-stage',{}),true);
+  E.renderAll();
   assert.equal(E.state.recallStageDrawer,null);
+  assert.equal(E.views['recall-analytics'](),original,'closing stage restores the original overview exactly');
+  assert.equal(stageButtons(E.views['recall-analytics'](),'ra-stage-btn').length,5);
+  assert.equal(ui.scroll.scrollTop,235);
   await E.openL3Drawer('open-recall-chain',{id:'37'});
-  assert.doesNotMatch(drawerBody.innerHTML,/data-act="recall-stage-back"/);
+  assert.match(modalBody.innerHTML,/class="ra-chain-modal"/);
+  assert.doesNotMatch(modalBody.innerHTML,/关闭弹窗即返回原列表/);
+  assert.equal(ui.drawerCalls,0);
 });
 
-test('stage subfilters, search debounce, pagination and feedback refresh stay in the drawer; apply syncs to main table', async () => {
-  const requests = [], drawerBody = {innerHTML:''}, listeners = {};
-  let reason = 'agent_explicit_report', note = '件数吻合', scrollCount = 0;
-  // Capture event handlers without a real browser/DOM so this tests the registered listener too.
-  const ctxDocument = {
-    getElementById: id => id === 'drawer-body' ? drawerBody : id === 'recall-traces' ? {scrollIntoView(){scrollCount++;}} : null,
-    querySelector: () => null,
-    addEventListener: (event, fn) => {(listeners[event] ||= []).push(fn);}
-  };
-  const E = createClient(async (url, init) => {
+test('stage subfilters, search debounce, pagination and feedback refresh stay in the full-width stage; apply syncs to main table', async () => {
+  const requests = [];
+  let reason = 'agent_explicit_report', note = '件数吻合';
+  const ui = createRecallWorkspace(async (url, init) => {
     const u = new URL(url,'http://fixture'), endpoint = u.pathname.replace('/api/console-v2/','');
     const params = Object.fromEntries(u.searchParams);
     requests.push({endpoint,params,body:init.body ? JSON.parse(init.body) : null});
@@ -288,53 +460,58 @@ test('stage subfilters, search debounce, pagination and feedback refresh stay in
       {items:[{...updated,id:24,problem:'更早的核对记录'}],total_matching:2,next_before_id:null} :
       {items:[updated],total_matching:2,next_before_id:37};
     return fixtureResponse(page);
-  },drawerBody,ctxDocument);
-  E.renderAll = () => {};
-  E.openDrawer = (_title, html) => {drawerBody.innerHTML = html;};
+  });
+  const {E,modalBody} = ui;
   E.state.liveRecallAnalytics = data();
-  E.bindAttributionWorkbenchDnD = () => {};
-  E.bindProjectManagerEvents = () => {};
-  E.bindProjectSessionModalEvents = () => {};
-  E.bindEvents();
-  const stageButton = {id:'',tagName:'BUTTON',dataset:{stage:'helpful',title:'实测真正帮到'},
-    closest: () => stageButton,getAttribute: () => 'open-recall-stage'};
-  for (const fn of listeners.click) fn({target:stageButton});
+  E.renderAll();
+  ui.click('open-recall-stage',{stage:'helpful',title:'实测真正帮到'});
   await until(() => E.state.recallStageDrawer?.data && !E.state.recallStageDrawer.loading);
   E.applyAction('recall-stage-subfilter',{key:'client',value:'codex'});
   await until(() => E.state.recallStageDrawer?.client === 'codex' && !E.state.recallStageDrawer.loading &&
     requests.some(r => r.params.client === 'codex'),'client drill-down not loaded');
-  const pill = stageButtons(drawerBody.innerHTML,'ra-chip-btn').find(b=>b['data-key']==='client' && b['data-value']==='codex') ||
-    Array.from(drawerBody.innerHTML.matchAll(/<button\b([^>]*)>/g),m=>attrs(m[1])).find(b=>b['data-key']==='client' && b['data-value']==='codex');
+  const pill = stageButtons(ui.stageHtml,'ra-chip-btn').find(b=>b['data-key']==='client' && b['data-value']==='codex') ||
+    Array.from(ui.stageHtml.matchAll(/<button\b([^>]*)>/g),m=>attrs(m[1])).find(b=>b['data-key']==='client' && b['data-value']==='codex');
   assert.equal(pill?.['aria-pressed'],'true');
   E.applyAction('recall-stage-subfilter',{key:'channel',value:'mcp'});
   await until(() => requests.some(r => r.params.client === 'codex' && r.params.channel === 'mcp') && !E.state.recallStageDrawer.loading);
   const countBeforeSearch = requests.length;
-  for (const fn of listeners.input) fn({target:{id:'recall-stage-q',value:'核对'}});
-  for (const fn of listeners.input) fn({target:{id:'recall-stage-q',value:'核对订单'}});
+  const search = ui.search;
+  search.focus();
+  search.value = '核对'; search.setSelectionRange(1,2);
+  ui.emit('input',{target:search});
+  search.value = '核对订单'; search.setSelectionRange(2,4);
+  ui.emit('input',{target:search});
+  ui.scroll.scrollTop = 149;
   assert.equal(requests.length,countBeforeSearch,'typing should be debounced');
   await new Promise(resolve => setTimeout(resolve,400));
   await until(() => requests.length > countBeforeSearch && !E.state.recallStageDrawer.loading);
   assert.equal(requests.length,countBeforeSearch+1);
   assert.equal(requests.at(-1).params.q,'核对订单');
-  assert.equal(E.state.recallFilters.q,'','drawer does not change the main query');
+  assert.equal(E.state.recallFilters.q,'','stage view does not change the main query');
+  assert.notEqual(ui.search,search,'in-place patch re-created the search input');
+  assert.equal(ui.doc.activeElement,ui.search,'in-place patch restores search focus');
+  assert.equal(ui.search.selectionStart,2);
+  assert.equal(ui.search.selectionEnd,4);
+  assert.equal(ui.scroll.scrollTop,149,'in-place patch preserves stage scroll position');
   E.applyAction('recall-stage-more',{before:'37'});
   await until(() => E.state.recallStageDrawer.data.traces.items.length === 2);
   assert.equal(requests.at(-1).params.before_id,'37');
   assert.deepEqual(Array.from(E.state.recallStageDrawer.data.traces.items,r=>r.id),[37,24]);
-  assert.match(drawerBody.innerHTML,/更早的核对记录/);
-  assert.doesNotMatch(drawerBody.innerHTML,/data-act="recall-stage-more"/);
+  assert.match(ui.stageHtml,/更早的核对记录/);
+  assert.doesNotMatch(ui.stageHtml,/data-act="recall-stage-more"/);
   assert.equal(E.state.liveRecallAnalytics.traces.items.length,1);
   assert.deepEqual(await E.api.submitDeliveryFeedback(37,'helpful','人工确认的件数').then(r=>r.ok),true);
-  assert.match(drawerBody.innerHTML,/人工确认的件数/);
-  assert.match(drawerBody.innerHTML,/本人人工校准/);
+  assert.match(ui.stageHtml,/人工确认的件数/);
+  assert.match(ui.stageHtml,/本人人工校准/);
   assert.deepEqual(Array.from(E.state.recallStageDrawer.data.traces.items,r=>r.id),[37,24]);
   await E.openL3Drawer('open-recall-chain',{id:'37',fromStage:'1'});
   assert.equal((await E.api.aiReviewDelivery(37,true)).ok,true);
-  assert.match(drawerBody.innerHTML,/AI 复核确认采用/);
-  assert.match(drawerBody.innerHTML,/data-act="recall-stage-back"/);
-  E.applyAction('recall-stage-back',{});
-  assert.match(drawerBody.innerHTML,/AI 复核确认采用/);
-  assert.match(drawerBody.innerHTML,/AI 语义复核/);
+  assert.match(modalBody.innerHTML,/AI 复核确认采用/);
+  assert.match(modalBody.innerHTML,/关闭弹窗即返回原列表/);
+  assert.match(ui.stageHtml,/AI 复核确认采用/,'stage updates even while chain modal is open');
+  E.closeModal();
+  assert.match(ui.stageHtml,/AI 复核确认采用/);
+  assert.match(ui.stageHtml,/AI 语义复核/);
   assert.deepEqual(Array.from(E.state.recallStageDrawer.data.traces.items,r=>r.id),[37,24]);
   E.applyAction('recall-stage-subfilter',{key:'reset',value:''});
   await until(() => !E.state.recallStageDrawer.loading && E.state.recallStageDrawer.client === '' &&
@@ -342,12 +519,14 @@ test('stage subfilters, search debounce, pagination and feedback refresh stay in
   assert.equal(requests.at(-1).params.client,'all');
   assert.equal(requests.at(-1).params.channel,'all');
   E.applyAction('recall-apply-stage-filter',{});
-  await until(() => scrollCount > 0,'main table not scrolled into view');
+  await until(() => ui.scrollCount > 0,'main table not scrolled into view');
   assert.equal(E.state.recallStageDrawer,null);
   assert.equal(E.state.recallFilters.verdict,'helpful');
   assert.ok(requests.some(r => r.endpoint === 'recall-analytics' && r.params.verdict === 'helpful' && !r.params.limit));
+  assert.match(E.views['recall-analytics'](),/id="recall-traces"/);
+  assert.equal(ui.drawerCalls,0);
 });
-test('sandbox stage and source queries return filtered demo entries without live network calls and drawer controls respect read-only mode', async () => {
+test('sandbox stage and source queries return filtered demo entries without live network calls and stage controls respect read-only mode', async () => {
   const E = createClient(() => {throw new Error('sandbox must not fetch network data');});
   E.state.apiMode='sandbox';
   const fixture = E.demoRecallAnalytics().traces.items[0];
@@ -372,33 +551,189 @@ test('sandbox stage and source queries return filtered demo entries without live
   assert.doesNotMatch(html,/data-act="rate-delivery"|data-act="ai-review-delivery"/);
   assert.match(html,/data-act="open-recall-chain"/);
 });
-test('a late stage response cannot resurrect a closed drawer or overwrite a newer stage', async () => {
-  const drawerBody = {innerHTML:''}, pending = new Map();
-  const E = createClient(url => {
+test('a late stage response cannot resurrect a closed stage view or overwrite a newer stage', async () => {
+  const pending = new Map();
+  const ui = createRecallWorkspace(url => {
     const stage = new URL(url,'http://fixture').searchParams.get('verdict');
     return new Promise(resolve => pending.set(stage,resolve));
-  },drawerBody);
-  E.renderAll = () => {};
-  E.openDrawer = (_title,html) => {drawerBody.innerHTML = html;};
+  });
+  const {E} = ui;
   E.state.liveRecallAnalytics = data();
   const old = E.openL3Drawer('open-recall-stage',{stage:'recalled',title:'检索命中'});
   const current = E.openL3Drawer('open-recall-stage',{stage:'helpful',title:'实测真正帮到'});
   await until(() => pending.has('recalled') && pending.has('helpful'));
   pending.get('helpful')(fixtureResponse({...data(),traces:{items:[row],total_matching:1,next_before_id:null}}));
   await current;
-  assert.match(drawerBody.innerHTML,/实测真正帮到/);
+  assert.match(ui.stageHtml,/实测真正帮到/);
   pending.get('recalled')(fixtureResponse({...data(),traces:{items:[],total_matching:0,next_before_id:null}}));
   await old;
   assert.equal(E.state.recallStageDrawer.stage,'helpful');
-  assert.match(drawerBody.innerHTML,/共 1 条/);
+  assert.match(ui.stageHtml,/共 1 条/);
   const closing = E.openL3Drawer('open-recall-stage',{stage:'evaluated',title:'已完成归因核验'});
   await until(() => pending.has('evaluated'));
-  E.closeDrawer();
-  const closedHtml = drawerBody.innerHTML;
+  ui.click('close-recall-stage');
+  const closedHtml = E.views['recall-analytics']();
   pending.get('evaluated')(fixtureResponse(data()));
   await closing;
   assert.equal(E.state.recallStageDrawer,null);
-  assert.equal(drawerBody.innerHTML,closedHtml);
+  assert.equal(E.views['recall-analytics'](),closedHtml);
+  assert.equal(ui.drawerCalls,0);
+});
+
+test('Escape closes the stage only outside form inputs; leaving the route, resetting overlays, and switching libraries discard stage state', async () => {
+  let requests = 0;
+  const ui = createRecallWorkspace(async () => {requests++; return fixtureResponse(data());});
+  const {E,doc} = ui;
+  E.state.liveRecallAnalytics = data();
+  E.renderAll();
+  const open = () => E.openL3Drawer('open-recall-stage',{stage:'helpful',title:'实测真正帮到'});
+  const escape = () => {
+    let prevented = false;
+    ui.emit('keydown',{key:'Escape',target:doc.activeElement,preventDefault(){prevented=true;}});
+    return prevented;
+  };
+  ui.scroll.scrollTop = 75;
+  await open();
+  const stage = E.state.recallStageDrawer;
+  for (const tagName of ['INPUT','TEXTAREA','SELECT']) {
+    doc.activeElement = {tagName};
+    assert.equal(escape(),false);
+    assert.equal(E.state.recallStageDrawer,stage);
+  }
+  // Closing must cancel a scheduled search before making another stage request.
+  ui.emit('input',{target:{id:'recall-stage-q',value:'scheduled search'}});
+  doc.activeElement = null;
+  assert.equal(escape(),true);
+  assert.equal(E.state.recallStageDrawer,null);
+  assert.equal(ui.scroll.scrollTop,75);
+  const count = requests;
+  await new Promise(resolve=>setTimeout(resolve,400));
+  assert.equal(requests,count);
+  await open();
+  ui.emit('input',{target:{id:'recall-stage-q',value:'route change'}});
+  E.api.loadTab = async () => {};
+  ui.click('goto-tab',{route:'experiences'});
+  assert.equal(E.state.recallStageDrawer,null);
+  assert.equal(E.state.route,'experiences');
+  const routeCount = requests;
+  await new Promise(resolve=>setTimeout(resolve,400));
+  assert.equal(requests,routeCount);
+  ui.click('goto-tab',{route:'recall-analytics'});
+  await open();
+  ui.emit('input',{target:{id:'recall-stage-q',value:'reset overlays'}});
+  const oldEpoch = E.modalEpoch || 0;
+  E.resetOverlays();
+  assert.equal(E.modalEpoch,oldEpoch+1);
+  assert.equal(E.state.recallStageDrawer,null);
+  const resetCount = requests;
+  await new Promise(resolve=>setTimeout(resolve,400));
+  assert.equal(requests,resetCount);
+  await open();
+  ui.emit('input',{target:{id:'recall-stage-q',value:'library switch'}});
+  E.api.loadOverview = async () => {};
+  await E.api.switchLibrary('bob');
+  assert.equal(E.state.recallStageDrawer,null);
+  assert.equal(E.state.libraryCtx,'bob');
+  const libraryCount = requests;
+  await new Promise(resolve=>setTimeout(resolve,400));
+  assert.equal(requests,libraryCount);
+  assert.equal(ui.drawerCalls,0);
+});
+
+test('late chain modal responses cannot overwrite a newer modal or resurrect a closed modal', async () => {
+  const pending = new Map();
+  const ui = createRecallWorkspace(async url => {
+    const u = new URL(url,'http://fixture');
+    if (u.pathname.endsWith('recall-analytics/chain')) {
+      const id = u.searchParams.get('impression_id');
+      return new Promise(resolve => pending.set(id,resolve));
+    }
+    return fixtureResponse(data());
+  });
+  const {E,modalBody,modalBackdrop} = ui;
+  E.state.liveRecallAnalytics = data();
+  E.renderAll();
+  await E.openL3Drawer('open-recall-stage',{stage:'helpful',title:'实测真正帮到'});
+  const stage = E.state.recallStageDrawer;
+  const resolve = id => {
+    const detail = {...row,id:Number(id),problem:'fixture-chain-'+id};
+    pending.get(id)(fixtureResponse({chain:{impression:detail,experience:detail,receipt:detail,dialogue:{permitted:false},outcome:detail}}));
+  };
+  const first = E.openL3Drawer('open-recall-chain',{id:'37',fromStage:'1'});
+  const second = E.openL3Drawer('open-recall-chain',{id:'24',fromStage:'1'});
+  await until(() => pending.has('37') && pending.has('24'));
+  resolve('24');
+  await second;
+  assert.match(modalBody.innerHTML,/fixture-chain-24/);
+  const recent = modalBody.innerHTML;
+  resolve('37');
+  await first;
+  assert.equal(modalBody.innerHTML,recent);
+  assert.equal(E.state.selectedRecallChainId,'24');
+  const late = E.openL3Drawer('open-recall-chain',{id:'36',fromStage:'1'});
+  await until(() => pending.has('36'));
+  E.closeModal();
+  E.openModal('ordinary modal','<p>ordinary modal contents</p>');
+  const other = modalBody.innerHTML;
+  resolve('36');
+  await late;
+  assert.equal(modalBody.innerHTML,other);
+  assert.equal(E.state.selectedRecallChainId,null);
+  assert.equal(E.state.recallStageDrawer,stage);
+  assert.ok(modalBackdrop.classList.contains('open'));
+  E.closeModal();
+  assert.ok(!modalBackdrop.classList.contains('open'));
+  assert.match(E.views['recall-analytics'](),/id="ra-stage-view"/);
+  assert.equal(ui.drawerCalls,0);
+});
+
+test('history jump from chain closes both overlays before resolving session; only a successful jump leaves the stage', async () => {
+  let found = false;
+  const closed = [];
+  const ui = createRecallWorkspace(async url => {
+    const u = new URL(url,'http://fixture');
+    if (u.pathname.endsWith('/history')) {
+      assert.equal(u.searchParams.get('view'),'resolve_session');
+      assert.equal(u.searchParams.get('session_id'),row.session_id);
+      assert.deepEqual(closed.slice(-2),['modal','drawer']);
+      assert.ok(!ui.modalBackdrop.classList.contains('open'));
+      assert.ok(!ui.drawerBackdrop.classList.contains('open'));
+      return fixtureResponse(found ? {found:true,block:{block_id:'resolved-session',project:row.project}} : {found:false});
+    }
+    if (u.pathname.endsWith('/recall-analytics/chain'))
+      return fixtureResponse({chain:{impression:row,experience:row,receipt:row,dialogue:{permitted:true},outcome:row}});
+    return fixtureResponse(data());
+  });
+  const {E} = ui;
+  const closeModal = E.closeModal, closeDrawer = E.closeDrawer;
+  E.closeModal = () => {closed.push('modal');closeModal();};
+  E.closeDrawer = () => {closed.push('drawer');closeDrawer();};
+  let warnings = 0, fetchedHistory = false;
+  E.toast = (_text,kind) => {if(kind === 'warn')warnings++;};
+  E.api.loadHistory = async () => {fetchedHistory = true;};
+  E.api.loadBlockTurns = async () => {};
+  E.api.ensureHistoryRecallLoaded = async () => true;
+  E.state.liveRecallAnalytics = data();
+  E.renderAll();
+  await E.openL3Drawer('open-recall-stage',{stage:'helpful',title:'实测真正帮到'});
+  const stage = E.state.recallStageDrawer;
+  const openChain = () => E.openL3Drawer('open-recall-chain',{id:'37',fromStage:'1'});
+  const jump = () => ui.click('open-delivery-session',{session:row.session_id,project:row.project,impressionId:'37'});
+  await openChain();
+  assert.match(ui.modalBody.innerHTML,/data-act="open-delivery-session"/);
+  jump();
+  await until(()=>warnings===1,'missing-session warning not shown');
+  assert.equal(E.state.route,'recall-analytics');
+  assert.equal(E.state.recallStageDrawer,stage);
+  assert.match(ui.stageHtml,/<table class="ra-drill-table"/);
+  found = true;
+  await openChain();
+  jump();
+  await until(()=>fetchedHistory && E.state.selectedBlockId==='resolved-session');
+  assert.equal(E.state.route,'history');
+  assert.equal(E.state.recallStageDrawer,null);
+  assert.equal(E.state.histFocusRecallId,37);
+  assert.equal(ui.drawerCalls,0);
 });
 
 test('sso-session cleanState preserves recallFilters defaults and recallScope under HTTP mode', () => {
@@ -423,4 +758,18 @@ test('sso-session cleanState preserves recallFilters defaults and recallScope un
   assert.equal(E.state.recallFilters.days, '30');
   assert.equal(E.state.recallFilters.client, 'all');
   assert.equal(E.state.recallBoardTab, 'helpful');
+});
+
+test('stage drill-down opens the full-width in-page table without a side drawer', async () => {
+  const E = createClient(async () => fixtureResponse(data()));
+  E.state.liveRecallAnalytics = data();
+  E.renderAll = () => {};
+  let drawerCalls = 0;
+  E.openDrawer = () => { drawerCalls++; };
+  await E.openL3Drawer('open-recall-stage',{stage:'helpful',title:'Helpful'});
+  assert.equal(drawerCalls,0,'stage drill-down must not open a side drawer');
+  const html = E.views['recall-analytics']();
+  assert.match(html,/id="ra-stage-view"/);
+  assert.match(html,/class="ra-drill-table"/);
+  assert.match(html,/class="ra-stage-tabs"/);
 });

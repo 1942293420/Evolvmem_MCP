@@ -94,12 +94,33 @@
   }
 
   let recallStageSearchTimer = null;
+  E.cancelRecallStageSearch = function () {
+    clearTimeout(recallStageSearchTimer);
+    recallStageSearchTimer = null;
+  };
+  function clearRecallStage() {
+    E.cancelRecallStageSearch();
+    E.state.recallStageDrawer = null;
+  }
+
+  // The shared data reset lives in state-and-data.js. Clear the shell's search
+  // timer as well, including when a caller resets live data directly.
+  const clearLiveData = E.clearLiveData;
+  if (typeof clearLiveData === "function") {
+    E.clearLiveData = function () {
+      clearRecallStage();
+      if (E.state.selectedRecallChainId != null) E.closeModal();
+      return clearLiveData();
+    };
+  }
 
   E.resetOverlays = function () {
-    clearTimeout(recallStageSearchTimer);
-    E.state.recallStageDrawer = null;
+    clearRecallStage();
+    E.state.selectedRecallChainId = E.state.recallChainDetail = null;
+    E.state.recallChainLoading = false;
     E.pendingHistoryDelete = null;
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
+    E.modalEpoch = (E.modalEpoch || 0) + 1;
     if (!root.document) return;
     for (const kind of ["modal", "drawer"]) {
       backdrop(kind)?.classList.remove("open");
@@ -110,8 +131,6 @@
   };
 
   E.openDrawer = function (title, html, subLabel) {
-    E.state.selectedRecallChainId = E.state.recallChainDetail = null;
-    E.state.recallChainLoading = false;
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (typeof root.document === "undefined") return;
     const subEl = root.document.getElementById("drawer-sub");
@@ -122,16 +141,15 @@
   };
 
   E.closeDrawer = function () {
-    clearTimeout(recallStageSearchTimer);
-    E.state.recallStageDrawer = null;
-    E.state.selectedRecallChainId = E.state.recallChainDetail = null;
-    E.state.recallChainLoading = false;
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (typeof root.document === "undefined") return;
     dismissOverlay("drawer");
   };
 
   E.openModal = function (title, html) {
+    E.modalEpoch = (E.modalEpoch || 0) + 1;
+    E.state.selectedRecallChainId = E.state.recallChainDetail = null;
+    E.state.recallChainLoading = false;
     if (typeof root.document === "undefined") return;
     root.document.getElementById("modal-title").textContent = title;
     root.document.getElementById("modal-body").innerHTML = html;
@@ -139,6 +157,9 @@
   };
 
   E.closeModal = function () {
+    E.modalEpoch = (E.modalEpoch || 0) + 1;
+    E.state.selectedRecallChainId = E.state.recallChainDetail = null;
+    E.state.recallChainLoading = false;
     E.pendingHistoryDelete = null;
     if (E.session && E.captureExperienceEditorDraft && E.captureExperienceEditorDraft()?.unknown) E.session.save();
     if (typeof root.document === "undefined") return;
@@ -368,7 +389,7 @@
       const projY = oldProj && same ? oldProj.scrollTop : 0;
       const listY = oldList && same ? oldList.scrollTop : 0;
       const splitListY = oldSplitList && same ? oldSplitList.scrollTop : 0;
-      const stageY = oldStage && same && lastRenderRoute === s.route ? oldStage.scrollTop : 0;
+      const stageY = o.stageScrollTop ?? (oldStage && same && lastRenderRoute === s.route ? oldStage.scrollTop : 0);
 
       const isNormalLive = (!E.session || (E.session.isReady() && E.session.dataReady)) &&
         s.simMode === "normal" &&
@@ -497,20 +518,29 @@
       }
       if (ds.expid) { s.expSubtab = "list"; s.selectedExpId = ds.expid; }
       s.simMode = "normal";
+      if (s.route !== "recall-analytics") {
+        clearRecallStage();
+        if (s.selectedRecallChainId != null) E.closeModal();
+      }
       E.closeDrawer();
       if (!ds.fromHash && typeof root.location !== "undefined") root.location.hash = "#" + s.route;
       if (s.apiMode === "live" && E.api) E.api.loadTab(s.route);
       return true;
     }
-    if (act === "set-sim") { if (E.session) return false; s.simMode = ds.mode || "normal"; E.closeDrawer(); return true; }
+    if (act === "set-sim") { if (E.session) return false; s.simMode = ds.mode || "normal"; clearRecallStage(); E.closeDrawer(); return true; }
     if (act === "recall-board") { s.recallBoardTab = ds.tab === "noise" ? "noise" : "helpful"; return true; }
-    if (["recall-stage-back", "recall-stage-subfilter", "recall-stage-more", "recall-stage-retry", "recall-apply-stage-filter"].includes(act)) {
+    if (act === "close-recall-stage") {
       const st = s.recallStageDrawer;
       if (!st?.open) return false;
-      if (act === "recall-stage-back") {
-        E.showRecallStageDrawer();
-      } else if (act === "recall-stage-subfilter") {
-        clearTimeout(recallStageSearchTimer);
+      pendingRenderOpts = {stageScrollTop: st.overviewScrollTop || 0};
+      clearRecallStage();
+      return true;
+    }
+    if (["recall-stage-subfilter", "recall-stage-more", "recall-stage-retry", "recall-apply-stage-filter"].includes(act)) {
+      const st = s.recallStageDrawer;
+      if (!st?.open) return false;
+      if (act === "recall-stage-subfilter") {
+        E.cancelRecallStageSearch();
         if (ds.key === "reset") Object.assign(st, {client: "", channel: "", q: "", searchEdited: false});
         else if (["client", "channel"].includes(ds.key)) st[ds.key] = st[ds.key] === ds.value ? "" : (ds.value || "");
         else return false;
@@ -523,7 +553,7 @@
         E.reloadRecallStageDrawer();
       } else {
         const stage = st.stage;
-        E.closeDrawer();
+        clearRecallStage();
         if (["all", "recalled", "delivered", "evaluated", "adopted", "helpful", "failed", "not_used",
           "inapplicable", "unused", "unknown", "offered_only", "legacy_unverified"].includes(stage)) {
           s.recallFilters.verdict = stage;
@@ -1386,6 +1416,7 @@
     }
     if (act === "open-delivery-session") {
       if (s.apiMode === "live" && E.api && typeof E.api.openHistorySession === "function") {
+        E.closeModal();
         E.closeDrawer();
         E.toast("正在定位当时会话…", "info");
         E.api.openHistorySession(ds.session || "", ds.project || "", ds.impressionId || "", ds.historyOwner).then(function (r) {
@@ -1424,7 +1455,7 @@
       return false;
     }
     if (act === "open-cmd") { E.openCmdPalette(); return false; }
-    if (act === "reset-demo") { E.state = E.createInitialState(); E.closeDrawer(); E.toast("演示状态已恢复默认"); return true; }
+    if (act === "reset-demo") { clearRecallStage(); E.state = E.createInitialState(); E.closeDrawer(); E.toast("演示状态已恢复默认"); return true; }
     if (act.indexOf("pm-") === 0 && typeof E.handleProjectManagerAction === "function") {
       return E.handleProjectManagerAction(act, ds, function (opts) { pendingRenderOpts = opts; });
     }
@@ -1526,7 +1557,8 @@
         st.loading = true;
         clearTimeout(recallStageSearchTimer);
         recallStageSearchTimer = setTimeout(() => {
-          if (E.state === s && s.recallStageDrawer === st && st.open) E.reloadRecallStageDrawer();
+          recallStageSearchTimer = null;
+          if (E.state === s && s.recallStageDrawer === st && st.open && s.route === "recall-analytics") E.reloadRecallStageDrawer();
         }, 280);
         return;
       }
@@ -1633,7 +1665,12 @@
       }
       if (!kind) {
         const utilities = ev.key === "Escape" && doc.querySelector(".topbar-utilities[open]");
-        if (utilities) { ev.preventDefault(); utilities.open = false; utilities.querySelector("summary")?.focus(); }
+        if (utilities) { ev.preventDefault(); utilities.open = false; utilities.querySelector("summary")?.focus(); return; }
+        if (ev.key === "Escape" && E.state.route === "recall-analytics" && E.state.recallStageDrawer?.open &&
+            !["INPUT", "TEXTAREA", "SELECT"].includes(doc.activeElement?.tagName)) {
+          ev.preventDefault();
+          if (E.applyAction("close-recall-stage", {})) E.renderAll();
+        }
         return;
       }
       if (ev.key === "Escape") {

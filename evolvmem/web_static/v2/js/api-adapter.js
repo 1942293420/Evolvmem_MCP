@@ -29,6 +29,8 @@
   function clearLiveData() {
     ++recallEpoch;
     clearTimeout(recallTimer);
+    E.cancelRecallStageSearch?.();
+    if (E.state.selectedRecallChainId != null) E.closeModal?.();
     E.state.liveRecallAnalytics = E.state.recallChainDetail = E.state.selectedRecallChainId = E.state.recallStageDrawer = null;
     E.state.recallLoading = E.state.recallChainLoading = false;
     inboxEpoch++;
@@ -1182,8 +1184,8 @@
             {line: 2, role: "assistant", text: "已逐页核对游标和总条数，三页齐全。"}]} };
       }
       if (s.apiMode !== "live") return null;
-      const drawerEpoch = E.drawerEpoch;
-      const valid = () => drawerEpoch === E.drawerEpoch;
+      const modalEpoch = E.modalEpoch;
+      const valid = () => modalEpoch === E.modalEpoch;
       const res = await req("GET", "/recall-analytics/chain" + qs({
         owner_id: s.libraryCtx, scope: s.recallScope, impression_id: id
       }), undefined, valid, {preserveOnError: true});
@@ -1337,6 +1339,8 @@
         return { ok: true, found: false };
       }
       const blk = res.data.block;
+      E.cancelRecallStageSearch?.();
+      s.recallStageDrawer = null;
       s.route = "history";
       s.histSubtab = "browse";
       s.histOnlyRecalled = false;
