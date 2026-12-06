@@ -32,6 +32,16 @@
       <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，一键跳入历史对话并聚焦到当时召回位置</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及独立计量的轻量 AI 语义复核（仅对未知片段给带行号参考结论）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
+    <h3>从客户端召回到实际效果</h3>
+    <p>Antigravity 在会话启动和提问时运行本机钩子。模型收到经验与项目上下文，聊天区同步显示本次命中的经验标题和报错避坑提醒。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
+    <div class="diagram-flow" role="img" aria-label="召回实效的五个阶段">
+      <div class="diagram-node"><strong>检索命中</strong><small>记录触发通道、顺位和匹配分数</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>确认送达 AI</strong><small>核对交付回执与时间</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>归因核验</strong><small>关联反馈或当轮对话证据</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>实际采纳</strong><small>有依据确认 AI 使用了经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>真正帮到</strong><small>已采纳并取得成功结果</small></div>
+    </div>
+    <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况。按客户端、通道、项目或分类下钻，再打开单次记录，对照经验、回执和有权读取的对话摘录。历史未回执单列，各项比率均可核对分子和分母。</p>
     <h3>可信反馈怎样影响主动推荐</h3>
     <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
       <div class="diagram-node"><strong>核对结果</strong><small>归档证据、Agent 显式回报与本人人工校准计入可信票（同会话最多一票）；AI 语义复核仅供参考，不自动触发休眠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

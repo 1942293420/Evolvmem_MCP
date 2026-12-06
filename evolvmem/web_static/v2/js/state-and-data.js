@@ -6,6 +6,7 @@
     { id: "overview", label: "态势总览", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="4" y="4" width="6" height="6" rx="1.2"/><rect x="14" y="4" width="6" height="6" rx="1.2"/><rect x="4" y="14" width="6" height="6" rx="1.2"/><rect x="14" y="14" width="6" height="6" rx="1.2"/></svg>' },
     { id: "review-inbox", label: "审阅箱", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>' },
     { id: "experiences", label: "经验库", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>' },
+    { id: "recall-analytics", label: "召回实效", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 6-7"/></svg>' },
     { id: "projects", label: "项目管理", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>' },
     { id: "history", label: "历史会话", plan: false, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>' },
     { id: "evolution", label: "进化工坊", plan: true, icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3v4m0 10v4M5.6 5.6l2.8 2.8m7.2 7.2l2.8 2.8M3 12h4m10 0h4M5.6 18.4l2.8-2.8m7.2-7.2l2.8-2.8"/><circle cx="12" cy="12" r="3"/></svg>' },
@@ -17,6 +18,7 @@
     { id: "overview", label: "M1 全景态势与拓扑", tab: "overview", stage: "Stage 1–7", status: "live", desc: "多智能体神经同步总线、系统总框架与实时动态" },
     { id: "review-inbox", label: "M2 L4 双轨审阅箱", tab: "review-inbox", stage: "Stage 2/3/BACK", status: "live", desc: "新会话与旧聊天独立队列、影子盲审与人工裁决" },
     { id: "experiences", label: "M3 个人经验库 v2", tab: "experiences", sub: "list", stage: "Stage 2/4", status: "live", desc: "四分类经验浏览、手工快速录入与按模型回滚" },
+    { id: "recall-analytics", label: "M3b 经验召回与实效统计", tab: "recall-analytics", stage: "Stage 6", status: "live", desc: "独立全链路五阶转化漏斗、多维数据统计面板、客户端拆解与单次召回五步追踪" },
     { id: "pipelines", label: "M4 提取流水线与清洗", tab: "experiences", sub: "pipelines", stage: "Stage 3/4/BACK", status: "thin", desc: "双轨预算队列、五阶漏斗、LLM 计量账本与冷备档案" },
     { id: "projects", label: "项目管理中心", tab: "projects", stage: "Stage 5", status: "live", desc: "正式项目建档、待确认历史项目整理与可撤回迁库审计" },
     { id: "history", label: "M5 PG 历史与捕获", tab: "history", stage: "Stage 5", status: "live", desc: "多端会话检索、原文对话阅读与跨端续接租约" },
@@ -60,9 +62,50 @@
     evolvmem_history_migration: "未归属历史迁移库"
   };
 
+  E.defaultRecallFilters = () => ({
+    days: "30", client: "all", channel: "all", project: "all", category: "all",
+    verdict: "all", noteId: "", q: ""
+  });
+
+  // One synthetic delivery, exclusively for the offline sandbox.
+  E.demoRecallAnalytics = function () {
+    if (E.state.apiMode !== "sandbox") return null;
+    const date = new Date().toISOString().slice(0, 10);
+    const row = { id: 1, note_id: "demo-pagination", has_note: true, owner_id: "owner_main",
+      problem: "如何核对分页是否完整？", solution: "逐页读取游标，核对总条数。", reusable_experience: "以返回的下一页游标判断是否继续。",
+      category: "数据经验", kind: "procedure", created_at: date + "T03:00:00Z", delivered_at: date + "T03:00:01Z",
+      delivery_state: "delivered", delivery_id: "demo-delivery", delivery_evidence: "演示回执", session_id: "demo-session",
+      project: "演示项目", agent_client: "antigravity", resolved_client: "antigravity", client_inferred: false,
+      model: "演示模型", channel: "prompt-submit", rank: 1, score: 0.82, match_types: ["keyword"],
+      adoption: "used", outcome: "success", reason: "owner_manual_feedback", note: "已核对三页记录。",
+      check_status: "manual_verified", evidence_lines: [2], can_rate: false };
+    const f = E.state.recallFilters;
+    const matches = (key, value) => f[key] === "all" || f[key] === value;
+    const show = matches("client", row.resolved_client) && matches("channel", row.channel) &&
+      matches("project", row.project) && matches("category", row.category) && ["all","helpful","adopted"].includes(f.verdict) &&
+      (!f.noteId || f.noteId === row.note_id) && Object.values(row).join(" ").toLowerCase().includes(f.q.trim().toLowerCase());
+    const n = Number(show), rate = show ? 1 : null;
+    const funnel = { recalled_total: n, offered_only_total: 0, delivered_total: n, evaluated_total: n, adopted_total: n,
+      helpful_total: n, failed_total: 0, used_unverified_total: 0, not_used_total: 0, inapplicable_total: 0,
+      unknown_total: 0, legacy_unverified_total: 0, distinct_notes: n, distinct_sessions: n, delivery_rate: rate,
+      evaluation_coverage_rate: rate, adoption_rate_delivered: rate, adoption_rate_evaluated: rate,
+      helpful_rate_delivered: rate, helpful_rate_adopted: rate, noise_rate_delivered: show ? 0 : null };
+    const group = key => show ? [{ key, label: key, ...funnel }] : [];
+    return { scope: E.state.recallScope, is_owner: E.canWrite(), funnel, days: Number(f.days),
+      verification_sources: { owner_manual_feedback: n },
+      filter_options: { clients: [row.resolved_client], channels: [row.channel], projects: [row.project], categories: [row.category] },
+      by_client: group(row.resolved_client), by_channel: group(row.channel), by_project: group(row.project), by_category: group(row.category),
+      daily_trend: [{date, recalled:n, delivered:n, adopted:n, helpful:n, unused:0, unknown:0}],
+      leaderboards: {top_helpful: show ? [{...row, ...funnel}] : [], high_noise: []},
+      traces: { items: show ? [row] : [], total_matching: n, next_before_id: null } };
+  };
+
   function initialData() {
     return {
       route: "overview",
+      recallScope: "my_agent", recallFilters: E.defaultRecallFilters(), liveRecallAnalytics: null,
+      recallLoading: false, recallBoardTab: "helpful", recallChainDetail: null,
+      recallChainLoading: false, selectedRecallChainId: null,
       theme: "light",
       libraryCtx: "owner_main",
       apiMode: "sandbox",
@@ -529,6 +572,10 @@
   E.clearLiveData = function () {
     const s = E.state;
     s.gateControlPending = null;
+    s.liveRecallAnalytics = s.recallChainDetail = s.selectedRecallChainId = null;
+    s.recallLoading = s.recallChainLoading = false;
+    s.recallFilters = E.defaultRecallFilters();
+    s.recallScope = s.libraryCtx === s.ownerId ? "my_agent" : "library";
     s.handbookView = null;
     s.pitfallBindingView = null;
     s.histProjectQuery = ""; s.histProjectOpen = false; s.histProjectActiveIndex = -1;

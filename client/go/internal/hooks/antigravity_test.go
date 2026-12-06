@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -23,11 +24,34 @@ func TestCleanAntigravityPrompt(t *testing.T) {
 	}
 }
 
+func TestAgyHookCommandWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows command shell quoting")
+	}
+	got := agyHookCommand(`C:\Program Files\EvolvMem\bootstrap.exe`, "session-start")
+	want := `cmd.exe /d /v:off /s /c ""C:\Program Files\EvolvMem\bootstrap.exe" agy-hook session-start"`
+	if got != want || strings.Contains(got, `\"`) {
+		t.Fatalf("invalid cmd.exe quoting: %q", got)
+	}
+}
+
+func assertAgyUserMarkdown(t *testing.T, out map[string]any, expected string) {
+	t.Helper()
+	steps := out["injectSteps"].([]any)
+	msg := steps[0].(map[string]any)["systemMessage"].(map[string]any)
+	metadata, _ := msg["metadata"].(map[string]any)
+	actual, _ := metadata["user_markdown"].(string)
+	if !strings.Contains(actual, expected) {
+		t.Fatalf("user_markdown %q does not contain %q", actual, expected)
+	}
+}
+
 func TestAntigravityHooks_DedupAndDeferredPitfall(t *testing.T) {
 	clientHome := t.TempDir()
 	wsDir := t.TempDir()
 
 	var recallCalls int
+	var receipts []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var rpc struct {
 			Params struct {
@@ -57,6 +81,7 @@ func TestAntigravityHooks_DedupAndDeferredPitfall(t *testing.T) {
 				}
 			}
 		case "experience_delivery_confirm":
+			receipts = append(receipts, rpc.Params.Arguments["surface"].(string))
 			res = map[string]any{"authenticated_user": "user-1", "ok": true}
 		}
 		txt, _ := json.Marshal(res)
@@ -90,6 +115,8 @@ func TestAntigravityHooks_DedupAndDeferredPitfall(t *testing.T) {
 	if !ok || len(steps) != 1 {
 		t.Fatalf("expected injectSteps on SessionStart: %#v", startOut)
 	}
+	assertAgyUserMarkdown(t, startOut, "✦ **EvolvMem 已接入当前会话**")
+	assertAgyUserMarkdown(t, startOut, "启动召回 **1** 条经验：1.「Tip」")
 
 	// 2. First PreInvocation recalls once
 	pre1 := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
@@ -100,6 +127,7 @@ func TestAntigravityHooks_DedupAndDeferredPitfall(t *testing.T) {
 	if len(pre1["injectSteps"].([]any)) != 1 || recallCalls != 1 {
 		t.Fatalf("expected recall on first PreInvocation: calls=%d out=%#v", recallCalls, pre1)
 	}
+	assertAgyUserMarkdown(t, pre1, "本轮召回 1 条相关经验**：1.「Tip」")
 
 	// 3. Second PreInvocation in same turn (different metadata timestamp, same prompt) dedupes
 	pre2 := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
@@ -121,6 +149,9 @@ func TestAntigravityHooks_DedupAndDeferredPitfall(t *testing.T) {
 	if len(ptu) != 0 {
 		t.Fatalf("PostToolUse must return empty object, got %#v", ptu)
 	}
+	if got := strings.Join(receipts, ","); got != "session-start,prompt-submit" {
+		t.Fatalf("unexpected receipts before deferred injection: %s", got)
+	}
 
 	// 5. Next PreInvocation (even with same prompt) injects deferred pitfall once and clears it
 	pre3 := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
@@ -135,6 +166,10 @@ func TestAntigravityHooks_DedupAndDeferredPitfall(t *testing.T) {
 	sysMsg := steps3[0].(map[string]any)["systemMessage"].(map[string]any)["systemMessage"].(string)
 	if !strings.Contains(sysMsg, "pit-1") {
 		t.Fatalf("expected pit-1 in deferred injection: %q", sysMsg)
+	}
+	assertAgyUserMarkdown(t, pre3, "报错即时避坑提醒已注入")
+	if got := strings.Join(receipts, ","); got != "session-start,prompt-submit,instant-trigger" {
+		t.Fatalf("missing deferred delivery receipt: %s", got)
 	}
 	pre4 := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
 		ConversationID: "cid-1",

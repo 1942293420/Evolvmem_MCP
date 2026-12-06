@@ -21,11 +21,16 @@
   function viewKey() { return E.state.libraryCtx + ":" + (E.state.libraryEpoch || 0); }
   let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0, evolutionEpoch = 0;
   let inboxEpoch = 0;
+  let recallEpoch = 0, recallTimer = null;
   const reviewSubmissions = new Map();
   function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histGrouping,s.histIncludeChildren,s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
   function historyDateQuery(){return {date_from:E.state.histDateFrom || "",date_to:E.state.histDateTo || ""};}
   function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
   function clearLiveData() {
+    ++recallEpoch;
+    clearTimeout(recallTimer);
+    E.state.liveRecallAnalytics = E.state.recallChainDetail = E.state.selectedRecallChainId = null;
+    E.state.recallLoading = E.state.recallChainLoading = false;
     inboxEpoch++;
     E.state.inboxCursors = []; E.state.inboxNext = null; E.state.inboxView = "actionable"; E.state.revealedProposal = null;
     E.state.expTotal = null; E.state.expCategoryCounts = null; E.state.expDiagnostics = null; E.state.expLoading = false; E.state.expOffset = 0;
@@ -229,6 +234,9 @@
           s.libraryCtx = s.ownerId;
           if(E.session)E.session.discardDraft();
         } else s.libraryCtx = wantedLibrary;
+        s.recallScope = s.libraryCtx === s.ownerId ? "my_agent" : "library";
+        s.recallBoardTab = "helpful";
+        if (root.location.hash === "#recall-analytics") s.route = "recall-analytics";
         this.syncLibrarySelect();
         await this.loadOverview();
         if(!current())return true;
@@ -262,7 +270,7 @@
       if (targetRoute) {
         s.route = targetRoute;
       } else if (library !== s.ownerId && targetLib) {
-        const expOnly = ["experiences", "evolution", "skills", "delivery"];
+        const expOnly = ["experiences", "recall-analytics", "evolution", "skills", "delivery"];
         const histOnly = ["history", "projects", "attribution"];
         const ownerOps = ["review-inbox", "pipelines"];
         const canOps = !!(s.currentUser && s.currentUser.is_admin === true && targetLib.can_read_experience);
@@ -491,6 +499,7 @@
       if (E.state.apiMode !== "live") return;
       E.state.apiError = null;
       if (route === "overview") await this.loadOverview();
+      else if (route === "recall-analytics") await this.loadRecallAnalytics();
       else if (route === "review-inbox") await this.loadInbox();
       else if (route === "pipelines" || (route === "experiences" && E.state.expSubtab === "pipelines")) {
         await this.loadPipeline();
@@ -1113,6 +1122,65 @@
       return true;
     },
 
+    async loadRecallAnalytics(opts = {}) {
+      const s = E.state;
+      if (s.apiMode !== "live") return;
+      clearTimeout(recallTimer);
+      const epoch = ++recallEpoch, ctx = requestContext();
+      const valid = () => epoch === recallEpoch && currentRequest(ctx) && s.route === "recall-analytics";
+      const {noteId, ...filters} = s.recallFilters;
+      const previous = opts.beforeId ? s.liveRecallAnalytics?.traces : null;
+      s.recallLoading = true;
+      const res = await req("GET", "/recall-analytics" + qs({...filters, days: filters.days || "30", note_id: noteId,
+        owner_id: s.libraryCtx, scope: s.recallScope, before_id: opts.beforeId}), undefined, valid);
+      if (!valid()) return;
+      s.recallLoading = false;
+      if (res.status === 200 && res.data.ok) {
+        if (previous) res.data.traces.items = previous.items.concat(res.data.traces.items);
+        s.liveRecallAnalytics = res.data;
+        s.recallScope = res.data.scope;
+      }
+      E.renderAll();
+    },
+
+    scheduleRecallSearch() {
+      ++recallEpoch;
+      clearTimeout(recallTimer);
+      E.state.recallLoading = true;
+      const ctx = requestContext();
+      recallTimer = setTimeout(() => {
+        if (currentRequest(ctx) && E.state.route === "recall-analytics") this.loadRecallAnalytics();
+      }, 280);
+    },
+
+    async fetchRecallChain(id) {
+      const s = E.state;
+      if (s.apiMode === "sandbox") {
+        const row = E.demoRecallAnalytics().traces.items.find(item => item.id === Number(id));
+        if (!row) return null;
+        return { impression: row, experience: row, receipt: {...row, latency_ms: 1000}, outcome: row,
+          dialogue: {permitted: true, available: true, evidence_lines: [2], messages: [
+            {line: 1, role: "user", text: "三页记录都读到了吗？"},
+            {line: 2, role: "assistant", text: "已逐页核对游标和总条数，三页齐全。"}]} };
+      }
+      if (s.apiMode !== "live") return null;
+      const drawerEpoch = E.drawerEpoch;
+      const valid = () => drawerEpoch === E.drawerEpoch;
+      const res = await req("GET", "/recall-analytics/chain" + qs({
+        owner_id: s.libraryCtx, scope: s.recallScope, impression_id: id
+      }), undefined, valid, {preserveOnError: true});
+      return res.status === 200 && res.data.ok ? res.data.chain : null;
+    },
+
+    async refreshRecallAfterFeedback(id) {
+      if (E.state.route !== "recall-analytics") return;
+      const ctx = requestContext();
+      await this.loadRecallAnalytics();
+      if (currentRequest(ctx) && String(E.state.selectedRecallChainId) === String(id)) {
+        await E.openL3Drawer("open-recall-chain", {id});
+      }
+    },
+
     async fetchDeliveryRecords(opts) {
       const scope=requestContext();
       if (E.state.apiMode !== "live") return null;
@@ -1156,6 +1224,8 @@
           if (res.data.recall_stats) exp.recallStats = res.data.recall_stats;
         }
       }
+      await this.refreshRecallAfterFeedback(impressionId);
+      if (!currentRequest(scope)) return null;
       if (item && syncHistoryRecallItem(item) && E.state.route === "history") {
         E.renderAll();
       }
@@ -1179,6 +1249,8 @@
       if (res.status !== 200 || !res.data || !res.data.ok) {
         return { ok: false, status: res.status, error: (res.data && (res.data.detail || res.data.error)) || String(res.status) };
       }
+      await this.refreshRecallAfterFeedback(impressionId);
+      if (!currentRequest(scope)) return null;
       if (res.data.item && syncHistoryRecallItem(res.data.item) && E.state.route === "history") {
         E.renderAll();
       }
@@ -1226,9 +1298,14 @@
       return !hasLater();
     },
 
-    async openHistorySession(sessionId, projectHint, focusImpressionId) {
-      const scope = requestContext();
+    async openHistorySession(sessionId, projectHint, focusImpressionId, historyOwner) {
       if (E.state.apiMode !== "live" || !sessionId) return { ok: false, found: false };
+      if (historyOwner && historyOwner !== E.state.libraryCtx) {
+        const allowed = E.state.availableLibraries?.some(lib => lib.id === historyOwner &&
+          (lib.id === E.state.ownerId || lib.can_read_history));
+        if (!allowed || !await this.switchLibrary(historyOwner, "history")) return {ok: false, found: false};
+      }
+      const scope = requestContext();
       const s = E.state;
       const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
       const res = await req("GET", "/history" + qs({ view: "resolve_session", session_id: sessionId, owner_id: oid }));

@@ -88,6 +88,7 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
         receipt_root = Path(self.data_dir) if self.data_dir else pg_config.cas_root
         self.delivery = TransportReceipts(receipt_root / "mcp-delivery-receipts", self._exp_settings)
         self._lock = threading.Lock()
+        self._session_clients: dict[str, dict[str, str]] = {}
         self._principal_to_user: dict[str, str] = {}
         self._cred_meta: dict[str, dict[str, str]] = {}
         self._config_path = Path(config_path).expanduser() if config_path else None
@@ -194,7 +195,37 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
             env_override["EVOLVMEM_EXPERIENCE_PG_CONFIG"] = self.experience_config_path
         return load_pg_experience_settings(env_override)
 
-    def _handle_tool(self, user_id: str, identity: RequestIdentity, name: str, args: dict[str, Any], timeout_ms: int, *, deadline=None) -> dict[str, Any]:
+    @staticmethod
+    def _client_fields(info):
+        if not isinstance(info, dict):
+            return {}
+        return {key: info[key].strip()[:size] for key, size in
+                (("name", 256), ("model", 128), ("version", 64))
+                if isinstance(info.get(key), str) and info[key].strip()}
+
+    @staticmethod
+    def _client_cache_key(identity, session_id):
+        # Clients can supply their own transport session ID. Isolate it by credential identity.
+        return json.dumps([identity.principal_id, identity.device_id, session_id])
+
+    def _resolve_attribution(self, user_id, identity, *, session_id=None, client_hint=None, args=None):
+        info = {}
+        if session_id:
+            key = self._client_cache_key(identity, session_id)
+            with self._lock:
+                info.update(self._session_clients.get(key, {}))
+        info.update(self._client_fields(client_hint))
+        if not info.get("name") and args:
+            constraints = args.get("constraints")
+            fallback = self._client_fields({"name": args.get("client")})
+            if not fallback and isinstance(constraints, dict):
+                fallback = self._client_fields({"name": constraints.get("client")})
+            info.update(fallback)
+        return resolve_mcp_client_info(info or None, actor=user_id, device_id=identity.device_id,
+                                       default_client="unified-mcp")
+
+    def _handle_tool(self, user_id: str, identity: RequestIdentity, name: str, args: dict[str, Any],
+                     timeout_ms: int, *, deadline=None, session_id=None, client_hint=None) -> dict[str, Any]:
         if name == "experience_delivery_list":
             with open_experience_conn(self._exp_settings(), role="reader") as conn:
                 return list_deliveries(conn, user_id, args)
@@ -227,7 +258,7 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
                 if str(exc) == "pg_experience_unconfigured":
                     return {"results": [], "cases": [], "methods": [], "count": 0, "llm_calls": 0}
                 raise LanError("pg_experience_unavailable") from exc
-            attr = resolve_mcp_client_info(None, actor=user_id, default_client="unified-mcp")
+            attr = self._resolve_attribution(user_id, identity, session_id=session_id, client_hint=client_hint, args=args)
             until = deadline if deadline is not None else time.monotonic() + min(timeout_ms, 1800)/1000
             owners, acl_reason = self._experience_owners(user_id, until)
             if args.get("surface") == "instant-trigger" and not args.get("project") and args.get("workspace_key"):
@@ -251,7 +282,7 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
                 tok_sha = hashlib.sha256(req_id.encode("utf-8")).hexdigest()
                 if tok_sha in self.tokens:
                     raise LanError("invalid_request_id")
-            attr = resolve_mcp_client_info(None, actor=user_id, default_client="unified-mcp")
+            attr = self._resolve_attribution(user_id, identity, session_id=session_id, client_hint=client_hint, args=args)
             gate_hook = None
             if name == "experience_propose":
                 verifier = PgHistoryEvidenceVerifier(PgHistoryReader(self.pg_config, user_id=user_id, data_dir=self.data_dir or None))
@@ -338,6 +369,15 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
             return
         if method == "initialize":
             params = request.get("params") or {}
+            if session_id:
+                info = self._client_fields(params.get("clientInfo"))
+                info.update(self._client_fields(client_hint))
+                key = self._client_cache_key(identity, session_id)
+                with self._lock:
+                    self._session_clients.pop(key, None)
+                    if len(self._session_clients) >= 512:
+                        self._session_clients.pop(next(iter(self._session_clients)))
+                    self._session_clients[key] = info
             requested = str(params.get("protocolVersion") or "").strip()
             proto = requested if requested in PROTOCOLS else PROTOCOLS[0]
             publish({
@@ -380,12 +420,10 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
         until = min(t0 + timeout_s, deadline) if deadline is not None else t0 + timeout_s
         timeout_ms = max(1, int((until-t0)*1000))
         try:
-            if tool_name == "experience_recall":
-                user_id = self._resolve_user_id(identity, deadline=until)
-                res = self._handle_tool(user_id, identity, tool_name, args, timeout_ms, deadline=until)
-            else:
-                user_id = self._resolve_user_id(identity)
-                res = self._handle_tool(user_id, identity, tool_name, args, timeout_ms)
+            recall_deadline = until if tool_name == "experience_recall" else None
+            user_id = self._resolve_user_id(identity, deadline=recall_deadline)
+            res = self._handle_tool(user_id, identity, tool_name, args, timeout_ms, deadline=recall_deadline,
+                                    session_id=session_id, client_hint=client_hint)
             if (tool_name == "experience_recall" and time.monotonic() >= until
                     or time.monotonic() - t0 > timeout_s + 0.25):
                 raise TimeoutError("request_deadline_exceeded")

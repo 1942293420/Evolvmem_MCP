@@ -106,6 +106,8 @@
   };
 
   E.openDrawer = function (title, html, subLabel) {
+    E.state.selectedRecallChainId = E.state.recallChainDetail = null;
+    E.state.recallChainLoading = false;
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (typeof root.document === "undefined") return;
     const subEl = root.document.getElementById("drawer-sub");
@@ -116,6 +118,8 @@
   };
 
   E.closeDrawer = function () {
+    E.state.selectedRecallChainId = E.state.recallChainDetail = null;
+    E.state.recallChainLoading = false;
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (typeof root.document === "undefined") return;
     dismissOverlay("drawer");
@@ -230,6 +234,7 @@
     overview: "查看知识库统计与系统流程",
     "review-inbox": "审阅本人库的新会话与旧会话候选",
     experiences: "按分类、来源与关键词查找经验",
+    "recall-analytics": "核对经验的送达、采纳、实际效果与当轮对话",
     history: "按业务项目或文件夹检索、分页阅读原文",
     attribution: "全屏拖拽工作台：将散落项目与工作目录归入统一业务项目",
     evolution: "查看进化能力、自动晋升与采用记录",
@@ -492,6 +497,15 @@
       return true;
     }
     if (act === "set-sim") { if (E.session) return false; s.simMode = ds.mode || "normal"; E.closeDrawer(); return true; }
+    if (act === "recall-board") { s.recallBoardTab = ds.tab === "noise" ? "noise" : "helpful"; return true; }
+    if (["recall-filter", "recall-scope", "recall-reset", "recall-refresh", "recall-more"].includes(act)) {
+      if (act === "recall-filter" && Object.hasOwn(s.recallFilters, ds.key)) s.recallFilters[ds.key] = ds.value;
+      if (act === "recall-scope") s.recallScope = ds.scope === "library" ? "library" : "my_agent";
+      if (act === "recall-reset") s.recallFilters = E.defaultRecallFilters();
+      if (act === "recall-more" && s.recallLoading) return false;
+      if (s.apiMode === "live") E.api.loadRecallAnalytics({beforeId: act === "recall-more" ? ds.before : null});
+      return true;
+    }
     if (act === "select-agent") { s.selectedAgentName = ds.name; return true; }
     if (act === "obs-mode") { s.obsViewMode = ds.val === "distribution" ? "distribution" : "constellation"; pendingRenderOpts = { keepHead: true }; return true; }
     if (act === "star-cat") { s.starCatFilter = ds.val || "all"; pendingRenderOpts = { keepHead: true }; return true; }
@@ -1334,7 +1348,7 @@
       if (s.apiMode === "live" && E.api && typeof E.api.openHistorySession === "function") {
         E.closeDrawer();
         E.toast("正在定位当时会话…", "info");
-        E.api.openHistorySession(ds.session || "", ds.project || "", ds.impressionId || "").then(function (r) {
+        E.api.openHistorySession(ds.session || "", ds.project || "", ds.impressionId || "", ds.historyOwner).then(function (r) {
           if (!current() || !r) return;
           if (!r.found) E.toast("历史归档中暂未找到该会话（可能尚未同步归档或来自未接入归档的客户端）", "warn");
         });
@@ -1403,6 +1417,10 @@
     doc.addEventListener("change", function (ev) {
       const s = E.state;
       const t = ev.target;
+      if (t.dataset?.recallFilter) {
+        if (E.applyAction("recall-filter", {key: t.dataset.recallFilter, value: t.value})) E.renderAll();
+        return;
+      }
       if (t.id === "ctx-lib-sel") {
         if (E.session && !E.session.isReady()) return;
         if (s.apiMode === "live" && E.api) { E.api.switchLibrary(t.value); return; }
@@ -1458,6 +1476,12 @@
     doc.addEventListener("input", function (ev) {
       const s = E.state;
       const t = ev.target;
+      if (t.id === "recall-f-q") {
+        s.recallFilters.q = t.value;
+        if (s.apiMode === "live") E.api.scheduleRecallSearch();
+        else E.renderAll();
+        return;
+      }
       if (t.dataset && t.dataset.reviewNote) {
         const p = s.proposals.find(function (x) { return x.uid === t.dataset.reviewNote; });
         if (p) p.reasonDraft = t.value;

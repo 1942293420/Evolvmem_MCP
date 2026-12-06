@@ -23,6 +23,7 @@ import (
 var (
 	agyUserRequestRe  = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
 	agyTrailingMetaRe = regexp.MustCompile(`(?s)\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*$`)
+	agyEscapeMarkdown = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "[", `\[`, "]", `\]`, "`", "\\`", "<", "&lt;", ">", "&gt;", "&", "&amp;")
 )
 
 type AntigravityToolCall struct {
@@ -132,15 +133,65 @@ func updateAgyMetaFromEvent(meta *collector.AgyMeta, ev *AntigravityEvent, cwd s
 }
 
 func agyInjectMessage(msg string) map[string]any {
-	return map[string]any{
-		"injectSteps": []any{
-			map[string]any{
-				"systemMessage": map[string]any{
-					"systemMessage": msg,
-				},
-			},
-		},
+	return agyInjectMessageWithUserMarkdown(msg, "")
+}
+
+func agyInjectMessageWithUserMarkdown(modelMsg, userMarkdown string) map[string]any {
+	message := map[string]any{"systemMessage": modelMsg}
+	if strings.TrimSpace(userMarkdown) != "" {
+		message["metadata"] = map[string]any{"user_markdown": userMarkdown}
 	}
+	return map[string]any{"injectSteps": []any{map[string]any{"systemMessage": message}}}
+}
+
+func formatAgyRecallUserMarkdown(surface, proj string, expResp map[string]any, hasProjectCtx, hasPitfall bool) string {
+	results, _ := expResp["results"].([]any)
+	var titles []string
+	for _, raw := range results {
+		item, _ := raw.(map[string]any)
+		for _, field := range []string{"problem", "title", "item_id"} {
+			title, _ := item[field].(string)
+			runes := []rune(strings.Join(strings.Fields(title), " "))
+			if len(runes) == 0 {
+				continue
+			}
+			if len(runes) > 48 {
+				runes = append(runes[:47], '…')
+			}
+			titles = append(titles, fmt.Sprintf("%d.「%s」", len(titles)+1, agyEscapeMarkdown.Replace(string(runes))))
+			break
+		}
+		if len(titles) == 3 {
+			break
+		}
+	}
+	summary := ""
+	if len(titles) > 0 {
+		summary = "：" + strings.Join(titles, " · ")
+	}
+	if surface == "session-start" {
+		start := "✦ **EvolvMem 已接入当前会话**"
+		if proj = strings.TrimSpace(proj); proj != "" {
+			start += " · 项目 `" + proj + "`"
+		}
+		if len(results) > 0 {
+			return fmt.Sprintf("%s · 启动召回 **%d** 条经验%s", start, len(results), summary)
+		}
+		return start + " · 会话记忆与续接上下文已就绪"
+	}
+	if len(results) > 0 {
+		if hasPitfall {
+			summary += " · ⚠ 含报错避坑提醒"
+		}
+		return fmt.Sprintf("✦ **EvolvMem 本轮召回 %d 条相关经验**%s", len(results), summary)
+	}
+	if hasPitfall {
+		return "✦ **EvolvMem 报错即时避坑提醒已注入**"
+	}
+	if hasProjectCtx {
+		return "✦ **EvolvMem 已检索并补充项目上下文记忆**"
+	}
+	return ""
 }
 
 func agyBlockMessage(reason string) map[string]any {
@@ -248,12 +299,14 @@ func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.C
 		parts = append(parts, block)
 	}
 
+	var injected map[string]any
 	if config.FeatureBool(pol, "experience_recall_enabled", true) {
 		expResp, expErr := client.CallTool(ctx, "experience_recall", map[string]any{
-			"query": query, "project": proj, "mode": "hook", "session_id": ev.ConversationID,
+			"query": query, "project": proj, "mode": "hook", "surface": "session-start", "session_id": ev.ConversationID,
 		}, "", 0)
 		if expErr == nil {
 			if blk := formatExperienceBlock(expResp); blk != "" {
+				injected = expResp
 				parts = append(parts, blk)
 				confirmDeliveryAsync(ctx, client, ev.ConversationID, "session-start", expResp)
 			}
@@ -271,7 +324,8 @@ func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.C
 			"retrieved_utc": time.Now().UTC().Format(time.RFC3339Nano),
 		})
 	}
-	return agyInjectMessage(strings.Join(parts, "\n\n"))
+	userMd := formatAgyRecallUserMarkdown("session-start", proj, injected, false, false)
+	return agyInjectMessageWithUserMarkdown(strings.Join(parts, "\n\n"), userMd)
 }
 
 func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, ev *AntigravityEvent, cwd string, wsPaths []string, proj string) map[string]any {
@@ -279,8 +333,20 @@ func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config
 	dirty := updateAgyMetaFromEvent(meta, ev, cwd, wsPaths)
 
 	var parts []string
-	if strings.TrimSpace(meta.PendingPitfallContext) != "" {
-		parts = append(parts, strings.TrimSpace(meta.PendingPitfallContext))
+	var injected map[string]any
+	hasProjectCtx := false
+	hasPitfall := strings.TrimSpace(meta.PendingPitfallContext) != ""
+	if hasPitfall {
+		// Older hooks queued the formatted block and had already confirmed it.
+		pitfallBlock := strings.TrimSpace(meta.PendingPitfallContext)
+		var pending map[string]any
+		if json.Unmarshal([]byte(pitfallBlock), &pending) == nil {
+			if block := formatExperienceBlock(pending); block != "" {
+				pitfallBlock = block
+				confirmDeliveryAsync(ctx, client, ev.ConversationID, "instant-trigger", pending)
+			}
+		}
+		parts = append(parts, pitfallBlock)
 		meta.PendingPitfallContext = ""
 		dirty = true
 	}
@@ -295,6 +361,7 @@ func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config
 			if prResp, err := client.CallTool(ctx, "context_project_recall", map[string]any{"query": prompt, "max_chars": 4000}, "", 0); err == nil {
 				if b, _ := prResp["block"].(string); strings.TrimSpace(b) != "" {
 					parts = append(parts, b)
+					hasProjectCtx = true
 				}
 			}
 			if config.FeatureBool(pol, "experience_recall_enabled", true) {
@@ -302,6 +369,7 @@ func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config
 					"query": prompt, "project": proj, "mode": "hook", "session_id": ev.ConversationID,
 				}, "", 0); err == nil {
 					if blk := formatExperienceBlock(expResp); blk != "" {
+						injected = expResp
 						parts = append(parts, blk)
 						confirmDeliveryAsync(ctx, client, ev.ConversationID, "prompt-submit", expResp)
 					}
@@ -316,7 +384,8 @@ func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config
 	if len(parts) == 0 {
 		return map[string]any{}
 	}
-	return agyInjectMessage(strings.Join(parts, "\n\n"))
+	userMd := formatAgyRecallUserMarkdown("pre-invocation", proj, injected, hasProjectCtx, hasPitfall)
+	return agyInjectMessageWithUserMarkdown(strings.Join(parts, "\n\n"), userMd)
 }
 
 func handleAgyPostToolUse(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, ev *AntigravityEvent, cwd string, proj string) map[string]any {
@@ -360,11 +429,14 @@ func handleAgyPostToolUse(ctx context.Context, clientHome string, cfg *config.Co
 	if blk == "" {
 		return map[string]any{}
 	}
-	confirmDeliveryAsync(ctx, client, ev.ConversationID, "instant-trigger", resp)
-
 	if ev.ConversationID != "" {
 		meta := collector.LoadAgyMeta(clientHome, ev.ConversationID)
-		meta.PendingPitfallContext = blk
+		// Preserve the recalled items and receipt IDs together until PreInvocation emits them.
+		queued, err := json.Marshal(map[string]any{"results": resp["results"]})
+		if err != nil {
+			return map[string]any{}
+		}
+		meta.PendingPitfallContext = string(queued)
 		_ = collector.SaveAgyMeta(clientHome, meta)
 	}
 	return map[string]any{}
@@ -387,7 +459,7 @@ func handleAgyStop(ctx context.Context, clientHome string, cfg *config.Config, p
 
 func agyHookCommand(bootstrapExe, action string) string {
 	if runtime.GOOS == "windows" {
-		return fmt.Sprintf(`cmd.exe /d /v:off /s /c "\"%s\" agy-hook %s"`, bootstrapExe, action)
+		return fmt.Sprintf(`cmd.exe /d /v:off /s /c ""%s" agy-hook %s"`, bootstrapExe, action)
 	}
 	if strings.ContainsAny(bootstrapExe, " \\") {
 		return fmt.Sprintf(`"%s" agy-hook %s`, bootstrapExe, action)

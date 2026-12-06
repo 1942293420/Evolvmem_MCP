@@ -155,7 +155,7 @@
     const outcomeCls = r.outcome==='failure' ? 'usage-failed' : r.outcome==='success' ? 'usage-used' : '';
     const reason = label(usageReasons, r.reason, '暂缺可核对的判断依据');
     const entry = label({'prompt-submit':'提交提示时','session-start':'会话启动时','instant-trigger':'报错即时提醒',mcp:'智能体主动查询'}, r.channel, '其他入口');
-    const client = label({'unified-mcp':'统一记忆服务',codex:'Codex 客户端',dsh:'DSH 客户端',claude:'Claude 客户端',unknown:'未记录'}, r.agent_client, r.agent_client || '未记录');
+    const client = label({'unified-mcp':'统一记忆服务',antigravity:'Antigravity (反重力)',codex:'Codex 客户端',dsh:'DSH 客户端',claude:'Claude 客户端',unknown:'未记录'}, r.resolved_client || r.agent_client, r.resolved_client || r.agent_client || '未记录');
     const model = r.model && r.model!=='unknown' ? r.model : '未记录';
     const time = r.delivered_at ? new Date(r.delivered_at) : null;
     const displayTime = (E.formatHistoryTime && r.delivered_at)
@@ -456,6 +456,20 @@
   E.openL3Drawer = function (act, ds) {
     const s = E.state;
     const d = ds || {};
+    if (act === "open-recall-chain") {
+      openD("单次召回五步全链路", E.renderRecallChainDrawer(null, true), "召回实效");
+      const id = String(d.id), token = drawerToken();
+      s.selectedRecallChainId = id;
+      s.recallChainLoading = true;
+      return E.api.fetchRecallChain(id).then(function (chain) {
+        if (s.selectedRecallChainId !== id || token.request !== requestEpoch ||
+            token.drawer !== (E.drawerEpoch || 0) || !token.sessionCurrent() || E.state !== s ||
+            token.libraryEpoch !== (s.libraryEpoch || 0)) return;
+        s.recallChainLoading = false;
+        s.recallChainDetail = chain;
+        writeDrawer(token, E.renderRecallChainDrawer(chain, false));
+      });
+    }
     if (act === "open-diag") return E.openDiagDrawer();
     if (act === "open-history-recall-drawer") return openHistoryRecallDrawer(d.id || s.selectedBlockId);
     if (E.isProduction()) {

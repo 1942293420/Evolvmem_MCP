@@ -292,6 +292,7 @@
     return html;
   }
 
+  const recallAnalyticsLink = '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="recall-analytics">召回实效统计 →</button>';
   E.views.overview = function () {
     if (!E.isProduction()) return preview.overview();
     const s = E.state, m = s.liveMetrics || {};
@@ -317,6 +318,7 @@
     const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
     return '<div class="page-head"><div class="page-head-left"><h1>' + (foreign ? ('记忆与经验总览 · ' + esc(libraryName)) : '记忆与经验总览') + '</h1></div>' +
       '<div class="overview-actions" role="group" aria-label="常用入口">' +
+      (m.experience_restricted ? "" : recallAnalyticsLink) +
       (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="open-new-exp">+ 新增经验</button>' : "") +
       (canOps ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">审阅待办' + (totalPending != null ? ' (' + esc(totalPending) + ')' : '') + ' →</button>' : "") +
       '<button type="button" class="btn btn-primary btn-sm" data-act="goto-tab" data-route="history">浏览会话历史</button></div></div>' +
@@ -485,6 +487,7 @@
 
   function renderEffectivenessBoard(items) {
     const head = '<section class="panel" aria-label="经验召回与实际效果排行"><div class="panel-head"><h2>经验召回与实际效果排行</h2>' +
+      recallAnalyticsLink +
       '<button type="button" class="btn btn-sm" data-act="open-impressions-l3">查看全部交付流水</button></div>';
     if (!Array.isArray(items)) return head + '<p class="muted">尚未读取经验召回排行数据。</p></section>';
     if (!items.length) return head + '<p class="muted">当前还没有已确认交付的经验召回记录。</p></section>';

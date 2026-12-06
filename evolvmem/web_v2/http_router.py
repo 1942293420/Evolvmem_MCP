@@ -15,6 +15,7 @@ from evolvmem.web_v2.api_client_fleet import (
     post_client_fleet_device,
     post_client_fleet_policy,
 )
+from evolvmem.web_v2.api_recall_analytics import get_recall_analytics, get_recall_chain
 from evolvmem.web_v2.api_pitfall_events import binding_request
 from evolvmem.web_v2.api_team_access import build_windows_client_zip
 
@@ -103,6 +104,10 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
 
     if method == 'GET' and rel == '/overview':
         return 200, get_overview(console, policy, session, params)
+    if method == 'GET' and rel == '/recall-analytics':
+        return 200, get_recall_analytics(console, session, params)
+    if method == 'GET' and rel == '/recall-analytics/chain':
+        return 200, get_recall_chain(console, session, params)
     if method == 'GET' and rel == '/experience-deliveries':
         return 200, list_delivery_records(console, session, params)
     if method == 'POST' and rel == '/experience-deliveries/feedback':
