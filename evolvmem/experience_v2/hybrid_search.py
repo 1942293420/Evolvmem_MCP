@@ -19,7 +19,10 @@ _LOW_SIGNAL = {"任务", "使用", "处理", "数据", "检查", "测试", "状�
                "什么", "为什么", "是不是", "有没有", "直接", "然后", "以及",
                "如果", "时候", "进行", "通过", "或者", "因为", "所以", "这里",
                "那里", "自己", "全部", "其他", "一样", "知道", "觉得", "感觉",
-               "刚才", "之前", "之后", "目前", "同时", "今天", "昨天", "明天"}
+               "刚才", "之前", "之后", "目前", "同时", "今天", "昨天", "明天",
+               "修复", "修改", "更新", "优化", "调整", "确认", "提交", "好的",
+               "收到", "试试", "开始", "执行", "完成", "保存", "删除", "新增",
+               "添加", "排查", "分析", "整理", "汇总", "总结"}
 _PLATFORM_PATTERNS = {
     "mercadolibre": "(美客多|mercadolibre|mercado\\s+libre|mercado\\s+pago|{wb_l}meli{wb_r})",
     "temu": "{wb_l}temu{wb_r}",
@@ -183,8 +186,18 @@ def _keyword(query, terms, expr=_BLOB, *, min_keyword_score=0.35, min_keyword_ma
         req_matches = min(min_keyword_matches, len(terms))
     else:
         req_matches = min(min(2, min_keyword_matches) if min_keyword_matches < 2 else 2, len(terms))
-    quality = f"({phrase} OR ({matched} >= %s AND {matched}::float / %s >= %s))"
-    quality_params = [_like(query), patterns, req_matches, patterns, max(1, len(terms)), float(min_keyword_score)]
+    allow_phrase = not (min_keyword_matches >= 3 and len(terms) < 2 and len(query.strip()) < 6)
+    phrase_clause = phrase if allow_phrase else "FALSE"
+    phrase_params = [_like(query)] if allow_phrase else []
+    standard_gate = f"({matched} >= %s AND {matched}::float / %s >= %s)"
+    quality_params = [*phrase_params, patterns, req_matches, patterns, max(1, len(terms)), float(min_keyword_score)]
+    if len(terms) >= 10:
+        long_req = max(5, min_keyword_matches + 3)
+        long_ratio = max(0.25, float(min_keyword_score) - 0.15)
+        quality = f"({phrase_clause} OR {standard_gate} OR ({matched} >= %s AND {matched}::float / %s >= %s))"
+        quality_params.extend([patterns, long_req, patterns, max(1, len(terms)), long_ratio])
+    else:
+        quality = f"({phrase_clause} OR {standard_gate})"
     return score, score_params, quality, quality_params
 
 

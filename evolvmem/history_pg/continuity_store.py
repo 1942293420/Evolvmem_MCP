@@ -32,6 +32,40 @@ def _escape_like(q: str) -> str:
     return q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_GENERIC_PROJECT_FALLBACK_STOPWORDS = frozenset({
+    "修复", "修改", "更新", "优化", "调整", "确认", "提交", "继续",
+    "测试", "检查", "问题", "处理", "排查", "分析", "整理", "总结",
+    "开始", "执行", "完成", "好的", "收到", "可以", "试试", "看看",
+    "查看", "保存", "删除", "新增", "添加",
+    "fix", "ok", "yes", "continue", "test", "check", "update",
+})
+
+
+def _format_project_summary(summary: str | None, *, max_len: int = 160) -> str:
+    """Extract readable summary text from JSON or plain-text project summaries."""
+    raw = str(summary or "").strip()
+    if not raw:
+        return ""
+    text = raw
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("purpose", "summary", "description", "headline"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    text = val.strip()
+                    break
+            else:
+                text = ""
+    text = re.sub(r"\s+", " ", text).strip()
+    if max_len > 0 and len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
 class PgContinuityStore:
     """PostgreSQL runtime continuity and session-start context operations."""
 
@@ -320,13 +354,30 @@ class PgContinuityStore:
         mentions = detect_mentioned_projects(normalize(query), projects=list(by_name), aliases=aliases)
         matches = [by_name[m.project] for m in mentions]
         if not matches and query:
-            # Preserve short partial-name and exact-phrase description searches.
+            # Preserve short partial-name and exact-phrase description searches without generic-word noise.
             needle = query.casefold()
-            matches = [r for r in rows if any(needle in (r[k] or "").casefold()
-                       for k in ("project", "display_name", "summary"))][:5]
+            if len(needle) >= 2 and needle not in _GENERIC_PROJECT_FALLBACK_STOPWORDS:
+                name_matches = [
+                    r for r in rows
+                    if needle in (r.get("project") or "").casefold()
+                    or needle in (r.get("display_name") or "").casefold()
+                ]
+                seen_projects = {r["project"] for r in name_matches}
+                summary_matches = []
+                if len(needle) >= 3:
+                    summary_matches = [
+                        r for r in rows
+                        if r["project"] not in seen_projects
+                        and needle in _format_project_summary(r.get("summary"), max_len=2000).casefold()
+                    ]
+                matches = [*name_matches, *summary_matches][:5]
         if not query:
             matches = rows[:5]
-        lines = [f"{r['project']}: {r['display_name'] or r['project']} - {(r['summary'] or '')[:160]}" for r in matches]
+        lines = []
+        for r in matches:
+            label = r.get("display_name") or r["project"]
+            summary_text = _format_project_summary(r.get("summary"), max_len=160)
+            lines.append(f"{r['project']}: {label} - {summary_text}" if summary_text else f"{r['project']}: {label}")
         return {"block": "\n".join(lines)[:max_chars], "matched_projects": [r["project"] for r in matches]}
 
     def context_search(self, user_id: str, args: dict[str, Any], *, statement_timeout_ms: int | None = None) -> dict[str, Any]:
@@ -336,19 +387,54 @@ class PgContinuityStore:
             top_k = max(1, min(int(args.get("top_k") or 10), 20))
         except (TypeError, ValueError) as exc:
             raise LanError("invalid_arguments") from exc
-        pat = f"%{_escape_like(query)}%"
+        tokens = [t for t in query.split() if t][:8]
         dbname = self.config.resolve_user_history_db(user_id)
         with self.pool.connection(dbname, role_kind="reader", statement_timeout_ms=statement_timeout_ms) as conn:
             conn.row_factory = dict_row
             project, project_surfaces = self._resolve_canonical_project(conn, project=project)
+            if len(tokens) <= 1:
+                pat = f"%{_escape_like(query)}%"
+                rows = conn.execute(
+                    "SELECT ci.id, ci.project, ci.content_type, LEFT(cl.content, 300) AS snippet "
+                    "FROM em_runtime.context_items ci JOIN em_runtime.context_layers cl ON cl.item_id = ci.id "
+                    "WHERE ci.status='active' AND cl.layer='l1' AND (%s='' OR lower(ci.project)=ANY(%s)) AND (%s='' OR cl.content ILIKE %s ESCAPE '\\') "
+                    "ORDER BY ci.updated_at DESC LIMIT %s",
+                    (project, project_surfaces or [""], query, pat, top_k),
+                ).fetchall()
+                results = [{"id": int(r["id"]), "project": r["project"], "content_type": r["content_type"], "snippet": r["snippet"], "score": 1.0} for r in rows]
+                return {"results": results, "count": len(results)}
+
+            pats = [f"%{_escape_like(tok)}%" for tok in tokens]
+            min_hits = 2 if len(tokens) >= 3 else 1
+            sum_expr = " + ".join("CASE WHEN cl.content ILIKE %s ESCAPE '\\' THEN 1 ELSE 0 END" for _ in pats)
+            or_ilike_expr = " OR ".join("cl.content ILIKE %s ESCAPE '\\'" for _ in pats)
             rows = conn.execute(
-                "SELECT ci.id, ci.project, ci.content_type, LEFT(cl.content, 300) AS snippet "
-                "FROM em_runtime.context_items ci JOIN em_runtime.context_layers cl ON cl.item_id = ci.id "
-                "WHERE ci.status='active' AND cl.layer='l1' AND (%s='' OR lower(ci.project)=ANY(%s)) AND (%s='' OR cl.content ILIKE %s ESCAPE '\\') "
-                "ORDER BY ci.updated_at DESC LIMIT %s",
-                (project, project_surfaces or [""], query, pat, top_k),
+                f"WITH scored AS ("
+                f" SELECT ci.id, ci.project, ci.content_type, LEFT(cl.content, 300) AS snippet, ci.updated_at,"
+                f" ({sum_expr}) AS matched_count"
+                f" FROM em_runtime.context_items ci"
+                f" JOIN em_runtime.context_layers cl ON cl.item_id = ci.id"
+                f" WHERE ci.status='active' AND cl.layer='l1'"
+                f" AND (%s='' OR lower(ci.project)=ANY(%s))"
+                f" AND ({or_ilike_expr})"
+                f") "
+                f"SELECT id, project, content_type, snippet, matched_count "
+                f"FROM scored "
+                f"WHERE matched_count >= %s "
+                f"ORDER BY matched_count DESC, updated_at DESC "
+                f"LIMIT %s",
+                (*pats, project, project_surfaces or [""], *pats, min_hits, top_k),
             ).fetchall()
-            results = [{"id": int(r["id"]), "project": r["project"], "content_type": r["content_type"], "snippet": r["snippet"], "score": 1.0} for r in rows]
+            results = [
+                {
+                    "id": int(r["id"]),
+                    "project": r["project"],
+                    "content_type": r["content_type"],
+                    "snippet": r["snippet"],
+                    "score": round(int(r["matched_count"]) / len(tokens), 4),
+                }
+                for r in rows
+            ]
             return {"results": results, "count": len(results)}
 
     def context_read(self, user_id: str, args: dict[str, Any], *, statement_timeout_ms: int | None = None) -> dict[str, Any]:

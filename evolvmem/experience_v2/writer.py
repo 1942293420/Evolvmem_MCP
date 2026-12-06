@@ -5,6 +5,8 @@ import ast
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import logging
+import os
 from pathlib import Path
 import re
 import uuid
@@ -28,6 +30,7 @@ from .writer_models import (
     _vec_literal,
 )
 
+_LOG = logging.getLogger(__name__)
 _WRITE_SQL_RE = re.compile(
     r'(?is)\b(?:insert\s+into|update|delete\s+from)\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?experience_notes\b'
 )
@@ -39,6 +42,14 @@ class ExperienceWriter:
     def __init__(self, secret: bytes | str, *, embedding_client=None):
         self._secret = _secret_bytes(secret)
         self.embedding_client = embedding_client
+
+    def _resolve_variant_embedding_client(self):
+        if self.embedding_client is not None:
+            return self.embedding_client
+        if os.environ.get('EVOLVMEM_EXPERIENCE_EMBEDDING_CONFIG', '').strip():
+            from .embedding_client import EmbeddingClient
+            return EmbeddingClient.from_environment()
+        return None
 
     def verify_ticket(self, conn, ticket: AdmissionTicket | None, op: Op) -> str | None:
         if not isinstance(ticket, AdmissionTicket):
@@ -358,12 +369,19 @@ class ExperienceWriter:
                 (op.owner_id, target_id),
             ).fetchone()
             after_note = _row_to_note(after_row)
-            if op.action in ('create', 'update', 'reembed') and self.embedding_client is not None:
+            if op.action in ('create', 'update', 'reembed', 'restore'):
                 try:
-                    from .query_expansion import maybe_refresh_note_variants
-                    maybe_refresh_note_variants(conn, after_note, embedding_client=self.embedding_client)
-                except Exception:
-                    pass
+                    variant_client = self._resolve_variant_embedding_client()
+                    if variant_client is not None:
+                        from .query_expansion import maybe_refresh_note_variants
+                        maybe_refresh_note_variants(conn, after_note, embedding_client=variant_client)
+                except Exception as exc:
+                    _LOG.warning(
+                        'query_variant_refresh_failed note_id=%s action=%s err=%s',
+                        target_id,
+                        op.action,
+                        type(exc).__name__,
+                    )
             status_code = 201 if op.action == 'create' else 200
             response = {'ok': True, 'experience': after_note, 'replayed': False}
 
