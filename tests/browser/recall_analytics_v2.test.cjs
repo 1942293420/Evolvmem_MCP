@@ -347,12 +347,15 @@ test('stage view inherits cohort filters, quick-switches with overview counts, a
     const u = new URL(url,'http://fixture'), endpoint = u.pathname.replace('/api/console-v2/','');
     requests.push({endpoint,params:Object.fromEntries(u.searchParams)});
     if (endpoint === 'recall-analytics/chain') return fixtureResponse({chain:{impression:detail,experience:detail,receipt:detail,dialogue:{permitted:true},outcome:detail}});
-    const page = {...data(),funnel:{recalled_total:99,delivered_total:77},traces:{items:[detail],total_matching:73,next_before_id:37}};
+    const page = {...data(),funnel:{recalled_total:99,delivered_total:77},
+      verification_sources:{agent_explicit_report:73},traces:{items:[detail],total_matching:73,next_before_id:37}};
     if (holdStage) return new Promise(resolve => { finishStage = () => resolve(fixtureResponse(page)); });
     return fixtureResponse(page);
   });
   const {E,modalBody,modalBackdrop} = ui;
-  E.state.liveRecallAnalytics = data();
+  E.state.liveRecallAnalytics = {...data(), verification_sources:{
+    owner_manual_feedback:1, agent_explicit_report:2, archive_rule:1, llm_semantic_review:2, pending_unknown:2
+  }};
   E.state.recallFilters = {days:'30',client:'all',channel:'all',project:'门店',category:'业务经验',verdict:'all',noteId:'n-2',q:''};
   const original = E.views['recall-analytics']();
   E.renderAll();
@@ -386,20 +389,83 @@ test('stage view inherits cohort filters, quick-switches with overview counts, a
   assert.match(html,/data-act="open-recall-chain" data-id="37" data-from-stage="1"/);
   assert.match(html,/id="recall-stage-q"/);
   assert.doesNotMatch(html,/<核验>|<完整>/);
-  const quickTabs = html => Array.from(html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g),m=>({...attrs(m[1]),content:m[2]}))
-    .filter(b=>b['data-act']==='open-recall-stage');
-  const tabs = quickTabs(html);
-  const stages = ['recalled','delivered','evaluated','adopted','helpful','offered_only','unknown','unused','legacy_unverified'];
-  assert.deepEqual(tabs.map(b=>b['data-stage']),stages);
-  for (const [i,count] of [10,8,6,4,3,2,2,2,7].entries()) {
-    const tabText = tabs[i].content.replace(/<[^>]+>/g,' ');
-    assert.match(tabText,new RegExp('(?:^|\\s)'+count+'(?:\\s|$)'),'overview count for '+stages[i]);
+  // The stage view keeps the rich, unfiltered overview funnel inside the topbar,
+  // not in a separate panel and not recalculated from the drill-down response.
+  const topbar = html.match(/<header class="ra-stage-topbar"[^>]*>([\s\S]*?)<\/header>/);
+  assert.ok(topbar, 'stage topbar');
+  assert.match(topbar[1],/^<div class="ra-stage-topbar-row">/);
+  assert.match(topbar[1],/<\/div><nav class="ra-stage-tabs" aria-label="切换召回阶段">[\s\S]*<\/nav>$/);
+  assert.match(html,/<\/nav><\/header><section class="ra-drill-toolbar"/);
+  const tabs = topbar[1].match(/<nav class="ra-stage-tabs"[^>]*>([\s\S]*?)<\/nav>/)[1];
+  const compact = tabs.match(/<ol class="ra-stages ra-stages-compact">([\s\S]*?)<\/ol>/);
+  assert.ok(compact, 'embedded compact funnel');
+  const stages = stageButtons(compact[1],'ra-stage-btn');
+  assert.equal(stages.length,5);
+  for (const [i, [key, name, count, width, detailText]] of [
+    ['recalled','检索命中',10,100,'有回执机制的检索记录'],
+    ['delivered','确认送达AI',8,80,'较上一步 80%'],
+    ['evaluated','已完成归因核验',6,60,'较上一步 75%'],
+    ['adopted','AI实际采纳',4,40,'较上一步 66.7%'],
+    ['helpful','实测真正帮到',3,30,'较上一步 75%']
+  ].entries()) {
+    const card = stages[i];
+    assert.equal(card['data-stage'], key);
+    assert.equal(card.type, 'button');
+    assert.equal(card['data-act'], 'open-recall-stage');
+    assert.equal(card['data-title'],name);
+    assert.equal(card['aria-pressed'],'false','source bucket is not a stage card');
+    assert.ok(card.content.includes(`<span class="ra-stage-label">${i+1}. ${name}</span>`));
+    assert.ok(card.content.includes(`<strong>${count}</strong>`), 'overview count for '+key);
+    assert.ok(card.content.includes(`<span class="ra-track"><i style="width:${width}%"></i></span>`));
+    assert.ok(card.content.includes(`<small>${detailText}</small>`));
+    assert.ok(card.content.includes('<span class="ra-detail-cue">切换查看 →</span>'));
   }
-  assert.ok(tabs.every(b=>b['aria-pressed'] !== 'true'),'source bucket is not a stage tab');
+  assert.match(tabs,/<\/ol><div class="ra-stage-foot-row">/);
+  const chips = stageButtons(tabs,'ra-chip-btn');
+  assert.equal(chips.length,9);
+  const footnotes = chips.filter(b => !b['data-source']);
+  for (const [i,[key,label,count]] of [
+    ['offered_only','仅命中',2], ['unknown','待核实',2], ['unused','未用·不适用',2], ['legacy_unverified','历史未回执',7]
+  ].entries()) {
+    const chip = footnotes[i];
+    assert.equal(chip['data-stage'],key);
+    assert.equal(chip.type,'button');
+    assert.equal(chip['data-act'],'open-recall-stage');
+    assert.equal(chip['aria-pressed'],'false');
+    assert.ok(chip.content.includes(label));
+    assert.match(chip.content.replace(/<[^>]+>/g,' '),new RegExp('(?:^|\\s)'+count+'(?=\\s|$|（)'),'overview count for '+key);
+  }
+  assert.equal(footnotes.length,4);
+  assert.match(footnotes[3].content,/（单列）/);
+  const sources = tabs.match(/<details\b([^>]*)><summary>核验来源<\/summary><div class="ra-foot">([\s\S]*?)<\/div><\/details>/);
+  assert.ok(sources, 'verification source details');
+  assert.equal(attrs(sources[1]).class,'ra-stage-sources');
+  assert.match(sources[1],/\bopen(?:\s|=|$)/);
+  const sourceChips = stageButtons(sources[2],'ra-chip-btn');
+  assert.equal(sourceChips.length,5);
+  for (const [i,[key,count]] of [
+    ['owner_manual_feedback',1], ['agent_explicit_report',2], ['archive_rule',1], ['llm_semantic_review',2], ['pending_unknown',2]
+  ].entries()) {
+    const chip = sourceChips[i];
+    assert.equal(chip['data-stage'],'delivered');
+    assert.equal(chip['data-source'],key);
+    assert.equal(chip.type,'button');
+    assert.equal(chip['data-act'],'open-recall-stage');
+    assert.match(chip.content.replace(/<[^>]+>/g,' '),new RegExp('(?:^|\\s)'+count+'(?:\\s|$)'),'overview count for '+key);
+    assert.equal(chip['aria-pressed'],key === 'agent_explicit_report' ? 'true' : 'false');
+  }
   ui.scroll.scrollTop = 40;
-  await E.openL3Drawer('open-recall-stage',{stage:'helpful',title:'实测真正帮到'});
+  const helpfulButton = stages.find(b => b['data-stage'] === 'helpful');
+  ui.click(helpfulButton['data-act'],{stage:helpfulButton['data-stage'],title:helpfulButton['data-title']});
+  await until(() => E.state.recallStageDrawer?.stage === 'helpful' && !E.state.recallStageDrawer.loading);
   assert.equal(E.state.recallStageDrawer.overviewScrollTop,235,'switching stages retains overview offset');
-  assert.equal(quickTabs(ui.stageHtml).filter(b=>b['aria-pressed']==='true').map(b=>b['data-stage']).join(','),'helpful');
+  const activeStages = stageButtons(ui.stageHtml,'ra-stage-btn').filter(b => b['aria-pressed'] === 'true');
+  assert.deepEqual(activeStages.map(b => b['data-stage']),['helpful']);
+  assert.match(activeStages[0].content,/<span class="ra-detail-cue">当前查看<\/span>/);
+  assert.ok(stageButtons(ui.stageHtml,'ra-chip-btn').filter(b => b['data-act'] === 'open-recall-stage').every(b => b['aria-pressed'] === 'false'));
+  const closedSources = ui.stageHtml.match(/<details\b([^>]*)><summary>核验来源<\/summary>/);
+  assert.ok(closedSources);
+  assert.doesNotMatch(closedSources[1],/\bopen(?:\s|=|$)/);
   const stage = E.state.recallStageDrawer;
   const beforeModal = E.views['recall-analytics']();
   const epoch = E.modalEpoch || 0;

@@ -232,13 +232,34 @@
   }
   function stageTabs(st, overview) {
     const f = overview.funnel || {};
-    const buttons = stageKeys.map((key,i) => [key.replace("_total",""),stageNames[i],n(f[key]),(i+1) + ". "]);
-    buttons.push(["offered_only","仅命中",n(f.offered_only_total)], ["unknown","待核实",n(f.unknown_total)],
-      ["unused","未用·不适用",n(f.not_used_total)+n(f.inapplicable_total)], ["legacy_unverified","历史未回执",n(f.legacy_unverified_total)]);
-    return '<nav class="ra-stage-tabs" aria-label="切换召回阶段">' + buttons.map(([key,title,count,prefix]) =>
+    const counts = stageKeys.map(k => n(f[k]));
+    const foot = [
+      ["offered_only","仅命中",n(f.offered_only_total)],
+      ["unknown","待核实",n(f.unknown_total)],
+      ["unused","未用·不适用",n(f.not_used_total)+n(f.inapplicable_total)],
+      ["legacy_unverified","历史未回执",n(f.legacy_unverified_total),"（单列）"]
+    ];
+    const verification = overview.verification_sources || {};
+    const selected = key => !st.source && st.stage === key;
+    const chip = (key,title,count,suffix = "",source = "") =>
       '<button type="button" class="ra-chip-btn" data-act="open-recall-stage" data-stage="' + key +
-      '" data-title="' + esc(title) + '" aria-pressed="' + (!st.source && st.stage === key) + '"><span>' +
-      (prefix || "") + esc(title) + '</span><strong>' + count + '</strong></button>').join("") + '</nav>';
+      '" data-title="' + esc(title) + '"' + (source ? ' data-source="' + esc(source) + '"' : "") +
+      ' aria-pressed="' + (source ? st.source === source : selected(key)) + '"><span>' +
+      esc(title) + '</span> <strong>' + count + '</strong>' + suffix + '</button>';
+    return '<nav class="ra-stage-tabs" aria-label="切换召回阶段"><ol class="ra-stages ra-stages-compact">' +
+      stageNames.map((name,i) => {
+        const key = stageKeys[i].replace("_total",""), active = selected(key);
+        return '<li><button type="button" class="ra-stage-btn" data-act="open-recall-stage" data-stage="' + key +
+          '" data-title="' + esc(name) + '" aria-pressed="' + active + '"><span class="ra-stage-label">' +
+          (i+1) + '. ' + name + '</span><strong>' + counts[i] + '</strong><span class="ra-track"><i style="width:' +
+          (counts[0] ? Math.min(100,counts[i]*100/counts[0]) : 0) + '%"></i></span><small>' +
+          (i ? '较上一步 ' + pct(counts[i],counts[i-1]) : '有回执机制的检索记录') +
+          '</small><span class="ra-detail-cue">' + (active ? '当前查看' : '切换查看 →') + '</span></button></li>';
+      }).join("") + '</ol><div class="ra-stage-foot-row"><div class="ra-foot">' +
+      foot.map(([key,title,count,suffix]) => chip(key,title,count,suffix)).join("") +
+      '</div><details class="ra-stage-sources"' + (st.source ? ' open' : "") + '><summary>核验来源</summary><div class="ra-foot">' +
+      Object.entries(sources).map(([k,t]) => chip("delivered",t,n(verification[k]),"",k)).join("") +
+      '</div></details></div></nav>';
   }
   function stagePills(st, data, key, labels, title) {
     const rows = [...(data["by_" + key] || [])];
@@ -261,15 +282,15 @@
       st.stage === "unused" ? n(f.not_used_total) + n(f.inapplicable_total) : n(f[st.stage + "_total"]);
     const total = page.total_matching == null ? overviewCount : n(page.total_matching);
     const retry = '<button type="button" class="btn btn-sm" data-act="recall-stage-retry">重新读取</button>';
-    return '<header class="ra-stage-topbar"' + (st.loading ? ' aria-busy="true"' : "") + '><div class="ra-stage-header-main">' +
+    return '<header class="ra-stage-topbar"' + (st.loading ? ' aria-busy="true"' : "") + '><div class="ra-stage-topbar-row"><div class="ra-stage-header-main">' +
       '<button type="button" class="btn btn-sm" data-act="close-recall-stage">← 返回召回实效总览</button>' +
       '<div class="ra-stage-summary-head"><h1>' + esc(title) + '</h1><strong>共 ' + total + ' 条</strong>' +
       (st.source ? '<span class="badge badge-brand">' + esc(labelOf(sources,st.source)) + '</span>' : "") +
-      (demo ? '<span class="badge">沙盒演示数据</span>' : "") + '</div><p>' +
+      (demo ? '<span class="badge">沙盒演示数据</span>' : "") + '</div><div class="ra-stage-meta"><p>' +
       esc(sourceExplanations[st.source] || stageExplanations[st.stage] || "查看当前筛选范围内的召回明细。") +
-      '</p><small>' + esc(stageContext(st,st.data || overview)) + '</small></div>' +
-      '<button type="button" class="btn btn-sm" data-act="recall-apply-stage-filter">同步到主页面明细表 ↓</button></header>' +
-      stageTabs(st,overview) +
+      '</p><small>' + esc(stageContext(st,st.data || overview)) + '</small></div></div>' +
+      '<button type="button" class="btn btn-sm" data-act="recall-apply-stage-filter">同步到主页面明细表 ↓</button></div>' +
+      stageTabs(st,overview) + '</header>' +
       '<section class="ra-drill-toolbar" aria-label="阶段内筛选">' + stagePills(st, data,"client",clients,"AI 客户端") +
       stagePills(st, data,"channel",channels,"触发通道") +
       '<label for="recall-stage-q">阶段内搜索<input type="search" id="recall-stage-q" value="' + esc(st.q || "") +

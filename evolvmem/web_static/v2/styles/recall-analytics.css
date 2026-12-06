@@ -133,24 +133,44 @@
   background: var(--surface); box-shadow: var(--shadow-xs);
 }
 .ra-stage-topbar {
-  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
-  padding: 14px 16px; border-top: 3px solid var(--brand);
+  display: grid; gap: 10px; padding: 12px 14px;
+  border-top: 3px solid var(--brand);
 }
-.ra-stage-header-main { display: grid; justify-items: start; gap: 7px; min-width: 0; }
+.ra-stage-topbar-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
+  min-width: 0;
+}
+.ra-stage-header-main {
+  display: flex; flex: 1 1 620px; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0;
+}
+.ra-stage-meta { display: flex; flex: 1 1 100%; align-items: baseline; flex-wrap: wrap; gap: 3px 10px; min-width: 0; }
 .ra-stage-summary-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; }
 .ra-stage-summary-head h1 { font-size: clamp(20px, 2vw, 28px); line-height: 1.35; }
 .ra-stage-summary-head strong {
   color: var(--brand); font-size: clamp(18px,1.8vw,24px); font-weight: 700; white-space: nowrap;
 }
 .ra-stage-topbar p { color: var(--ink-secondary); font-size: 13px; }
-.ra-stage-topbar > .btn { flex: 0 1 auto; }
+.ra-stage-topbar-row > .btn { flex: 0 1 auto; }
 .ra-stage-tabs {
-  display: flex; align-items: stretch; flex-wrap: wrap; gap: 6px; min-width: 0;
-  padding: 8px; border: 1px solid var(--line); border-radius: var(--panel-radius); background: var(--surface);
+  display: grid; gap: 8px; min-width: 0; padding-top: 10px; border-top: 1px solid var(--line);
 }
+.ra-stages-compact { grid-template-columns: repeat(5,minmax(0,1fr)); gap: 8px; }
+.ra-stages-compact .ra-stage-btn { padding: 8px 10px; gap: 2px; }
+.ra-stages-compact strong { font-size: clamp(19px,1.8vw,26px); margin: 2px 0; white-space: nowrap; }
+.ra-stages-compact .ra-track { margin: 5px 0; height: 5px; }
+.ra-stages-compact .ra-detail-cue { margin-top: 4px; font-size: 11.5px; }
+.ra-stage-btn[aria-pressed="true"] {
+  border-color: var(--brand); background: var(--brand-soft); box-shadow: 0 0 0 2px var(--brand-soft);
+}
+.ra-stage-btn[aria-pressed="true"] .ra-detail-cue { font-weight: 700; }
+.ra-stage-foot-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; }
+.ra-stage-foot-row .ra-foot, .ra-stage-sources { min-width: 0; max-width: 100%; }
+.ra-stage-sources { color: var(--ink-muted); font-size: 12px; }
+.ra-stage-sources[open] { flex: 1 1 100%; }
+.ra-stage-sources .ra-foot { margin-top: 6px; }
 .ra-stage-tabs .ra-chip-btn {
-  display: inline-flex; align-items: baseline; justify-content: space-between; gap: 6px;
-  flex: 1 1 auto; padding: 6px 9px; border-radius: 7px;
+  display: inline-flex; align-items: baseline; gap: 5px;
+  flex: 0 1 auto; padding: 5px 9px;
 }
 .ra-stage-tabs .ra-chip-btn strong { font: 700 13px var(--font-mono); color: var(--ink); white-space: nowrap; flex-shrink: 0; }
 .ra-stage-tabs .ra-chip-btn[aria-pressed="true"] { border-color: var(--brand); }
@@ -247,10 +267,7 @@
   .ra-chain-col-right > .ra-chain-step { grid-row: 4; }
 }
 @media (max-width:899px) {
-  .ra-stage-topbar { flex-wrap: wrap; padding: 12px; }
-  .ra-stage-topbar > .btn { justify-self: start; }
-  .ra-stage-tabs { gap: 5px; }
-  .ra-stage-tabs .ra-chip-btn { flex: 1 1 135px; }
+  .ra-stage-topbar { padding: 12px; }
   .ra-drill-toolbar { flex-wrap: wrap; }
   .ra-stage-pills { flex-basis: 100%; }
   .ra-drill-toolbar label { flex-basis: 180px; }
@@ -279,6 +296,11 @@
   .ra-stages .ra-track { margin: 4px 0; }
   .ra-stages small { text-align: end; }
   .ra-stages .ra-detail-cue { grid-column: 1/-1; justify-self: end; margin-top: 0; }
+  .ra-stages-compact { grid-template-columns: minmax(0,1fr); gap: 6px; }
+  .ra-stages-compact .ra-stage-btn { grid-template-columns: minmax(0,1fr) auto; gap: 2px 8px; }
+  .ra-stages-compact strong { margin: 0; justify-self: end; white-space: nowrap; }
+  .ra-stages-compact .ra-track { margin: 4px 0; }
+  .ra-stages-compact .ra-detail-cue { margin-top: 0; }
   .ra-traces table, .ra-traces tbody, .ra-traces tr { display: block; }
   .ra-traces thead { position: absolute; clip-path: inset(100%); height: 1px; width: 1px; overflow: hidden; }
   .ra-traces tr { border-top: 1px solid var(--line-strong); padding: 8px 0; }
