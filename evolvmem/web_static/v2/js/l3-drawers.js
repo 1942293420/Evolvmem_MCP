@@ -113,6 +113,24 @@
     if (body) body.innerHTML = html;
   }
 
+  function modalToken() {
+    return {request: requestEpoch, modal: E.modalEpoch || 0, state: E.state,
+      library: E.state.libraryCtx, libraryEpoch: E.state.libraryEpoch || 0,
+      sessionCurrent: currentResponse()};
+  }
+
+  function modalCurrent(token) {
+    return token.sessionCurrent() && token.request === requestEpoch && token.modal === (E.modalEpoch || 0) &&
+      token.state === E.state && token.library === E.state.libraryCtx &&
+      token.libraryEpoch === (E.state.libraryEpoch || 0);
+  }
+
+  function writeModal(token, html) {
+    if (!modalCurrent(token)) return;
+    const body = byId("modal-body");
+    if (body) body.innerHTML = html;
+  }
+
   function unavailable(title, detail) {
     return openD(title, E.unavailablePanel("尚未接入 / 未核验", detail), "三级诊断 · 实际数据边界");
   }
@@ -453,16 +471,18 @@
     E.openModal("人工救回未写入经验 (" + it.id + ")", body);
   };
 
-  // Stage-list state survives a trip to a single-recall chain, but never a
-  // closed drawer, library switch, or a newer filter request.
-  function recallStageTitle(st) { return st.title + " · 详细数据"; }
-
+  // The stage view remains mounted beneath the chain modal, including while
+  // feedback reloads its pages. Never replace the surrounding workspace.
   function renderStageInPlace(st) {
-    if (E.state.recallStageDrawer !== st || E.state.selectedRecallChainId != null) return;
+    if (E.state.recallStageDrawer !== st || !st.open || E.state.route !== "recall-analytics") return;
+    const view = byId("ra-stage-view");
+    if (!view) return;
+    const scroll = root.document?.querySelector?.(".stage-scroll");
+    const scrollTop = scroll?.scrollTop || 0;
     const input = byId("recall-stage-q");
     const focused = input && root.document.activeElement === input;
     const selection = focused ? [input.selectionStart, input.selectionEnd] : null;
-    writeDrawer(drawerToken(), (!E.isProduction() ? '<div class="banner banner-warn">离线演示：内容为示例，不代表现网数据。</div>' : "") + E.renderRecallStageDrawer(st));
+    view.innerHTML = E.renderRecallStageDrawer(st);
     if (focused) {
       const next = byId("recall-stage-q");
       if (next) {
@@ -470,26 +490,18 @@
         if (selection[0] != null && next.setSelectionRange) next.setSelectionRange(...selection);
       }
     }
+    if (scroll) scroll.scrollTop = scrollTop;
   }
-
-  E.showRecallStageDrawer = function () {
-    const s = E.state, st = s.recallStageDrawer;
-    if (!st?.open) return;
-    openD(recallStageTitle(st), E.renderRecallStageDrawer(st), "召回实效 · 阶段下钻");
-    s.selectedRecallChainId = s.recallChainDetail = null;
-    s.recallChainLoading = false;
-    const body = byId("drawer-body");
-    if (body) body.scrollTop = st.scrollTop || 0;
-  };
 
   E.reloadRecallStageDrawer = async function (opts = {}) {
     const s = E.state, st = s.recallStageDrawer;
     if (!st?.open || (opts.beforeId && st.loading)) return;
-    const token = drawerToken(), request = (st.request || 0) + 1;
+    const request = (st.request || 0) + 1, sessionCurrent = currentResponse();
+    const library = s.libraryCtx, libraryEpoch = s.libraryEpoch || 0;
     st.request = request;
     const valid = () => E.state === s && s.recallStageDrawer === st && st.open &&
-      st.request === request && token.library === s.libraryCtx &&
-      token.libraryEpoch === (s.libraryEpoch || 0) && token.sessionCurrent() &&
+      st.request === request && library === s.libraryCtx &&
+      libraryEpoch === (s.libraryEpoch || 0) && sessionCurrent() &&
       s.route === "recall-analytics";
     const previous = st.data?.traces?.items || [];
     const desiredCount = opts.preservePages ? previous.length : 0;
@@ -539,34 +551,29 @@
     const s = E.state;
     const d = ds || {};
     if (act === "open-recall-stage") {
+      const previous = s.recallStageDrawer;
+      const overviewScrollTop = previous?.open ? previous.overviewScrollTop :
+        (root.document?.querySelector?.(".stage-scroll")?.scrollTop || 0);
+      E.cancelRecallStageSearch?.();
       s.recallStageDrawer = {open: true, stage: d.stage || "all", source: d.source || "",
-        title: d.title || "阶段明细", client: "", channel: "", q: "", data: null, loading: true};
-      E.showRecallStageDrawer();
+        title: d.title || "阶段明细", client: "", channel: "", q: "", searchEdited: false,
+        data: null, loading: true, error: null, overviewScrollTop};
+      E.renderAll({stageScrollTop: 0});
       return E.reloadRecallStageDrawer({initial: true});
     }
     if (act === "open-recall-chain") {
       const fromStage = d.fromStage === "1" && !!s.recallStageDrawer?.open;
-      if (!fromStage) s.recallStageDrawer = null;
-      else if (s.selectedRecallChainId == null) {
-        s.recallStageDrawer.scrollTop = byId("drawer-body")?.scrollTop || 0;
-      }
       const opts = {fromStage};
-      const previousChainId = s.selectedRecallChainId;
-      openD("单次召回五步全链路", E.renderRecallChainDrawer(null, true, opts), "召回实效");
-      const id = String(d.id), token = drawerToken();
-      if (String(previousChainId) !== id) {
-        const body = byId("drawer-body");
-        if (body) body.scrollTop = 0;
-      }
+      ++requestEpoch;
+      E.openModal("单次召回五步全链路", E.renderRecallChainDrawer(null, true, opts));
+      const id = String(d.id), token = modalToken();
       s.selectedRecallChainId = id;
       s.recallChainLoading = true;
       return E.api.fetchRecallChain(id).then(function (chain) {
-        if (s.selectedRecallChainId !== id || token.request !== requestEpoch ||
-            token.drawer !== (E.drawerEpoch || 0) || !token.sessionCurrent() || E.state !== s ||
-            token.libraryEpoch !== (s.libraryEpoch || 0)) return;
+        if (s.selectedRecallChainId !== id || !modalCurrent(token)) return;
         s.recallChainLoading = false;
         s.recallChainDetail = chain;
-        writeDrawer(token, E.renderRecallChainDrawer(chain, false, opts));
+        writeModal(token, E.renderRecallChainDrawer(chain, false, opts));
       });
     }
     if (act === "open-diag") return E.openDiagDrawer();
