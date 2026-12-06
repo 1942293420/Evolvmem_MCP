@@ -155,7 +155,7 @@ func formatAgyRecallUserMarkdown(surface, proj string, expResp map[string]any, c
 	var titles []string
 	for _, raw := range results {
 		item, _ := raw.(map[string]any)
-		for _, field := range []string{"problem", "title", "item_id"} {
+		for _, field := range []string{"problem", "reusable_experience", "title", "id", "item_id"} {
 			title, _ := item[field].(string)
 			runes := []rune(strings.Join(strings.Fields(title), " "))
 			if len(runes) == 0 {

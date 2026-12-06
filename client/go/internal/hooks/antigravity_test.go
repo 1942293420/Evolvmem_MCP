@@ -94,7 +94,7 @@ func TestAntigravityHooks_DedupAndDeferredPitfall(t *testing.T) {
 			} else {
 				res = map[string]any{
 					"authenticated_user": "user-1",
-					"results":            []any{map[string]any{"id": "exp-1", "delivery_id": "del-1", "category": "前端经验", "reusable_experience": "高密度明细禁用窄侧边栏抽屉"}},
+					"results":            []any{map[string]any{"id": "exp-1", "delivery_id": "del-1", "category": "前端经验", "problem": "高密度明细用窄侧边栏拥挤", "reusable_experience": "高密度明细禁用窄侧边栏抽屉"}},
 				}
 			}
 		case "experience_delivery_confirm":
