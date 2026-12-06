@@ -41,7 +41,7 @@
       <div class="diagram-node"><strong>实际采纳</strong><small>有依据确认 AI 使用了经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>真正帮到</strong><small>已采纳并取得成功结果</small></div>
     </div>
-    <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况。按客户端、通道、项目或分类下钻，再打开单次记录，对照经验、回执和有权读取的对话摘录。历史未回执单列，各项比率均可核对分子和分母。</p>
+    <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况。点击任一漏斗阶段、脚注、KPI 卡片或核验来源，即可打开详细数据抽屉，保留主页面五阶段漏斗，并在抽屉内按客户端、通道筛选及搜索明细。从明细打开单次召回五步全链路，对照经验、回执和有权读取的对话摘录，校准后仍可返回原阶段明细。历史未回执单列，各项比率均可核对分子和分母。</p>
     <h3>可信反馈怎样影响主动推荐</h3>
     <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
       <div class="diagram-node"><strong>核对结果</strong><small>归档证据、Agent 显式回报与本人人工校准计入可信票（同会话最多一票）；AI 语义复核仅供参考，不自动触发休眠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

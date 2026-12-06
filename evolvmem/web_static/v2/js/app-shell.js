@@ -93,7 +93,11 @@
     }
   }
 
+  let recallStageSearchTimer = null;
+
   E.resetOverlays = function () {
+    clearTimeout(recallStageSearchTimer);
+    E.state.recallStageDrawer = null;
     E.pendingHistoryDelete = null;
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
     if (!root.document) return;
@@ -118,6 +122,8 @@
   };
 
   E.closeDrawer = function () {
+    clearTimeout(recallStageSearchTimer);
+    E.state.recallStageDrawer = null;
     E.state.selectedRecallChainId = E.state.recallChainDetail = null;
     E.state.recallChainLoading = false;
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
@@ -498,6 +504,40 @@
     }
     if (act === "set-sim") { if (E.session) return false; s.simMode = ds.mode || "normal"; E.closeDrawer(); return true; }
     if (act === "recall-board") { s.recallBoardTab = ds.tab === "noise" ? "noise" : "helpful"; return true; }
+    if (["recall-stage-back", "recall-stage-subfilter", "recall-stage-more", "recall-stage-retry", "recall-apply-stage-filter"].includes(act)) {
+      const st = s.recallStageDrawer;
+      if (!st?.open) return false;
+      if (act === "recall-stage-back") {
+        E.showRecallStageDrawer();
+      } else if (act === "recall-stage-subfilter") {
+        clearTimeout(recallStageSearchTimer);
+        if (ds.key === "reset") Object.assign(st, {client: "", channel: "", q: "", searchEdited: false});
+        else if (["client", "channel"].includes(ds.key)) st[ds.key] = st[ds.key] === ds.value ? "" : (ds.value || "");
+        else return false;
+        E.reloadRecallStageDrawer();
+      } else if (act === "recall-stage-more") {
+        if (!st.loading && ds.before != null && String(st.data?.traces?.next_before_id) === String(ds.before)) {
+          E.reloadRecallStageDrawer({beforeId: ds.before});
+        }
+      } else if (act === "recall-stage-retry") {
+        E.reloadRecallStageDrawer();
+      } else {
+        const stage = st.stage;
+        E.closeDrawer();
+        if (["all", "recalled", "delivered", "evaluated", "adopted", "helpful", "failed", "not_used",
+          "inapplicable", "unused", "unknown", "offered_only", "legacy_unverified"].includes(stage)) {
+          s.recallFilters.verdict = stage;
+        }
+        const scrollToTraces = () => {
+          if (current() && s.route === "recall-analytics") {
+            root.document?.getElementById("recall-traces")?.scrollIntoView?.({behavior: "smooth", block: "start"});
+          }
+        };
+        if (s.apiMode === "live") Promise.resolve(E.api.loadRecallAnalytics()).then(scrollToTraces);
+        else { E.renderAll(); scrollToTraces(); }
+      }
+      return false;
+    }
     if (["recall-filter", "recall-scope", "recall-reset", "recall-refresh", "recall-more"].includes(act)) {
       if (act === "recall-filter" && Object.hasOwn(s.recallFilters, ds.key)) s.recallFilters[ds.key] = ds.value;
       if (act === "recall-scope") s.recallScope = ds.scope === "library" ? "library" : "my_agent";
@@ -1476,6 +1516,20 @@
     doc.addEventListener("input", function (ev) {
       const s = E.state;
       const t = ev.target;
+      if (t.id === "recall-stage-q") {
+        const st = s.recallStageDrawer;
+        if (!st?.open) return;
+        st.q = t.value;
+        st.searchEdited = true;
+        // Invalidate older requests immediately, not just when the debounce fires.
+        st.request = (st.request || 0) + 1;
+        st.loading = true;
+        clearTimeout(recallStageSearchTimer);
+        recallStageSearchTimer = setTimeout(() => {
+          if (E.state === s && s.recallStageDrawer === st && st.open) E.reloadRecallStageDrawer();
+        }, 280);
+        return;
+      }
       if (t.id === "recall-f-q") {
         s.recallFilters.q = t.value;
         if (s.apiMode === "live") E.api.scheduleRecallSearch();

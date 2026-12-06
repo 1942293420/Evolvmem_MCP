@@ -4,11 +4,32 @@
   const E = root.EvolvMemV2, esc = E.esc;
   const clients = { antigravity: "Antigravity (反重力)", codex: "Codex", dsh: "DSH", unknown: "未记录" };
   const channels = { "session-start": "会话启动", "prompt-submit": "提问自动召回", "instant-trigger": "报错即时避坑", mcp: "AI 主动查询" };
-  const verdicts = { helpful: "真正帮到", failed: "用后失败", adopted: "已采纳", not_used: "未使用", inapplicable: "不适用", unknown: "待核实", offered_only: "仅检索命中" };
+  const verdicts = { recalled: "检索命中", delivered: "确认送达AI", evaluated: "已完成归因核验", adopted: "已采纳", helpful: "真正帮到", failed: "用后失败", not_used: "未使用", inapplicable: "不适用", unused: "未用·不适用", unknown: "待核实", offered_only: "仅检索命中", legacy_unverified: "历史未回执" };
   const sources = { owner_manual_feedback: "人工校准", agent_explicit_report: "智能体回报", archive_rule: "归档规则", llm_semantic_review: "AI 语义复核", pending_unknown: "待核实" };
   const states = { delivered: "已确认送达", offered: "仅检索命中", legacy_unverified: "历史未回执" };
   const stageNames = ["检索命中", "确认送达AI", "已完成归因核验", "AI实际采纳", "实测真正帮到"];
   const stageKeys = ["recalled_total", "delivered_total", "evaluated_total", "adopted_total", "helpful_total"];
+  const stageExplanations = {
+    recalled: "已通过检索匹配到经验的召回记录，含仅命中及确认送达；历史未回执另计。",
+    delivered: "有明确送达回执、确认经验已进入 AI 上下文的记录，不代表 AI 已实际使用。",
+    evaluated: "已核验 AI 是否使用经验，包括采纳、未使用和不适用，不等于效果成功。",
+    adopted: "已有依据确认 AI 实际使用了经验，包括成功、失败及效果尚未验证。",
+    helpful: "有依据确认 AI 实际采纳经验并取得成功效果的记录。",
+    offered_only: "经验被检索命中，但尚未确认送达 AI。此类记录不计入送达及后续阶段。",
+    unknown: "经验已确认送达，但尚缺少足够的依据判定 AI 是否实际采纳。",
+    unused: "经验已确认送达并完成归因核验，但 AI 未使用或判断不适用。",
+    legacy_unverified: "历史召回记录缺乏可确认的送达回执，单独统计，不计入五阶段漏斗。",
+    failed: "已有依据确认 AI 采纳经验，但使用后未达到预期效果。",
+    not_used: "已确认送达，但核验结果为 AI 未使用该经验。",
+    inapplicable: "已确认送达，但核验结果为该经验不适用于当轮任务。"
+  };
+  const sourceExplanations = {
+    owner_manual_feedback: "这些送达记录的核验来源为本人主动进行的人工校准。",
+    agent_explicit_report: "这些送达记录的核验来源为智能体主动提交的明确回报。",
+    archive_rule: "这些送达记录的核验来源为归档规则及已归因记录的规则判断。",
+    llm_semantic_review: "这些送达记录的核验来源为 AI 对当轮相关证据的语义复核。",
+    pending_unknown: "这些记录已送达 AI，现有资料不足以确认实效核验来源。"
+  };
   const series = [["delivered", "确认送达"], ["adopted", "AI 采纳"], ["helpful", "真正帮到"]];
   const n = v => Number.isFinite(Number(v)) ? Number(v) : 0;
   const pct = (a, b) => b > 0 ? (100 * a / b).toLocaleString("zh-CN", { maximumFractionDigits: 1 }) + "%" : "—";
@@ -43,25 +64,39 @@
   }
   function funnel(f, verification) {
     const counts = stageKeys.map(k => n(f[k]));
+    const foot = [
+      ["offered_only", "仅命中", n(f.offered_only_total)],
+      ["unknown", "待核实", n(f.unknown_total)],
+      ["unused", "未用·不适用", n(f.not_used_total)+n(f.inapplicable_total)],
+      ["legacy_unverified", "历史未回执", n(f.legacy_unverified_total), "（单列）"]
+    ];
+    const chip = (stage, title, count, suffix = "", source = "") =>
+      '<button type="button" class="ra-chip-btn" data-act="open-recall-stage" data-stage="' + stage + '" data-title="' + esc(title) + '"' +
+      (source ? ' data-source="' + esc(source) + '"' : "") + ' aria-label="查看' + esc(title) + ' ' + count + ' 条明细">' +
+      esc(title) + ' ' + count + suffix + '</button>';
     return '<section class="ra-panel ra-funnel"><h2>全链路转化漏斗</h2><ol class="ra-stages">' + stageNames.map((name,i) =>
-      '<li><span>' + (i+1) + '. ' + name + '</span><strong>' + counts[i] + '</strong><div class="ra-track"><i style="width:' +
-      (counts[0] ? Math.min(100,counts[i]*100/counts[0]) : 0) + '%"></i></div><small>' +
-      (i ? '较上一步 ' + pct(counts[i],counts[i-1]) : '有回执机制的检索记录') + '</small></li>').join("") +
-      '</ol><div class="ra-foot"><span>仅命中 ' + n(f.offered_only_total) + '</span><span>待核实 ' + n(f.unknown_total) +
-      '</span><span>未用·不适用 ' + (n(f.not_used_total)+n(f.inapplicable_total)) + '</span><span>历史未回执 ' +
-      n(f.legacy_unverified_total) + '（单列）</span></div><details><summary>核验来源</summary><div class="ra-foot">' +
-      Object.entries(sources).map(([k,t]) => '<span>' + t + ' ' + n(verification[k]) + '</span>').join("") + '</div></details></section>';
+      '<li><button type="button" class="ra-stage-btn" data-act="open-recall-stage" data-stage="' + stageKeys[i].replace("_total","") +
+      '" data-title="' + esc(name) + '" aria-label="查看' + esc(name) + ' ' + counts[i] + ' 条明细">' +
+      '<span class="ra-stage-label">' + (i+1) + '. ' + name + '</span><strong>' + counts[i] + '</strong><span class="ra-track"><i style="width:' +
+      (counts[0] ? Math.min(100,counts[i]*100/counts[0]) : 0) + '%"></i></span><small>' +
+      (i ? '较上一步 ' + pct(counts[i],counts[i-1]) : '有回执机制的检索记录') +
+      '</small><span class="ra-detail-cue">查看明细 →</span></button></li>').join("") +
+      '</ol><div class="ra-foot">' + foot.map(([key,title,count,suffix]) => chip(key,title,count,suffix)).join("") +
+      '</div><details><summary>核验来源</summary><div class="ra-foot">' +
+      Object.entries(sources).map(([k,t]) => chip("delivered",t,n(verification[k]),"",k)).join("") + '</div></details></section>';
   }
   function kpis(f) {
     const d = n(f.delivered_total), a = n(f.adopted_total), h = n(f.helpful_total);
     const stats = [
-      ["真帮到率",h,d,"帮到 / 送达"], ["AI 实际采纳率",a,d,"采纳 / 送达"],
-      ["送达确认率",d,n(f.recalled_total),"送达 / 检索"], ["归因核验覆盖率",n(f.evaluated_total),d,"核验 / 送达"],
-      ["无效曝光/噪音率",n(f.not_used_total)+n(f.inapplicable_total),d,"未用及不适用 / 送达"]
+      ["真帮到率","helpful",h,d,"帮到 / 送达"], ["AI 实际采纳率","adopted",a,d,"采纳 / 送达"],
+      ["送达确认率","delivered",d,n(f.recalled_total),"送达 / 检索"], ["归因核验覆盖率","evaluated",n(f.evaluated_total),d,"核验 / 送达"],
+      ["无效曝光/噪音率","unused",n(f.not_used_total)+n(f.inapplicable_total),d,"未用及不适用 / 送达"]
     ];
-    return '<div class="ra-kpis">' + stats.map(([t,num,den,caption]) => '<article><h3>' + t + '</h3><strong>' + pct(num,den) +
-      '</strong><span>' + num + ' / ' + den + ' · ' + caption + '</span></article>').join("") + '<article><h3>覆盖广度</h3><strong>' +
-      n(f.distinct_sessions) + '<small> 会话</small></strong><span>' + n(f.distinct_notes) + ' 条不同经验</span></article></div>';
+    const card = (title, stage, content, description) => '<button type="button" class="ra-kpi-btn" data-act="open-recall-stage" data-stage="' +
+      stage + '" data-title="' + esc(title) + '" aria-label="查看' + esc(title) + '明细，' + esc(description) + '"><span class="ra-kpi-title">' +
+      esc(title) + '</span><strong>' + content + '</strong><span>' + esc(description) + '</span><span class="ra-detail-cue">查看明细 →</span></button>';
+    return '<div class="ra-kpis">' + stats.map(([t,stage,num,den,caption]) => card(t,stage,pct(num,den),num + ' / ' + den + ' · ' + caption)).join("") +
+      card("覆盖广度","recalled",n(f.distinct_sessions) + '<small> 会话</small>',n(f.distinct_notes) + ' 条不同经验') + '</div>';
   }
   function trend(rows, days) {
     const max = Math.max(1,...rows.map(r => Math.max(...series.map(([k]) => n(r[k])))));
@@ -104,7 +139,7 @@
   function statusSteps(r) {
     const delivered = r.delivery_state === "delivered", used = delivered && r.adoption === "used";
     const evaluated = delivered && ["used","not_used","inapplicable"].includes(r.adoption);
-    const yes = [true,delivered,evaluated,used,used && r.outcome === "success"];
+    const yes = [r.delivery_state !== "legacy_unverified",delivered,evaluated,used,used && r.outcome === "success"];
     return '<div class="ra-status">' + ["命中","送达","核验","采纳","帮到"].map((t,i) => '<span class="' +
       (yes[i] ? "ra-done" : "") + '" aria-label="' + t + (yes[i] ? "已确认" : "未确认") + '">' + t + '</span>').join("") + '</div>';
   }
@@ -126,7 +161,7 @@
   const traceHeaders = ["时间","AI 客户端与入口","项目与会话","召回经验与匹配度","五步状态条","核验依据与说明","查看五步全链路"];
   function traces(page) {
     const rows = page.items || [];
-    return '<section class="ra-panel ra-traces"><header><h2>单次召回全链路明细</h2><small>共 ' + n(page.total_matching) + ' 条</small></header>' +
+    return '<section id="recall-traces" class="ra-panel ra-traces"><header><h2>单次召回全链路明细</h2><small>共 ' + n(page.total_matching) + ' 条</small></header>' +
       (rows.length ? '<table><thead><tr>' + traceHeaders.map(t => '<th>' + t + '</th>').join("") + '</tr></thead><tbody>' + rows.map(cells).join("") +
         '</tbody></table>' : empty("当前条件下没有召回记录。可扩大时间范围或重置筛选。")) +
       (page.next_before_id ? '<button class="btn" data-act="recall-more" data-before="' + esc(page.next_before_id) + '">加载更早记录</button>' : "") + '</section>';
@@ -149,9 +184,85 @@
   function drawerStep(title, body, step) {
     return '<section class="ra-chain-step"><h3><span>' + step + '</span>' + title + '</h3>' + body + '</section>';
   }
-  E.renderRecallChainDrawer = function (chain, loading) {
-    if (loading) return '<p role="status">正在读取五步全链路…</p>';
-    if (!chain || !chain.impression) return empty("无法读取该条召回记录。");
+  function stageContext(st, data) {
+    const s = E.state, f = s.recallFilters || {};
+    const active = v => v && v !== "all";
+    const parts = [
+      String(f.days || "30") === "0" ? "全部时间" : (f.days || "30") + "天",
+      (data.scope || s.recallScope) === "library" ? "本库经验被召回" : "我的 AI 召回实效",
+      active(f.client) ? labelOf(clients,f.client) : "",
+      active(f.channel) ? labelOf(channels,f.channel) : "",
+      active(f.project) ? "项目：" + labelOf({__empty__:"未关联项目"},f.project) : "",
+      active(f.category) ? "类别：" + f.category : "",
+      f.noteId ? "经验：" + f.noteId : "",
+      f.q && !st.searchEdited ? "搜索：" + f.q : ""
+    ];
+    return parts.filter(Boolean).join(" · ");
+  }
+  function stagePreview(r) {
+    const solution = String(r.solution || "").trim(), reusable = String(r.reusable_experience || "").trim();
+    const text = [solution && "解决办法：" + solution, reusable && reusable !== solution && "可复用经验：" + reusable].filter(Boolean).join("\n");
+    if (!text) return '<div class="ra-stage-preview"><small>召回内容预览</small><p class="muted">暂无关联经验正文。</p></div>';
+    const chars = Array.from(text);
+    return '<div class="ra-stage-preview"><small>召回内容预览</small><p>' + esc(chars.slice(0,180).join("") + (chars.length > 180 ? "…" : "")) +
+      '</p>' + (chars.length > 180 ? '<details><summary>展开完整关联经验正文</summary><p>' + esc(text) + '</p></details>' : "") + '</div>';
+  }
+  function stageCard(r) {
+    const l = E.deliveryLabels(r);
+    return '<article class="ra-stage-card"><div class="ra-stage-meta"><span>' + esc(time(r.created_at)) +
+      ' <small>北京时间</small></span><span>' + esc(labelOf(clients,r.resolved_client || r.agent_client)) +
+      (r.client_inferred ? ' <span class="badge">按会话归档识别</span>' : "") + '</span><span>' + esc(r.model || "未记录模型") +
+      '</span><span>' + esc(labelOf(channels,r.channel)) + '</span></div><div class="ra-stage-meta"><span>项目：' +
+      esc(r.project || "未关联项目") + '</span><span>会话 ID：' + esc(r.session_id || "无会话编号") + '</span></div>' +
+      '<div class="ra-stage-card-title"><h3>' + esc(r.problem || r.note_id || "经验已不可用") + '</h3><span class="badge">' +
+      esc(r.category || "未分类") + '</span></div><small>' + esc(E.formatMatchMeta(r)) + '</small>' + stagePreview(r) +
+      statusSteps(r) + '<div class="ra-stage-basis">' +
+      (r.verification_source ? '<small>核验来源：</small>' + esc(labelOf(sources,r.verification_source)) + ' · ' : "") +
+      '<small>核验依据：</small>' + esc(l.reason) +
+      (r.review_model ? ' · ' + esc(r.review_model) : "") + ' · ' + esc(l.adopted) + ' · ' + esc(l.result) + '</div>' +
+      (r.note ? '<div class="ra-stage-note"><strong>反馈 / 智能体回报说明</strong><p>' + esc(r.note) + '</p></div>' : "") +
+      '<div class="ra-stage-actions"><button type="button" class="btn btn-sm btn-primary" data-act="open-recall-chain" data-id="' +
+      esc(r.id) + '" data-from-stage="1">查看五步全链路 →</button>' + E.renderHistoryRecallActions(r,"recall-stage-note") + '</div></article>';
+  }
+  function stagePills(st, data, key, labels, title) {
+    const rows = [...(data["by_" + key] || [])];
+    const selected = st[key];
+    if (selected && !rows.some(r => r.key === selected)) rows.push({key:selected});
+    if (!rows.length) return "";
+    const count = r => st.stage === "unused" ? n(r.not_used_total) + n(r.inapplicable_total) :
+      n(r[st.stage + "_total"]);
+    return '<div class="ra-stage-pills" role="group" aria-label="' + title + '"><small>' + title + '</small>' +
+      rows.map(r => '<button type="button" class="ra-chip-btn" data-act="recall-stage-subfilter" data-key="' +
+        key + '" data-value="' + esc(r.key) + '" aria-pressed="' + (selected === r.key) + '">' +
+        esc(Object.hasOwn(labels,r.key) ? labels[r.key] : r.label || r.key || "未记录") + ' ' + count(r) + '</button>').join("") + '</div>';
+  }
+  E.renderRecallStageDrawer = function (st) {
+    const root = '<div class="ra-stage-drawer"' + (st.loading ? ' aria-busy="true"' : "") + '>';
+    if (st.loading && !st.data) return root + '<p role="status">正在读取该阶段详细数据…</p></div>';
+    const retry = '<button type="button" class="btn btn-sm" data-act="recall-stage-retry">重新读取</button>';
+    if (!st.data) return root + '<p role="alert">' + esc(st.error || "暂未取得该阶段详细数据。") + '</p>' + retry + '</div>';
+    const data = st.data, page = data.traces || {}, title = st.title || labelOf(verdicts,st.stage), rows = page.items || [];
+    return root + '<section class="ra-stage-summary"><div class="ra-stage-summary-head"><h3>' + esc(title) +
+      '</h3><strong>共 ' + n(page.total_matching) + ' 条</strong></div><p>' +
+      esc(sourceExplanations[st.source] || stageExplanations[st.stage] || "查看当前筛选范围内的召回明细。") +
+      '</p><small>' + esc(stageContext(st,data)) + '</small><button type="button" class="btn btn-sm" data-act="recall-apply-stage-filter">同步到主页面明细表 ↓</button></section>' +
+      '<section class="ra-stage-filters" aria-label="阶段内筛选">' + stagePills(st,data,"client",clients,"AI 客户端") +
+      stagePills(st,data,"channel",channels,"触发通道") +
+      (st.client || st.channel || st.q || st.searchEdited ? '<button type="button" class="ra-chip-btn" data-act="recall-stage-subfilter" data-key="reset" data-value="">重置阶段内筛选</button>' : "") +
+      '<label for="recall-stage-q">阶段内搜索<input type="search" id="recall-stage-q" value="' + esc(st.q || "") +
+      '" placeholder="在当前阶段明细中搜索经验、项目或说明…"></label></section>' +
+      (st.loading ? '<p role="status">正在读取该阶段详细数据…</p>' : "") +
+      (st.error ? '<p role="alert">' + esc(st.error) + '</p>' + retry : "") +
+      '<div class="ra-stage-cards">' + (rows.length ? rows.map(stageCard).join("") : empty("该阶段暂无符合条件的记录。")) + '</div>' +
+      (page.next_before_id != null ? '<button type="button" class="btn" data-act="recall-stage-more" data-before="' +
+        esc(page.next_before_id) + '"' + (st.loading ? ' disabled' : "") + '>加载更早记录</button>' : "") + '</div>';
+  };
+  E.renderRecallChainDrawer = function (chain, loading, opts) {
+    const st = opts && opts.fromStage && E.state.recallStageDrawer;
+    const back = st ? '<div class="ra-chain-back"><button type="button" class="btn btn-sm" data-act="recall-stage-back">← 返回「' +
+      esc(st.title || labelOf(verdicts,st.stage)) + '」详细数据</button></div>' : "";
+    if (loading) return back + '<p role="status">正在读取五步全链路…</p>';
+    if (!chain || !chain.impression) return back + empty("无法读取该条召回记录。");
     const i = chain.impression, x = chain.experience || {}, receipt = chain.receipt || {}, d = chain.dialogue || {};
     const r = Object.assign({},i,chain.outcome), l = E.deliveryLabels(r);
     const lines = new Set(d.evidence_lines || r.evidence_lines || []);
@@ -161,7 +272,7 @@
         (lines.has(m.line) ? " · 核验依据" : "") + '</small><p>' + esc(m.text) + '</p></article>').join("") || empty("当前没有可读取的对话摘录。");
     const history = d.permitted && i.session_id ? '<button class="ra-link" data-act="open-delivery-session" data-history-owner="' + esc(i.recipient_id || "") + '" data-session="' + esc(i.session_id) +
       '" data-project="' + esc(i.project) + '" data-impression-id="' + esc(i.id) + '">去历史会话看完整上下文 →</button>' : "";
-    return '<div class="ra-chain">' +
+    return back + '<div class="ra-chain">' +
       drawerStep("触发与匹配",'<p>' + clientInfo(i) + ' · ' + esc(i.model || "未记录模型") + ' · ' + esc(labelOf(channels,i.channel)) +
         '</p><p>' + esc(i.project || "未关联项目") + ' · ' + esc(i.session_id || "无会话编号") + '</p><p>' + esc(time(i.created_at)) + ' · ' + esc(E.formatMatchMeta(i)) + '</p>',1) +
       drawerStep("注入的完整经验正文",'<p class="muted">这里展示关联经验的当前正文。召回时的原文快照未保存。</p><strong>' + esc(x.problem || i.problem || "经验正文不可用") + '</strong>' +

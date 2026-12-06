@@ -68,7 +68,7 @@
   });
 
   // One synthetic delivery, exclusively for the offline sandbox.
-  E.demoRecallAnalytics = function () {
+  E.demoRecallAnalytics = function (overrides = {}) {
     if (E.state.apiMode !== "sandbox") return null;
     const date = new Date().toISOString().slice(0, 10);
     const row = { id: 1, note_id: "demo-pagination", has_note: true, owner_id: "owner_main",
@@ -78,12 +78,13 @@
       project: "演示项目", agent_client: "antigravity", resolved_client: "antigravity", client_inferred: false,
       model: "演示模型", channel: "prompt-submit", rank: 1, score: 0.82, match_types: ["keyword"],
       adoption: "used", outcome: "success", reason: "owner_manual_feedback", note: "已核对三页记录。",
-      check_status: "manual_verified", evidence_lines: [2], can_rate: false };
-    const f = E.state.recallFilters;
-    const matches = (key, value) => f[key] === "all" || f[key] === value;
+      check_status: "manual_verified", evidence_lines: [2], can_rate: false, verification_source: "owner_manual_feedback" };
+    const f = {...E.state.recallFilters, ...overrides};
+    const matches = (key, value) => !f[key] || f[key] === "all" || f[key] === value;
     const show = matches("client", row.resolved_client) && matches("channel", row.channel) &&
-      matches("project", row.project) && matches("category", row.category) && ["all","helpful","adopted"].includes(f.verdict) &&
-      (!f.noteId || f.noteId === row.note_id) && Object.values(row).join(" ").toLowerCase().includes(f.q.trim().toLowerCase());
+      matches("project", row.project) && matches("category", row.category) && ["all","recalled","delivered","evaluated","helpful","adopted"].includes(f.verdict) &&
+      matches("source", row.verification_source) &&
+      (!f.noteId || f.noteId === row.note_id) && Object.values(row).join(" ").toLowerCase().includes((f.q || "").trim().toLowerCase());
     const n = Number(show), rate = show ? 1 : null;
     const funnel = { recalled_total: n, offered_only_total: 0, delivered_total: n, evaluated_total: n, adopted_total: n,
       helpful_total: n, failed_total: 0, used_unverified_total: 0, not_used_total: 0, inapplicable_total: 0,
@@ -97,7 +98,7 @@
       by_client: group(row.resolved_client), by_channel: group(row.channel), by_project: group(row.project), by_category: group(row.category),
       daily_trend: [{date, recalled:n, delivered:n, adopted:n, helpful:n, unused:0, unknown:0}],
       leaderboards: {top_helpful: show ? [{...row, ...funnel}] : [], high_noise: []},
-      traces: { items: show ? [row] : [], total_matching: n, next_before_id: null } };
+      traces: { items: show && (!f.beforeId || row.id < Number(f.beforeId)) ? [row] : [], total_matching: n, next_before_id: null } };
   };
 
   function initialData() {
@@ -105,7 +106,7 @@
       route: "overview",
       recallScope: "my_agent", recallFilters: E.defaultRecallFilters(), liveRecallAnalytics: null,
       recallLoading: false, recallBoardTab: "helpful", recallChainDetail: null,
-      recallChainLoading: false, selectedRecallChainId: null,
+      recallChainLoading: false, selectedRecallChainId: null, recallStageDrawer: null,
       theme: "light",
       libraryCtx: "owner_main",
       apiMode: "sandbox",
@@ -572,7 +573,7 @@
   E.clearLiveData = function () {
     const s = E.state;
     s.gateControlPending = null;
-    s.liveRecallAnalytics = s.recallChainDetail = s.selectedRecallChainId = null;
+    s.liveRecallAnalytics = s.recallChainDetail = s.selectedRecallChainId = s.recallStageDrawer = null;
     s.recallLoading = s.recallChainLoading = false;
     s.recallFilters = E.defaultRecallFilters();
     s.recallScope = s.libraryCtx === s.ownerId ? "my_agent" : "library";

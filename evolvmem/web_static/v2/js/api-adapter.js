@@ -29,7 +29,7 @@
   function clearLiveData() {
     ++recallEpoch;
     clearTimeout(recallTimer);
-    E.state.liveRecallAnalytics = E.state.recallChainDetail = E.state.selectedRecallChainId = null;
+    E.state.liveRecallAnalytics = E.state.recallChainDetail = E.state.selectedRecallChainId = E.state.recallStageDrawer = null;
     E.state.recallLoading = E.state.recallChainLoading = false;
     inboxEpoch++;
     E.state.inboxCursors = []; E.state.inboxNext = null; E.state.inboxView = "actionable"; E.state.revealedProposal = null;
@@ -1153,10 +1153,28 @@
       }, 280);
     },
 
+    async fetchRecallStage(opts = {}) {
+      const s = E.state, baseFilters = s.recallFilters;
+      const {noteId, ...filters} = baseFilters;
+      const params = {...filters, days: baseFilters.days || "30",
+        client: opts.client || baseFilters.client, channel: opts.channel || baseFilters.channel,
+        q: opts.q !== undefined ? opts.q : baseFilters.q, note_id: noteId,
+        owner_id: s.libraryCtx, scope: s.recallScope, verdict: opts.stage || "all",
+        source: opts.source || "", limit: 50, before_id: opts.beforeId || ""};
+      if (s.apiMode === "sandbox") {
+        return E.demoRecallAnalytics({...params, noteId, beforeId: opts.beforeId});
+      }
+      if (s.apiMode !== "live") return null;
+      const ctx = requestContext();
+      const valid = () => currentRequest(ctx) && (!opts.valid || opts.valid());
+      const res = await req("GET", "/recall-analytics" + qs(params), undefined, valid, {preserveOnError: true});
+      return valid() && res.status === 200 && res.data.ok ? res.data : null;
+    },
+
     async fetchRecallChain(id) {
       const s = E.state;
       if (s.apiMode === "sandbox") {
-        const row = E.demoRecallAnalytics().traces.items.find(item => item.id === Number(id));
+        const row = E.demoRecallAnalytics({...E.defaultRecallFilters()}).traces.items.find(item => item.id === Number(id));
         if (!row) return null;
         return { impression: row, experience: row, receipt: {...row, latency_ms: 1000}, outcome: row,
           dialogue: {permitted: true, available: true, evidence_lines: [2], messages: [
@@ -1176,8 +1194,13 @@
       if (E.state.route !== "recall-analytics") return;
       const ctx = requestContext();
       await this.loadRecallAnalytics();
+      if (!currentRequest(ctx) || E.state.route !== "recall-analytics") return;
+      const st = E.state.recallStageDrawer;
+      if (st?.open && typeof E.reloadRecallStageDrawer === "function") {
+        await E.reloadRecallStageDrawer({preservePages: true});
+      }
       if (currentRequest(ctx) && String(E.state.selectedRecallChainId) === String(id)) {
-        await E.openL3Drawer("open-recall-chain", {id});
+        await E.openL3Drawer("open-recall-chain", {id, fromStage: E.state.recallStageDrawer?.open ? "1" : ""});
       }
     },
 

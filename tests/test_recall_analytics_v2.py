@@ -95,12 +95,16 @@ def test_funnel_sources_enrichment_and_pagination(sample, history):
     assert result['traces']['items'][0]['agent_client'] == 'unified-mcp'
     assert result['traces']['items'][0]['client_inferred']
     assert result['traces']['items'][0]['resolved_client'] == 'antigravity'
+    assert all(row['verification_source'] is None for row in result['traces']['items'])
     assert history.call_count == 1
     assert result['filter_options']['clients'] == ['antigravity', 'codex', 'dsh']
     assert result['leaderboards']['top_helpful'][0]['helpful_total'] == 2
     assert result['leaderboards']['high_noise'][0]['not_used_total'] == 1
     page = analytics.get_recall_analytics(sample, None, dict(limit=2, before_id=8))
     assert [r['id'] for r in page['traces']['items']] == [7, 6]
+    assert [r['verification_source'] for r in page['traces']['items']] == [
+        'pending_unknown', 'owner_manual_feedback',
+    ]
     assert page['funnel'] == result['funnel']
 
 
@@ -110,14 +114,80 @@ def test_funnel_sources_enrichment_and_pagination(sample, history):
     ({'project': 'demo', 'verdict': 'helpful'}, [2, 1]), ({'verdict': 'offered_only'}, [8]),
     ({'verdict': 'unknown'}, [7]), ({'verdict': 'inapplicable'}, [6]),
     ({'verdict': 'not_used'}, [5]), ({'verdict': 'adopted'}, [4, 3, 2, 1]),
+    ({'verdict': 'recalled'}, [8, 7, 6, 5, 4, 3, 2, 1]),
+    ({'verdict': 'delivered'}, [7, 6, 5, 4, 3, 2, 1]),
+    ({'verdict': 'evaluated'}, [6, 5, 4, 3, 2, 1]),
+    ({'verdict': 'unused'}, [6, 5]),
+    ({'verdict': 'legacy_unverified'}, [9]),
+    ({'source': 'owner_manual_feedback'}, [6]),
+    ({'source': 'agent_explicit_report'}, [4, 3, 1]),
+    ({'source': 'archive_rule'}, [2]),
+    ({'source': 'llm_semantic_review'}, [5]),
+    ({'source': 'pending_unknown'}, [7]),
+    ({'source': 'all'}, [9, 8, 7, 6, 5, 4, 3, 2, 1]),
+    ({'source': ''}, [9, 8, 7, 6, 5, 4, 3, 2, 1]),
+    ({'source': 'agent_explicit_report', 'verdict': 'delivered', 'client': 'codex'}, [4, 3]),
+    ({'source': 'agent_explicit_report', 'verdict': 'legacy_unverified'}, []),
     ({'q': 'missing-note'}, []),
 ])
 def test_filters(sample, filters, ids):
     result = analytics.get_recall_analytics(sample, None, {**filters, 'days': '0'})
     assert [r['id'] for r in result['traces']['items']] == ids
+    assert result['traces']['total_matching'] == len(ids)
+    assert [r['verification_source'] for r in result['traces']['items']] == [
+        {9: None, 8: None, 7: 'pending_unknown', 6: 'owner_manual_feedback',
+         5: 'llm_semantic_review', 4: 'agent_explicit_report', 3: 'agent_explicit_report',
+         2: 'archive_rule', 1: 'agent_explicit_report'}[i] for i in ids
+    ]
     if not ids:
         assert result['funnel']['delivery_rate'] is None
         assert result['daily_trend'] == []
+
+
+def test_source_validation_and_cursor(sample):
+    with pytest.raises(analytics.V2ApiError, match='invalid_recall_source'):
+        analytics.get_recall_analytics(sample, None, dict(source='invalid'))
+    with pytest.raises(analytics.V2ApiError, match='invalid_recall_verdict'):
+        analytics.get_recall_analytics(sample, None, dict(verdict='invalid'))
+    first = analytics.get_recall_analytics(sample, None, dict(source='agent_explicit_report', limit=2))
+    assert [r['id'] for r in first['traces']['items']] == [4, 3]
+    page = analytics.get_recall_analytics(sample, None,
+        dict(source='agent_explicit_report', limit=2, before_id=first['traces']['next_before_id']))
+    assert [r['id'] for r in page['traces']['items']] == [1]
+    assert page['traces']['total_matching'] == 3
+    assert page['traces']['next_before_id'] is None
+
+
+def test_legacy_only_breakdown_does_not_change_normal_funnel(sample):
+    legacy = analytics.get_recall_analytics(sample, None, dict(verdict='legacy_unverified'))
+    assert legacy['traces']['total_matching'] == 1
+    assert legacy['funnel']['legacy_unverified_total'] == 1
+    assert legacy['funnel']['recalled_total'] == 0
+    assert legacy['funnel']['distinct_sessions'] == 0
+    assert legacy['by_client'][0]['key'] == 'antigravity'
+    assert legacy['by_channel'][0]['key'] == 'session-start'
+    assert legacy['by_client'][0]['legacy_unverified_total'] == 1
+    assert legacy['by_channel'][0]['legacy_unverified_total'] == 1
+    assert legacy['by_category'] == legacy['by_project'] == []
+    normal = analytics.get_recall_analytics(sample, None, dict())
+    assert normal['funnel']['legacy_unverified_total'] == 1
+    assert sum(row['legacy_unverified_total'] for row in normal['by_client']) == 0
+    assert sum(row['legacy_unverified_total'] for row in normal['by_channel']) == 0
+
+
+def test_trace_enrichment_preserves_input_row(monkeypatch):
+    row = dict(
+        id=1, owner_id='me', recipient_id='me', session_id='s1', project='demo',
+        delivery_state='delivered', created_at=datetime.now(timezone.utc).isoformat(),
+        resolved_client='codex', channel='session-start', note_id='noteA',
+        category='ops', kind='procedure', problem='Cache miss', solution='Reload',
+        reusable_experience='Verify cache', has_note=True, adoption='used',
+        outcome='success', reason='archive_rule',
+    )
+    monkeypatch.setattr(analytics, '_impressions', lambda *a, **kw: iter([row]))
+    result = analytics.get_recall_analytics(console(), None, dict(days='0'))
+    assert result['traces']['items'][0]['verification_source'] == 'archive_rule'
+    assert 'verification_source' not in row
 
 
 def test_my_agent_only_reads_granted_owners(monkeypatch, history):

@@ -142,6 +142,13 @@ def _classify(row):
     return (*base, 'unknown')
 
 
+def _verification_source(row, flags):
+    if 'delivered' not in flags:
+        return None
+    reason = row['reason']
+    return reason if reason in _SOURCES else ('archive_rule' if 'evaluated' in flags else 'pending_unknown')
+
+
 def _totals(counts):
     def ratio(num, den):
         return num / den if den else None
@@ -170,8 +177,12 @@ def get_recall_analytics(console, session, params):
     before = _positive_id(params['before_id'], 'invalid_delivery_cursor') if params.get('before_id') else None
     limit = clamp_int(params.get('limit'), 30, 1, 100)
     verdict = params.get('verdict') or 'all'
-    if verdict not in ('all', 'helpful', 'failed', 'adopted', 'not_used', 'inapplicable', 'unknown', 'offered_only'):
+    if verdict not in ('all', 'recalled', 'delivered', 'evaluated', 'adopted', 'helpful', 'failed',
+                       'not_used', 'inapplicable', 'unused', 'unknown', 'offered_only', 'legacy_unverified'):
         raise V2ApiError('invalid_recall_verdict')
+    source = params.get('source') or ''
+    if source not in ('', 'all', *_SOURCES):
+        raise V2ApiError('invalid_recall_source')
 
     counts = Counter()
     sources = Counter()
@@ -193,7 +204,13 @@ def get_recall_analytics(console, session, params):
         if params.get('note_id') and row['note_id'] != params['note_id']:
             continue
         flags = _classify(row)
-        if verdict != 'all' and verdict not in flags:
+        if verdict == 'unused':
+            if 'not_used' not in flags and 'inapplicable' not in flags:
+                continue
+        elif verdict != 'all' and verdict not in flags:
+            continue
+        verification_source = _verification_source(row, flags)
+        if source not in ('', 'all') and verification_source != source:
             continue
         if search and not any(search in str(row.get(field) or '').casefold() for field in (
             'note_id', 'problem', 'solution', 'reusable_experience', 'session_id', 'project',
@@ -202,9 +219,14 @@ def get_recall_analytics(console, session, params):
             continue
         total_matching += 1
         if len(items) <= limit and (before is None or row['id'] < before):
-            items.append(row)
+            items.append({**row, 'verification_source': verification_source})
         counts.update(flags)
         if 'legacy_unverified' in flags:
+            # Only the explicit legacy drill-down shows its client/channel distribution;
+            # legacy deliveries remain outside the current funnel and attribution metrics.
+            if verdict == 'legacy_unverified':
+                for key in ('client', 'channel'):
+                    groups[key][keys[key]].update(flags)
             continue
         if row['session_id']:
             sessions.add((row['recipient_id'], row['session_id']))
@@ -217,13 +239,12 @@ def get_recall_analytics(console, session, params):
             groups[key][value].update(flags)
         date = datetime.fromisoformat(row['created_at']).astimezone(_SHANGHAI).date()
         daily[date].update(flags)
-        if 'delivered' in flags:
-            reason = row['reason']
-            source = reason if reason in _SOURCES else ('archive_rule' if 'evaluated' in flags else 'pending_unknown')
-            sources[source] += 1
+        if verification_source is not None:
+            sources[verification_source] += 1
 
     def breakdown(key):
-        ranked = sorted(groups[key].items(), key=lambda pair: (-pair[1]['recalled'], pair[0]))
+        count_key = 'legacy_unverified' if verdict == 'legacy_unverified' else 'recalled'
+        ranked = sorted(groups[key].items(), key=lambda pair: (-pair[1][count_key], pair[0]))
         if key == 'project':
             ranked = ranked[:15]
         return [dict(key=value, label=value, **_totals(counter)) for value, counter in ranked]

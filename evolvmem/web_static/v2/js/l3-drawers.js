@@ -453,12 +453,111 @@
     E.openModal("人工救回未写入经验 (" + it.id + ")", body);
   };
 
+  // Stage-list state survives a trip to a single-recall chain, but never a
+  // closed drawer, library switch, or a newer filter request.
+  function recallStageTitle(st) { return st.title + " · 详细数据"; }
+
+  function renderStageInPlace(st) {
+    if (E.state.recallStageDrawer !== st || E.state.selectedRecallChainId != null) return;
+    const input = byId("recall-stage-q");
+    const focused = input && root.document.activeElement === input;
+    const selection = focused ? [input.selectionStart, input.selectionEnd] : null;
+    writeDrawer(drawerToken(), (!E.isProduction() ? '<div class="banner banner-warn">离线演示：内容为示例，不代表现网数据。</div>' : "") + E.renderRecallStageDrawer(st));
+    if (focused) {
+      const next = byId("recall-stage-q");
+      if (next) {
+        next.focus({preventScroll: true});
+        if (selection[0] != null && next.setSelectionRange) next.setSelectionRange(...selection);
+      }
+    }
+  }
+
+  E.showRecallStageDrawer = function () {
+    const s = E.state, st = s.recallStageDrawer;
+    if (!st?.open) return;
+    openD(recallStageTitle(st), E.renderRecallStageDrawer(st), "召回实效 · 阶段下钻");
+    s.selectedRecallChainId = s.recallChainDetail = null;
+    s.recallChainLoading = false;
+    const body = byId("drawer-body");
+    if (body) body.scrollTop = st.scrollTop || 0;
+  };
+
+  E.reloadRecallStageDrawer = async function (opts = {}) {
+    const s = E.state, st = s.recallStageDrawer;
+    if (!st?.open || (opts.beforeId && st.loading)) return;
+    const token = drawerToken(), request = (st.request || 0) + 1;
+    st.request = request;
+    const valid = () => E.state === s && s.recallStageDrawer === st && st.open &&
+      st.request === request && token.library === s.libraryCtx &&
+      token.libraryEpoch === (s.libraryEpoch || 0) && token.sessionCurrent() &&
+      s.route === "recall-analytics";
+    const previous = st.data?.traces?.items || [];
+    const desiredCount = opts.preservePages ? previous.length : 0;
+    st.loading = true;
+    st.error = null;
+    if (!opts.initial) renderStageInPlace(st);
+    try {
+      const filter = {stage: st.stage, source: st.source, client: st.client,
+        channel: st.channel, q: st.searchEdited ? st.q : (st.q || undefined), valid};
+      let page = await E.api.fetchRecallStage({...filter, beforeId: opts.beforeId});
+      if (!valid()) return;
+      if (!page?.traces) throw new Error("recall_stage_unavailable");
+      const seen = new Set();
+      const items = [];
+      function add(rows) {
+        for (const row of rows || []) {
+          const id = String(row.id);
+          if (!seen.has(id)) { seen.add(id); items.push(row); }
+        }
+      }
+      if (opts.beforeId) add(previous);
+      add(page.traces.items);
+      const cursors = new Set();
+      while (items.length < desiredCount && page.traces.next_before_id != null &&
+          !cursors.has(String(page.traces.next_before_id))) {
+        const cursor = page.traces.next_before_id;
+        cursors.add(String(cursor));
+        const next = await E.api.fetchRecallStage({...filter, beforeId: cursor});
+        if (!valid()) return;
+        if (!next?.traces) throw new Error("recall_stage_unavailable");
+        add(next.traces.items);
+        page = next;
+      }
+      st.data = {...page, traces: {...page.traces, items}};
+    } catch (_e) {
+      if (!valid()) return;
+      st.error = "详细数据读取失败，请重试。";
+    } finally {
+      if (valid()) {
+        st.loading = false;
+        renderStageInPlace(st);
+      }
+    }
+  };
+
   E.openL3Drawer = function (act, ds) {
     const s = E.state;
     const d = ds || {};
+    if (act === "open-recall-stage") {
+      s.recallStageDrawer = {open: true, stage: d.stage || "all", source: d.source || "",
+        title: d.title || "阶段明细", client: "", channel: "", q: "", data: null, loading: true};
+      E.showRecallStageDrawer();
+      return E.reloadRecallStageDrawer({initial: true});
+    }
     if (act === "open-recall-chain") {
-      openD("单次召回五步全链路", E.renderRecallChainDrawer(null, true), "召回实效");
+      const fromStage = d.fromStage === "1" && !!s.recallStageDrawer?.open;
+      if (!fromStage) s.recallStageDrawer = null;
+      else if (s.selectedRecallChainId == null) {
+        s.recallStageDrawer.scrollTop = byId("drawer-body")?.scrollTop || 0;
+      }
+      const opts = {fromStage};
+      const previousChainId = s.selectedRecallChainId;
+      openD("单次召回五步全链路", E.renderRecallChainDrawer(null, true, opts), "召回实效");
       const id = String(d.id), token = drawerToken();
+      if (String(previousChainId) !== id) {
+        const body = byId("drawer-body");
+        if (body) body.scrollTop = 0;
+      }
       s.selectedRecallChainId = id;
       s.recallChainLoading = true;
       return E.api.fetchRecallChain(id).then(function (chain) {
@@ -467,7 +566,7 @@
             token.libraryEpoch !== (s.libraryEpoch || 0)) return;
         s.recallChainLoading = false;
         s.recallChainDetail = chain;
-        writeDrawer(token, E.renderRecallChainDrawer(chain, false));
+        writeDrawer(token, E.renderRecallChainDrawer(chain, false, opts));
       });
     }
     if (act === "open-diag") return E.openDiagDrawer();
