@@ -86,4 +86,32 @@ func TestResolveProjectFromAnchor(t *testing.T) {
 	if got := cfg.ResolveProject(badDir); got != "" {
 		t.Fatalf("expected empty project for invalid anchor, got %q", got)
 	}
+
+	// Single unambiguous child anchor resolves when opening a wrapper parent folder.
+	wrapper := filepath.Join(root, "wrapper-single")
+	childRepo := filepath.Join(wrapper, "local-ops")
+	if err := os.MkdirAll(childRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(childRepo, ".evolvmem.json"), []byte(`{"project":"local-ops"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.ResolveProject(wrapper); got != "local-ops" {
+		t.Fatalf("single-child wrapper ResolveProject=%q want %q", got, "local-ops")
+	}
+
+	// Multiple child dirs with different anchors stay empty to avoid guessing.
+	multi := filepath.Join(root, "wrapper-multi")
+	for _, pair := range [][2]string{{"a", "proj-a"}, {"b", "proj-b"}} {
+		dir := filepath.Join(multi, pair[0])
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".evolvmem.json"), []byte(`{"project":"`+pair[1]+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := cfg.ResolveProject(multi); got != "" {
+		t.Fatalf("multi-child wrapper ResolveProject=%q want empty", got)
+	}
 }

@@ -33,7 +33,7 @@
       <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及独立计量的轻量 AI 语义复核（仅对未知片段给带行号参考结论）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
     <h3>从客户端召回到实际效果</h3>
-    <p>Antigravity 在会话启动和提问时运行本机钩子。模型收到经验与项目上下文，聊天区同步显示本次命中的经验标题和报错避坑提醒。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
+    <p>Antigravity 在会话启动和提问时运行本机钩子（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），通过系统消息注入常驻个人习惯、命中经验与项目上下文，并在回复首行显式提示本次召回的经验标题与报错避坑提醒。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
     <div class="diagram-flow" role="img" aria-label="召回实效的五个阶段">
       <div class="diagram-node"><strong>检索命中</strong><small>记录触发通道、顺位和匹配分数</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认送达 AI</strong><small>核对交付回执与时间</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

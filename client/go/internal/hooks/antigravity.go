@@ -137,11 +137,17 @@ func agyInjectMessage(msg string) map[string]any {
 }
 
 func agyInjectMessageWithUserMarkdown(modelMsg, userMarkdown string) map[string]any {
-	message := map[string]any{"systemMessage": modelMsg}
-	if strings.TrimSpace(userMarkdown) != "" {
-		message["metadata"] = map[string]any{"user_markdown": userMarkdown}
+	m := strings.TrimSpace(modelMsg)
+	u := strings.TrimSpace(userMarkdown)
+	combined := m
+	if u != "" && m != "" {
+		combined = u + "\n\n" + m
+	} else if u != "" {
+		combined = u
 	}
-	return map[string]any{"injectSteps": []any{map[string]any{"systemMessage": message}}}
+	// Never attach a non-empty systemMessage.metadata map: Antigravity 2.38.0's
+	// ScrubInternalFields panics ("cannot convert string to message") on map<string,string>.
+	return map[string]any{"injectSteps": []any{map[string]any{"systemMessage": map[string]any{"systemMessage": combined}}}}
 }
 
 func formatAgyRecallUserMarkdown(surface, proj string, expResp map[string]any, hasProjectCtx, hasPitfall bool) string {
@@ -259,14 +265,18 @@ func RunAntigravity(action, clientHome string, ev *AntigravityEvent) map[string]
 }
 
 func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, ev *AntigravityEvent, cwd string, wsPaths []string, proj string) map[string]any {
+	var meta *collector.AgyMeta
+	metaDirty := false
 	if ev.ConversationID != "" {
-		meta := collector.LoadAgyMeta(clientHome, ev.ConversationID)
-		if updateAgyMetaFromEvent(meta, ev, cwd, wsPaths) {
-			_ = collector.SaveAgyMeta(clientHome, meta)
-		}
+		meta = collector.LoadAgyMeta(clientHome, ev.ConversationID)
+		metaDirty = updateAgyMetaFromEvent(meta, ev, cwd, wsPaths)
 	}
 
+	userPrompt := CleanAntigravityPrompt(ev.LastUserInput)
 	query := "Start work in this Antigravity workspace with relevant memory."
+	if userPrompt != "" {
+		query = userPrompt
+	}
 	normCwd := config.NormalizePath(cwd)
 	args := map[string]any{
 		"device_id":           cfg.DeviceID,
@@ -281,6 +291,9 @@ func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.C
 	}
 	resp, err := client.CallTool(ctx, "context_session_start", args, "", 0)
 	if err != nil {
+		if metaDirty && meta != nil {
+			_ = collector.SaveAgyMeta(clientHome, meta)
+		}
 		if cfg.StrictInjection {
 			return agyBlockMessage("EvolvMem memory injection unavailable.")
 		}
@@ -311,6 +324,18 @@ func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.C
 				confirmDeliveryAsync(ctx, client, ev.ConversationID, "session-start", expResp)
 			}
 		}
+	}
+
+	if userPrompt != "" && meta != nil {
+		sum := sha256.Sum256([]byte(userPrompt))
+		promptSHA := hex.EncodeToString(sum[:])
+		if meta.LastPromptSHA != promptSHA {
+			meta.LastPromptSHA = promptSHA
+			metaDirty = true
+		}
+	}
+	if metaDirty && meta != nil {
+		_ = collector.SaveAgyMeta(clientHome, meta)
 	}
 
 	if ev.ConversationID != "" {
@@ -505,6 +530,7 @@ const agyPluginRulesMD = AgentsManagedContent + `
 ## Antigravity EvolvMem Session Rules
 - Use exact ` + "`device_id`" + `, ` + "`workspace_path`" + `, ` + "`project`" + `, and ` + "`session_id`" + ` values from the injected ` + "`[EvolvMem connection metadata]`" + ` block when calling ` + "`continuity_begin`" + `, ` + "`continuity_checkpoint`" + `, or ` + "`continuity_resume`" + `.
 - When switching topics, hitting a new error, or starting substantive work, call ` + "`experience_recall`" + ` before retrying blindly.
+- Whenever EvolvMem injects recalled experiences or personal habits in this turn (in ` + "`[EvolvMem recalled experiences]`" + ` or via ` + "`experience_recall`" + `), begin your visible reply to the user with a single concise blockquote line (e.g. ` + "`> ✦ EvolvMem 已召回 N 条经验：「...」`" + `) before your main response so recall is visibly transparent in chat.
 `
 
 const agyPluginSkillMD = `---

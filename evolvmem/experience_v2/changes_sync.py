@@ -244,8 +244,46 @@ def recall_pg_experiences(
         min_similarity=min_similarity, min_keyword_score=min_keyword_score,
         min_keyword_matches=min_keyword_matches, exclude_ids=exclude_ids or None,
     )
+    merged_items: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    if channel == 'session-start':
+        _budget(conn, until)
+        proj_norm = project.strip()
+        excl_sql = ' AND n.id <> ALL(%s)' if exclude_ids else ''
+        excl_params = [exclude_ids] if exclude_ids else []
+        cur = conn.execute(
+            f"""SELECT n.id, n.owner_id, n.category, n.kind, n.origin, n.problem, n.solution,
+                       n.reusable_experience, n.scope, n.evidence, n.occurrence_count
+                  FROM experience_notes n
+                 WHERE n.owner_id = ANY(%s)
+                   AND n.deleted_at IS NULL
+                   AND n.status = 'active'
+                   AND n.kind = 'habit'
+                   AND (coalesce(n.scope->>'project', n.scope->>'repo', '') = ''
+                        OR (%s <> '' AND lower(coalesce(n.scope->>'project', n.scope->>'repo', '')) = lower(%s)))
+                   {excl_sql}
+                 ORDER BY CASE WHEN %s <> '' AND lower(coalesce(n.scope->>'project', n.scope->>'repo', '')) = lower(%s)
+                               THEN 0 ELSE 1 END,
+                          n.pinned DESC, n.importance DESC, n.updated_at DESC, n.id ASC
+                 LIMIT 4""",
+            (owners, proj_norm, proj_norm, *excl_params, proj_norm, proj_norm),
+        )
+        cols = [d.name for d in cur.description]
+        for r in cur.fetchall():
+            item = dict(zip(cols, r))
+            item.update(score=1.0, keyword_score=1.0, cosine=None, match_types=['keyword'], _habit_startup=True)
+            key = (str(item['owner_id']), str(item['id']))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                merged_items.append(item)
+    for item in result['items']:
+        key = (str(item['owner_id']), str(item['id']))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            merged_items.append(item)
+
     selected, used_chars = [], 0
-    for note in result['items']:
+    for note in merged_items:
         scope = note['scope'] if isinstance(note['scope'], dict) else {}
         evidence = note['evidence'] if isinstance(note['evidence'], list) else []
         scope_project = str(scope.get('project') or scope.get('repo') or '')
@@ -265,8 +303,9 @@ def recall_pg_experiences(
             'occurrence_count': int(note['occurrence_count']), 'verification': verification[:2],
             'score': round(note['score'], 4), 'keyword_score': note['keyword_score'],
             'cosine': note['cosine'], 'match_types': note['match_types'],
-            'match_reason': 'PG关键词与语义匹配' if len(note['match_types']) == 2
-                else 'PG语义匹配' if 'vector' in note['match_types'] else 'PG关键词匹配',
+            'match_reason': ('个人常驻习惯' if note.get('_habit_startup')
+                else 'PG关键词与语义匹配' if len(note['match_types']) == 2
+                else 'PG语义匹配' if 'vector' in note['match_types'] else 'PG关键词匹配'),
             'adaptation_required': bool(scope_project.strip().lower() != project.strip().lower() or any(
                 k not in observed for k in scope if k not in ('project', 'repo'))),
             'instruction': '结合当前项目与约束核对前置条件后再执行。',

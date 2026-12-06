@@ -456,3 +456,37 @@ def test_manual_verified_outranks_unverified_legacy_at_close_score(db):
     # Raw scores remain unmodified and honest.
     assert out["items"][0]["score"] == pytest.approx(.81, abs=1e-6)
     assert out["items"][1]["score"] == pytest.approx(.82, abs=1e-6)
+
+
+def test_session_start_recalls_global_and_matching_project_habits(db):
+    from evolvmem.experience_v2.changes_sync import recall_pg_experiences
+    from evolvmem.experience_v2.delivery import confirm
+
+    seed(db, "habit-global", problem="高密度数据明细用窄侧边栏展示导致拥挤难扫读",
+         solution="改用主画布全宽下钻视图搭配多列表格", similarity=.20)
+    seed(db, "habit-local", problem="总控台启动页系统卡片样式约定",
+         solution="使用结构化图标与状态摘要卡", scope={"project": "local-ops"}, similarity=.20)
+    seed(db, "habit-other", problem="别的项目专属习惯",
+         solution="仅用于 other-proj", scope={"project": "other-proj"}, similarity=.20)
+    db.execute("UPDATE experience_notes SET kind='habit', origin='manual' WHERE id IN ('habit-global','habit-local','habit-other')")
+
+    out = recall_pg_experiences(
+        db, owner_id="alice", query="Start work in this Antigravity workspace with relevant memory.",
+        project="local-ops", mode="hook", channel="session-start", session_id="sess-habit-1",
+    )
+    assert [r["id"] for r in out["results"]] == ["habit-local", "habit-global"]
+    assert all(r["match_reason"] == "个人常驻习惯" for r in out["results"])
+    assert all(r["delivery_id"] for r in out["results"])
+
+    confirm(db, "alice", {
+        "session_id": "sess-habit-1",
+        "surface": "session-start",
+        "delivery_ids": [r["delivery_id"] for r in out["results"]],
+        "emitted_at": "2026-12-07T01:10:00+08:00",
+    })
+    out2 = recall_pg_experiences(
+        db, owner_id="alice", query="Start work in this Antigravity workspace with relevant memory.",
+        project="local-ops", mode="hook", channel="session-start", session_id="sess-habit-1",
+    )
+    assert out2["results"] == []
+    assert out2["diagnostics"]["session_dedup_excluded"] == 2

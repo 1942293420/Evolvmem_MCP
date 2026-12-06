@@ -210,30 +210,41 @@ func NormalizePath(p string) string {
 	return s
 }
 
+func readAnchorProject(anchor string) string {
+	fi, err := os.Stat(anchor)
+	if err != nil || fi.IsDir() || fi.Size() <= 0 || fi.Size() > 16384 {
+		return ""
+	}
+	var doc struct {
+		Project string `json:"project"`
+	}
+	if err := ReadJSONFile(anchor, &doc); err != nil {
+		return ""
+	}
+	proj := strings.TrimSpace(doc.Project)
+	if proj != "" && len(proj) <= 128 && !strings.ContainsAny(proj, `/\`) && !strings.Contains(proj, "..") {
+		return proj
+	}
+	return ""
+}
+
 // ResolveProjectFromAnchor walks up parent directories looking for .evolvmem.json project bindings,
-// matching legacy PS1 Resolve-ProjectFromAnchor behavior.
+// matching legacy PS1 Resolve-ProjectFromAnchor behavior. If none is found walking up, it checks
+// immediate child directories and returns the project only when a single unambiguous anchor exists.
 func ResolveProjectFromAnchor(workspace string) string {
-	cur := NormalizePath(workspace)
-	if cur == "" {
+	ws := NormalizePath(workspace)
+	if ws == "" {
 		return ""
 	}
 	home, _ := os.UserHomeDir()
 	homeNorm := NormalizePath(home)
+	cur := ws
 	for depth := 0; depth < 10 && cur != ""; depth++ {
 		if homeNorm != "" && strings.EqualFold(cur, homeNorm) {
 			break
 		}
-		anchor := filepath.Join(cur, ".evolvmem.json")
-		if fi, err := os.Stat(anchor); err == nil && !fi.IsDir() && fi.Size() > 0 && fi.Size() <= 16384 {
-			var doc struct {
-				Project string `json:"project"`
-			}
-			if err := ReadJSONFile(anchor, &doc); err == nil {
-				proj := strings.TrimSpace(doc.Project)
-				if proj != "" && len(proj) <= 128 && !strings.ContainsAny(proj, `/\`) && !strings.Contains(proj, "..") {
-					return proj
-				}
-			}
+		if proj := readAnchorProject(filepath.Join(cur, ".evolvmem.json")); proj != "" {
+			return proj
 		}
 		parent := NormalizePath(filepath.Dir(cur))
 		if parent == "" || strings.EqualFold(parent, cur) {
@@ -241,7 +252,45 @@ func ResolveProjectFromAnchor(workspace string) string {
 		}
 		cur = parent
 	}
-	return ""
+	if (homeNorm != "" && strings.EqualFold(ws, homeNorm)) || strings.EqualFold(NormalizePath(filepath.Dir(ws)), ws) {
+		return ""
+	}
+	entries, err := os.ReadDir(ws)
+	if err != nil {
+		return ""
+	}
+	skipDirs := map[string]bool{
+		"node_modules": true, "vendor": true, "__pycache__": true,
+		"target": true, "dist": true, "build": true,
+	}
+	found := ""
+	seenLow := ""
+	checked := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || skipDirs[strings.ToLower(name)] {
+			continue
+		}
+		checked++
+		if checked > 40 {
+			break
+		}
+		proj := readAnchorProject(filepath.Join(ws, name, ".evolvmem.json"))
+		if proj == "" {
+			continue
+		}
+		low := strings.ToLower(proj)
+		if seenLow == "" {
+			seenLow = low
+			found = proj
+		} else if low != seenLow {
+			return ""
+		}
+	}
+	return found
 }
 
 // ResolveProject resolves .evolvmem.json anchors first, then longest-prefix bindings from Config.Projects.

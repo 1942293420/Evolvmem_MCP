@@ -39,10 +39,12 @@ func assertAgyUserMarkdown(t *testing.T, out map[string]any, expected string) {
 	t.Helper()
 	steps := out["injectSteps"].([]any)
 	msg := steps[0].(map[string]any)["systemMessage"].(map[string]any)
-	metadata, _ := msg["metadata"].(map[string]any)
-	actual, _ := metadata["user_markdown"].(string)
+	if _, hasMeta := msg["metadata"]; hasMeta {
+		t.Fatalf("systemMessage must not contain metadata map (triggers Antigravity 2.38.0 ScrubInternalFields panic): %#v", msg)
+	}
+	actual, _ := msg["systemMessage"].(string)
 	if !strings.Contains(actual, expected) {
-		t.Fatalf("user_markdown %q does not contain %q", actual, expected)
+		t.Fatalf("systemMessage %q does not contain %q", actual, expected)
 	}
 }
 
@@ -178,6 +180,22 @@ func TestAntigravityHooks_DedupAndDeferredPitfall(t *testing.T) {
 	})
 	if len(pre4) != 0 {
 		t.Fatalf("expected cleared pitfall on subsequent PreInvocation, got %#v", pre4)
+	}
+
+	// 6. SessionStart with LastUserInput uses the real user prompt and deduplicates Turn-1 PreInvocation
+	startWithPrompt := RunAntigravity("session-start", clientHome, &AntigravityEvent{
+		ConversationID: "cid-2",
+		WorkspacePaths: []string{wsDir},
+		LastUserInput:  "<USER_REQUEST>\nCheck layout\n</USER_REQUEST>",
+	})
+	assertAgyUserMarkdown(t, startWithPrompt, "✦ **EvolvMem 已接入当前会话**")
+	preSame := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
+		ConversationID: "cid-2",
+		WorkspacePaths: []string{wsDir},
+		LastUserInput:  "<USER_REQUEST>\nCheck layout\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nt3\n</ADDITIONAL_METADATA>",
+	})
+	if len(preSame) != 0 {
+		t.Fatalf("expected Turn-1 PreInvocation to dedupe prompt already recalled in SessionStart, got %#v", preSame)
 	}
 }
 
