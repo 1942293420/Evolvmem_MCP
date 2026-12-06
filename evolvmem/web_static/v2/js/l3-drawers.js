@@ -172,7 +172,7 @@
     const result = label({success:'验证成功',failure:'验证失败'}, r.outcome, '效果未知');
     const outcomeCls = r.outcome==='failure' ? 'usage-failed' : r.outcome==='success' ? 'usage-used' : '';
     const reason = label(usageReasons, r.reason, '暂缺可核对的判断依据');
-    const entry = label({'prompt-submit':'提交提示时','session-start':'会话启动时','instant-trigger':'报错即时提醒',mcp:'智能体主动查询'}, r.channel, '其他入口');
+    const entry = label({'prompt-submit':'提问线索 (L1)','session-start':'会话启动时','instant-trigger':'报错即时提醒',mcp:'智能体主动查询',mcp_expand:'按需展开 (L2)'}, r.channel, '其他入口');
     const client = label({'unified-mcp':'统一记忆服务',antigravity:'Antigravity (反重力)',codex:'Codex 客户端',dsh:'DSH 客户端',claude:'Claude 客户端',unknown:'未记录'}, r.resolved_client || r.agent_client, r.resolved_client || r.agent_client || '未记录');
     const model = r.model && r.model!=='unknown' ? r.model : '未记录';
     const time = r.delivered_at ? new Date(r.delivered_at) : null;

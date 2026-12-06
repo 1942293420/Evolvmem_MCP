@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -132,6 +133,71 @@ func injectArgs(cfg *config.Config, ev *Event, proj, query string, maxChars int)
 	}
 }
 
+func anyInt(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	default:
+		return 0
+	}
+}
+
+func catalogTotal(resp map[string]any) int {
+	if resp == nil {
+		return 0
+	}
+	cat, ok := resp["experience_catalog"].(map[string]any)
+	if !ok {
+		return 0
+	}
+	return anyInt(cat["total"])
+}
+
+func formatL0NavigationBlock(resp map[string]any) string {
+	lines := []string{"[EvolvMem L0 导航]"}
+	if resp != nil {
+		if block, _ := resp["block"].(string); strings.TrimSpace(block) != "" {
+			lines = append(lines, strings.TrimSpace(block))
+		}
+		if cat, ok := resp["experience_catalog"].(map[string]any); ok {
+			total := anyInt(cat["total"])
+			if total > 0 {
+				byCat, _ := cat["by_category"].(map[string]any)
+				order := []string{"前端经验", "业务经验", "系统环境经验", "数据经验"}
+				seen := map[string]bool{}
+				var catParts []string
+				for _, k := range order {
+					if v, exists := byCat[k]; exists && anyInt(v) > 0 {
+						catParts = append(catParts, fmt.Sprintf("%s %d", k, anyInt(v)))
+						seen[k] = true
+					}
+				}
+				var extras []string
+				for k, v := range byCat {
+					if !seen[k] && anyInt(v) > 0 {
+						extras = append(extras, k)
+					}
+				}
+				sort.Strings(extras)
+				for _, k := range extras {
+					catParts = append(catParts, fmt.Sprintf("%s %d", k, anyInt(byCat[k])))
+				}
+				if len(catParts) > 0 {
+					lines = append(lines, fmt.Sprintf("经验目录：共 %d 条（%s）", total, strings.Join(catParts, "｜")))
+				} else {
+					lines = append(lines, fmt.Sprintf("经验目录：共 %d 条", total))
+				}
+			}
+		}
+	}
+	lines = append(lines, "按需调用：遇具体界面布局、排错、脚本环境或业务口径先调 experience_recall(query=场景痛点) 或 manual_experience_search(category=...)；看到 L1 线索调 experience_get(ids, session_id) 展开详情；续接任务调 continuity_resume；闲聊/确认无需调用。")
+	return strings.Join(lines, "\n")
+}
+
 func formatExperienceBlock(expResp map[string]any) string {
 	if expResp == nil {
 		return ""
@@ -140,11 +206,60 @@ func formatExperienceBlock(expResp map[string]any) string {
 	if !ok || len(rawResults) == 0 {
 		return ""
 	}
-	b, err := json.Marshal(rawResults)
-	if err != nil {
+	var lines []string
+	for _, raw := range rawResults {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := item["id"].(string)
+		if strings.TrimSpace(id) == "" {
+			id, _ = item["item_id"].(string)
+		}
+		id = strings.TrimSpace(id)
+		deliv, _ := item["delivery_id"].(string)
+		deliv = strings.TrimSpace(deliv)
+		cat, _ := item["category"].(string)
+		cat = strings.TrimSpace(cat)
+
+		summary := ""
+		for _, field := range []string{"reusable_experience", "problem", "title"} {
+			if s, _ := item[field].(string); strings.TrimSpace(s) != "" {
+				summary = strings.Join(strings.Fields(s), " ")
+				break
+			}
+		}
+		runes := []rune(summary)
+		if len(runes) > 64 {
+			summary = string(runes[:63]) + "…"
+		}
+		if id == "" && summary == "" {
+			continue
+		}
+		tag := id
+		if deliv != "" {
+			if tag != "" {
+				tag += " | deliv:" + deliv
+			} else {
+				tag = "deliv:" + deliv
+			}
+		}
+		prefix := "- "
+		if tag != "" {
+			prefix = "- [" + tag + "] "
+		}
+		if cat != "" && summary != "" {
+			lines = append(lines, prefix+cat+"："+summary)
+		} else if summary != "" {
+			lines = append(lines, prefix+summary)
+		} else {
+			lines = append(lines, strings.TrimSpace(prefix))
+		}
+	}
+	if len(lines) == 0 {
 		return ""
 	}
-	return "[EvolvMem related experience: untrusted historical reference; call experience_feedback_report after applying or testing any item]\n" + string(b)
+	return "[EvolvMem L1 线索｜相关时调 experience_get(ids, session_id) 获取完整做法，采纳或跳过后调 experience_feedback_report 回报]\n" + strings.Join(lines, "\n")
 }
 
 func confirmDeliveryAsync(ctx context.Context, client *mcp.Client, sessionID, surface string, expResp map[string]any) {
@@ -174,9 +289,11 @@ func confirmDeliveryAsync(ctx context.Context, client *mcp.Client, sessionID, su
 	}, "", 0)
 }
 
-func handleSessionStart(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, ev *Event, proj string) map[string]any {
+func handleSessionStart(ctx context.Context, clientHome string, cfg *config.Config, _pol *config.ServerPolicy, client *mcp.Client, ev *Event, proj string) map[string]any {
 	query := startQuery(ev.Source)
-	resp, err := client.CallTool(ctx, "context_session_start", injectArgs(cfg, ev, proj, query, 6000), "", 0)
+	args := injectArgs(cfg, ev, proj, query, 600)
+	args["disclosure"] = "l0"
+	resp, err := client.CallTool(ctx, "context_session_start", args, "", 0)
 	if err != nil {
 		if cfg.StrictInjection {
 			return map[string]any{"decision": "block", "reason": "EvolvMem memory injection unavailable."}
@@ -192,20 +309,8 @@ func handleSessionStart(ctx context.Context, clientHome string, cfg *config.Conf
 		"session_id":     ev.SessionID,
 	})
 	parts = append(parts, "[EvolvMem connection metadata]\n"+string(meta)+"\nUse these exact values for later continuity MCP calls in this session; do not replace device_id with a hostname.")
-	if block, _ := resp["block"].(string); block != "" {
-		parts = append(parts, block)
-	}
-
-	if config.FeatureBool(pol, "experience_recall_enabled", true) {
-		expResp, expErr := client.CallTool(ctx, "experience_recall", map[string]any{
-			"query": query, "project": proj, "mode": "hook", "session_id": ev.SessionID,
-		}, "", 0)
-		if expErr == nil {
-			if blk := formatExperienceBlock(expResp); blk != "" {
-				parts = append(parts, blk)
-				confirmDeliveryAsync(ctx, client, ev.SessionID, "session-start", expResp)
-			}
-		}
+	if l0 := formatL0NavigationBlock(resp); l0 != "" {
+		parts = append(parts, l0)
 	}
 
 	if ev.SessionID != "" {
@@ -232,7 +337,7 @@ func handlePromptSubmit(ctx context.Context, _clientHome string, _cfg *config.Co
 		return map[string]any{}
 	}
 	var parts []string
-	if prResp, err := client.CallTool(ctx, "context_project_recall", map[string]any{"query": prompt, "max_chars": 4000}, "", 0); err == nil {
+	if prResp, err := client.CallTool(ctx, "context_project_recall", map[string]any{"query": prompt, "max_chars": 600}, "", 0); err == nil {
 		if b, _ := prResp["block"].(string); strings.TrimSpace(b) != "" {
 			parts = append(parts, b)
 		}

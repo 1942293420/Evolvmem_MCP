@@ -267,8 +267,54 @@ class PgContinuityStore:
                     (project_surfaces,),
                 ).fetchone()
 
+            disclosure = str(args.get("disclosure") or "").strip().lower()
             lines: list[str] = []
             selected_ids: list[int] = []
+            if disclosure == "l0":
+                if ws_row:
+                    summary = ""
+                    if ws_row.get("current_context_id"):
+                        cid = int(ws_row["current_context_id"])
+                        layers = conn.execute(
+                            "SELECT layer, content FROM em_runtime.context_layers WHERE item_id=%s ORDER BY layer",
+                            (cid,),
+                        ).fetchall()
+                        layer_text = {r["layer"]: r["content"] for r in layers}
+                        raw = (layer_text.get("l0") or "").strip()
+                        if not raw:
+                            for ln in (layer_text.get("l1") or "").splitlines():
+                                if ln.strip():
+                                    raw = ln.strip()
+                                    break
+                        summary = re.sub(r"\s+", " ", raw).strip()
+                        selected_ids.append(cid)
+                    if not summary:
+                        fallback_raw = str(ws_row.get("objective") or ws_row.get("title") or "").strip()
+                        summary = re.sub(r"\s+", " ", fallback_raw).strip()
+                    if len(summary) > 120:
+                        summary = summary[:119].rstrip() + "…"
+                    summary_part = f" {summary}" if summary else ""
+                    lines.append(
+                        f"当前断点：{ws_row['id']} (rev={ws_row['checkpoint_revision']}){summary_part}（续接请调 continuity_resume）"
+                    )
+                else:
+                    lines.append(
+                        f"当前项目：{project or 'general'}（暂无活跃断点；查历史决策请调 context_search 或 history_search）"
+                    )
+                block = "\n".join(lines)[:max_chars]
+                return {
+                    "project": project,
+                    "block": block,
+                    "selected_ids": selected_ids,
+                    "used_chars": len(block),
+                    "memory_revision": f"{rev}.0",
+                    "workstream_id": ws_row["id"] if ws_row else "",
+                    "checkpoint_revision": int(ws_row["checkpoint_revision"]) if ws_row else 0,
+                    "continuation": {"workstream_id": ws_row["id"], "staleness": "fresh"} if ws_row else None,
+                    "continuation_code": "ok" if ws_row else "no_active_workstream",
+                    "disclosure": "l0",
+                }
+
             if ws_row and ws_row.get("current_context_id"):
                 cid = int(ws_row["current_context_id"])
                 layers = conn.execute(

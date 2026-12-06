@@ -3,7 +3,7 @@
   "use strict";
   const E = root.EvolvMemV2, esc = E.esc;
   const clients = { antigravity: "Antigravity (反重力)", codex: "Codex", dsh: "DSH", unknown: "未记录" };
-  const channels = { "session-start": "会话启动", "prompt-submit": "提问自动召回", "instant-trigger": "报错即时避坑", mcp: "AI 主动查询" };
+  const channels = { "session-start": "会话启动", "prompt-submit": "提问线索 (L1)", "instant-trigger": "报错即时避坑", mcp: "AI 主动查询", mcp_expand: "按需展开 (L2)" };
   const verdicts = { recalled: "检索命中", delivered: "确认送达AI", evaluated: "已完成归因核验", adopted: "已采纳", helpful: "真正帮到", failed: "用后失败", not_used: "未使用", inapplicable: "不适用", unused: "未用·不适用", unknown: "待核实", offered_only: "仅检索命中", legacy_unverified: "历史未回执" };
   const sources = { owner_manual_feedback: "人工校准", agent_explicit_report: "智能体回报", archive_rule: "归档规则", llm_semantic_review: "AI 语义复核", pending_unknown: "待核实" };
   const states = { delivered: "已确认送达", offered: "仅检索命中", legacy_unverified: "历史未回执" };

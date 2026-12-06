@@ -23,17 +23,17 @@
       <div class="diagram-node"><strong>阅读提问</strong><small>用实际问题作标题，在分支中查看新增消息</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>查看图片</strong><small>核对知识库权限，从这条消息的归档读取原图</small></div>
     </div>
-    <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="按通道门控与跨平台隔离筛选经验、保留完整正文写出、核对交付回执">
-      <div class="diagram-node"><strong>精准门控与隔离</strong><small>自动注入采用更严语义与关键词门槛并做同会话去重；主动查询与自动注入均拦截跨平台误匹配</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>写出完整经验</strong><small>优先人工/已核验高置信条目，提高正文上限保留完整口径后再写入上下文</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>确认曝光</strong><small>按交付回执去重，可按会话核查</small></div></div>
+    <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="L0 开场导航不预填正文，L1 极简线索严格门控，L2 按需展开并核对交付回执">
+      <div class="diagram-node"><strong>L0 导航与分类目录</strong><small>会话启动仅注入连接坐标、最新断点指针与经验分类计数，不预填习惯正文、不产生无效曝光</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>L1 极简线索与门控</strong><small>提问或报错时按严语义/关键词门槛与跨平台隔离筛选，仅注入极简 ID 与一句话线索卡</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>L2 按需展开与回执</strong><small>AI 调 experience_get 或主动检索获取完整口径，按交付回执确认并纳入漏斗</small></div></div>
     <h3>经验送出后，怎样判断有没有用</h3>
     <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
       <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，一键跳入历史对话并聚焦到当时召回位置</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及独立计量的轻量 AI 语义复核（仅对未知片段给带行号参考结论）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
     <h3>从客户端召回到实际效果</h3>
-    <p>Antigravity 在会话启动和提问时运行本机钩子（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），通过系统消息注入常驻个人习惯、命中经验与项目上下文，并在回复首行显式提示本次召回的经验标题与报错避坑提醒。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
+    <p>Antigravity 在会话启动时仅注入 L0 导航与分类目录，不预喂习惯正文；在提问和报错时运行本机钩子（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），仅对高相关命中注入 L1 极简线索，由 AI 通过 <code>experience_get</code> 按需展开 L2 完整解法或主动调用 <code>experience_recall</code>，并在回复首行显式提示本次召回或补充情况。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息；所有「按需展开 (L2)」「提问线索 (L1)」「AI 主动查询」「报错即时避坑」交付均纳入召回实效统计。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
     <div class="diagram-flow" role="img" aria-label="召回实效的五个阶段">
       <div class="diagram-node"><strong>检索命中</strong><small>记录触发通道、顺位和匹配分数</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认送达 AI</strong><small>核对交付回执与时间</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

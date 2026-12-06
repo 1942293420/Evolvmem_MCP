@@ -166,6 +166,231 @@ def _shrink_preview_to_budget(preview: dict[str, Any], max_chars: int) -> dict[s
     return None
 
 
+def _build_experience_preview(
+    note: dict[str, Any],
+    *,
+    project: str,
+    observed: dict[str, Any],
+    match_reason: str,
+) -> dict[str, Any]:
+    scope = note['scope'] if isinstance(note['scope'], dict) else {}
+    evidence = note['evidence'] if isinstance(note['evidence'], list) else []
+    scope_project = str(scope.get('project') or scope.get('repo') or '')
+    verification = [e for e in evidence if isinstance(e, dict)]
+    return {
+        'id': note['id'], 'owner_id': note['owner_id'], 'project': scope_project,
+        'category': note['category'], 'problem': note['problem'][:300],
+        'solution': note['solution'][:1200],
+        'reusable_experience': note['reusable_experience'][:600],
+        'conditions': scope, 'steps': [note['solution'][:600]],
+        'applicability': [note['reusable_experience'][:300]], 'exclusions': [],
+        'transferable': not bool(scope_project), 'parent_experience_id': None,
+        'validation_level': ('user_authored' if note['origin'] == 'manual'
+            else 'evidence_available' if verification else 'active'),
+        'success_count': sum(e.get('outcome') in ('success', 'confirmed') for e in verification),
+        'failure_count': sum(e.get('outcome') in ('failure', 'contradicted') for e in verification),
+        'occurrence_count': int(note['occurrence_count']), 'verification': verification[:2],
+        'score': round(note['score'], 4), 'keyword_score': note['keyword_score'],
+        'cosine': note['cosine'], 'match_types': note['match_types'],
+        'match_reason': match_reason,
+        'adaptation_required': bool(scope_project.strip().lower() != project.strip().lower() or any(
+            k not in observed for k in scope if k not in ('project', 'repo'))),
+        'instruction': '结合当前项目与约束核对前置条件后再执行。',
+        'delivery_id': str(uuid.uuid4()),
+    }
+
+
+def _append_preview_and_impression(
+    conn,
+    *,
+    selected: list[dict[str, Any]],
+    used_chars: int,
+    max_chars: int,
+    note: dict[str, Any],
+    preview: dict[str, Any],
+    session_id: str | None,
+    channel: str,
+    agent_client: str,
+    model: str,
+    owner_id: str,
+    project: str,
+    until: float | None,
+) -> int:
+    from evolvmem.experience_v2.hybrid_search import _budget
+
+    cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
+    if used_chars + cost > max_chars:
+        if not selected:
+            fitted = _shrink_preview_to_budget(preview, max_chars)
+            if fitted is None:
+                return used_chars
+            preview = fitted
+            cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
+        else:
+            return used_chars
+    selected.append(preview)
+    used_chars += cost
+    _budget(conn, until)
+    conn.execute(
+        """INSERT INTO retrieval_impressions
+            (owner_id,item_uid,session_id,channel,rank,agent_client,model,delivery_id,recipient_id,
+             project,score,match_types,outcome_command_keys,delivery_state)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'offered')""",
+        (note['owner_id'], note['id'], session_id, channel, len(selected), agent_client or '', model or '',
+         preview['delivery_id'], owner_id, project, note['score'], list(note['match_types']), command_keys(preview['solution'])),
+    )
+    return used_chars
+
+
+def experience_catalog_summary(
+    conn,
+    *,
+    owner_ids: list[str],
+    project: str = '',
+) -> dict[str, Any]:
+    """Return read-only active experience counts by category without text payloads or impressions."""
+    owners = list(dict.fromkeys(str(o).strip() for o in (owner_ids or []) if str(o).strip()))
+    if not owners:
+        return {'total': 0, 'by_category': {}, 'habit_count': 0, 'project_count': 0}
+    proj = str(project or '').strip()
+    rows = conn.execute(
+        """SELECT category,
+                  count(*)::int AS cnt,
+                  count(*) FILTER (WHERE kind = 'habit')::int AS habit_cnt,
+                  count(*) FILTER (
+                      WHERE %s <> '' AND lower(btrim(COALESCE(scope->>'project', scope->>'repo', ''))) = lower(btrim(%s))
+                  )::int AS proj_cnt
+             FROM experience_notes
+            WHERE owner_id = ANY(%s::text[])
+              AND status = 'active'
+              AND deleted_at IS NULL
+              AND (valid_from IS NULL OR valid_from <= CURRENT_TIMESTAMP)
+              AND (valid_until IS NULL OR valid_until > CURRENT_TIMESTAMP)
+            GROUP BY category
+            ORDER BY cnt DESC, category ASC""",
+        (proj, proj, owners),
+    ).fetchall()
+    by_category: dict[str, int] = {}
+    total = habit_count = project_count = 0
+    for cat, cnt, hcnt, pcnt in rows:
+        c_int = int(cnt or 0)
+        if cat:
+            by_category[str(cat)] = c_int
+        total += c_int
+        habit_count += int(hcnt or 0)
+        project_count += int(pcnt or 0)
+    return {
+        'total': total,
+        'by_category': by_category,
+        'habit_count': habit_count,
+        'project_count': project_count,
+    }
+
+
+def get_pg_experiences_by_ids(
+    conn,
+    *,
+    owner_id: str,
+    ids: list[str],
+    session_id: str,
+    project: str = '',
+    max_chars: int = 8000,
+    agent_client: str = '',
+    model: str = '',
+    deadline: float | None = None,
+    authorized_owner_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Fetch full L2 details for 1-5 experience IDs and record mcp_expand impressions."""
+    import time
+    from evolvmem.experience_v2.hybrid_search import _budget
+
+    if (not isinstance(owner_id, str) or not owner_id.strip()
+            or not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128
+            or not isinstance(project, str) or len(project) > 300):
+        raise ValueError('invalid_recall_arguments')
+    if type(max_chars) is not int or not 1 <= max_chars <= 16000:
+        raise ValueError('invalid_recall_budget')
+    if (not isinstance(ids, (list, tuple)) or not 1 <= len(ids) <= 5
+            or any(not isinstance(i, str) or not i.strip() or len(i) > 128 for i in ids)):
+        raise ValueError('invalid_recall_arguments')
+    dedup_ids = list(dict.fromkeys(i.strip() for i in ids))
+    owners = [owner_id] if authorized_owner_ids is None else list(
+        dict.fromkeys(str(o).strip() for o in authorized_owner_ids if str(o).strip())
+    )
+    if not owners:
+        raise ValueError('invalid_authorized_owners')
+
+    started = time.monotonic()
+    until = min(started + 1.8, deadline) if deadline is not None else started + 1.8
+    if until <= started:
+        raise TimeoutError('experience_recall_deadline_exceeded')
+    _budget(conn, until)
+
+    cur = conn.execute(
+        """SELECT n.id, n.owner_id, n.category, n.kind, n.origin, n.problem, n.solution,
+                  n.reusable_experience, n.scope, n.evidence, n.occurrence_count
+             FROM experience_notes n
+            WHERE n.owner_id = ANY(%s::text[])
+              AND n.id = ANY(%s::text[])
+              AND n.status = 'active'
+              AND n.deleted_at IS NULL
+              AND (n.valid_from IS NULL OR n.valid_from <= CURRENT_TIMESTAMP)
+              AND (n.valid_until IS NULL OR n.valid_until > CURRENT_TIMESTAMP)""",
+        (owners, dedup_ids),
+    )
+    cols = [d.name for d in cur.description]
+    owner_rank = {o: idx for idx, o in enumerate(owners)}
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in cur.fetchall():
+        note = dict(zip(cols, row))
+        nid = str(note['id'])
+        prev = by_id.get(nid)
+        cur_pri = (0 if note['owner_id'] == owner_id else 1, owner_rank.get(note['owner_id'], len(owners)))
+        if prev is None:
+            by_id[nid] = note
+        else:
+            prev_pri = (0 if prev['owner_id'] == owner_id else 1, owner_rank.get(prev['owner_id'], len(owners)))
+            if cur_pri < prev_pri:
+                by_id[nid] = note
+
+    selected: list[dict[str, Any]] = []
+    used_chars = 0
+    for nid in dedup_ids:
+        note = by_id.get(nid)
+        if note is None:
+            continue
+        note.update(score=1.0, keyword_score=1.0, cosine=None, match_types=['expand'])
+        preview = _build_experience_preview(
+            note, project=project, observed={}, match_reason='按需展开 (L2)',
+        )
+        used_chars = _append_preview_and_impression(
+            conn,
+            selected=selected,
+            used_chars=used_chars,
+            max_chars=max_chars,
+            note=note,
+            preview=preview,
+            session_id=session_id,
+            channel='mcp_expand',
+            agent_client=agent_client,
+            model=model,
+            owner_id=owner_id,
+            project=project,
+            until=until,
+        )
+    _budget(conn, until)
+    conn.commit()
+    return {
+        'results': selected,
+        'count': len(selected),
+        'missing_ids': [i for i in dedup_ids if i not in by_id],
+        'used_chars': used_chars,
+        'source': 'pg_experience_v2',
+        'channel': 'mcp_expand',
+        'feedback_hint': '采纳或跳过展开的经验后，请调用 experience_feedback_report 回报 delivery_id、adoption 和 outcome。',
+    }
+
+
 def recall_pg_experiences(
     conn,
     *,
@@ -284,53 +509,28 @@ def recall_pg_experiences(
 
     selected, used_chars = [], 0
     for note in merged_items:
-        scope = note['scope'] if isinstance(note['scope'], dict) else {}
-        evidence = note['evidence'] if isinstance(note['evidence'], list) else []
-        scope_project = str(scope.get('project') or scope.get('repo') or '')
-        verification = [e for e in evidence if isinstance(e, dict)]
-        preview = {
-            'id': note['id'], 'owner_id': note['owner_id'], 'project': scope_project,
-            'category': note['category'], 'problem': note['problem'][:300],
-            'solution': note['solution'][:1200],
-            'reusable_experience': note['reusable_experience'][:600],
-            'conditions': scope, 'steps': [note['solution'][:600]],
-            'applicability': [note['reusable_experience'][:300]], 'exclusions': [],
-            'transferable': not bool(scope_project), 'parent_experience_id': None,
-            'validation_level': ('user_authored' if note['origin'] == 'manual'
-                else 'evidence_available' if verification else 'active'),
-            'success_count': sum(e.get('outcome') in ('success', 'confirmed') for e in verification),
-            'failure_count': sum(e.get('outcome') in ('failure', 'contradicted') for e in verification),
-            'occurrence_count': int(note['occurrence_count']), 'verification': verification[:2],
-            'score': round(note['score'], 4), 'keyword_score': note['keyword_score'],
-            'cosine': note['cosine'], 'match_types': note['match_types'],
-            'match_reason': ('个人常驻习惯' if note.get('_habit_startup')
-                else 'PG关键词与语义匹配' if len(note['match_types']) == 2
-                else 'PG语义匹配' if 'vector' in note['match_types'] else 'PG关键词匹配'),
-            'adaptation_required': bool(scope_project.strip().lower() != project.strip().lower() or any(
-                k not in observed for k in scope if k not in ('project', 'repo'))),
-            'instruction': '结合当前项目与约束核对前置条件后再执行。',
-        }
-        preview['delivery_id'] = str(uuid.uuid4())
-        cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
-        if used_chars + cost > max_chars:
-            if not selected:
-                fitted = _shrink_preview_to_budget(preview, max_chars)
-                if fitted is None:
-                    continue
-                preview = fitted
-                cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
-            else:
-                continue
-        selected.append(preview)
-        used_chars += cost
-        _budget(conn, until)
-        conn.execute(
-            """INSERT INTO retrieval_impressions
-                (owner_id,item_uid,session_id,channel,rank,agent_client,model,delivery_id,recipient_id,
-                 project,score,match_types,outcome_command_keys,delivery_state)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'offered')""",
-            (note['owner_id'], note['id'], session_id, channel, len(selected), agent_client or '', model or '',
-             preview['delivery_id'], owner_id, project, note['score'], list(note['match_types']), command_keys(preview['solution'])),
+        match_reason = (
+            '个人常驻习惯' if note.get('_habit_startup')
+            else 'PG关键词与语义匹配' if len(note['match_types']) == 2
+            else 'PG语义匹配' if 'vector' in note['match_types'] else 'PG关键词匹配'
+        )
+        preview = _build_experience_preview(
+            note, project=project, observed=observed, match_reason=match_reason,
+        )
+        used_chars = _append_preview_and_impression(
+            conn,
+            selected=selected,
+            used_chars=used_chars,
+            max_chars=max_chars,
+            note=note,
+            preview=preview,
+            session_id=session_id,
+            channel=channel,
+            agent_client=agent_client,
+            model=model,
+            owner_id=owner_id,
+            project=project,
+            until=until,
         )
     _budget(conn, until)
     conn.commit()

@@ -20,7 +20,7 @@ ACK_SPEC = {
                     "required": ["session_id", "surface", "delivery_ids", "emitted_at"],
                     "properties": {"session_id": {"type": "string", "minLength": 1, "maxLength": 128},
                         "surface": {"enum": list(HOOK_SURFACES)}, "emitted_at": {"type": "string", "format": "date-time"},
-                        "delivery_ids": {"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": True,
+                        "delivery_ids": {"type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": True,
                                          "items": {"type": "string", "format": "uuid"}}}},
 }
 
@@ -58,8 +58,8 @@ def confirm(conn, recipient, args, *, transport=False):
         raise ValueError("invalid_delivery_receipt")
     session, channel, ids = args["session_id"], args["surface"], args["delivery_ids"]
     if (not isinstance(session, str) or not session.strip() or len(session) > 128
-            or channel not in (("mcp",) if transport else HOOK_SURFACES)
-            or not isinstance(ids, list) or not 1 <= len(ids) <= 3
+            or channel not in (("mcp", "mcp_expand") if transport else HOOK_SURFACES)
+            or not isinstance(ids, list) or not 1 <= len(ids) <= 5
             or not all(isinstance(i, str) and str(uuid.UUID(i)) == i for i in ids)
             or len(set(ids)) != len(ids) or not isinstance(args["emitted_at"], str)):
         raise ValueError("invalid_delivery_receipt")
@@ -100,10 +100,10 @@ class TransportReceipts:
                 self.thread = threading.Thread(target=self._run, name="mcp-delivery-receipts", daemon=True)
                 self.thread.start()
 
-    def prepare(self, recipient, session, items):
+    def prepare(self, recipient, session, items, *, surface="mcp"):
         self.root.mkdir(parents=True, mode=0o700, exist_ok=True)
         path = self.root / (uuid.uuid4().hex + ".pending")
-        args = dict(session_id=session, surface="mcp", delivery_ids=[r["delivery_id"] for r in items],
+        args = dict(session_id=session, surface=surface, delivery_ids=[r["delivery_id"] for r in items],
                     emitted_at=datetime.now(timezone.utc).isoformat())
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
             json.dump([recipient, args], f)

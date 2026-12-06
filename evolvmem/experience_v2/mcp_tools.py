@@ -10,7 +10,12 @@ from typing import Any, Sequence
 
 from evolvmem.experience_v2.delivery import HOOK_SURFACES
 from evolvmem.pitfall_hook import EVENT_KEY_RE, SIGNATURE_RE
-from evolvmem.experience_v2.changes_sync import changes_since, recall_pg_experiences
+from evolvmem.experience_v2.changes_sync import (
+    changes_since,
+    experience_catalog_summary,
+    get_pg_experiences_by_ids,
+    recall_pg_experiences,
+)
 from evolvmem.experience_v2.gate.dedupe import _encode_text, _resolve_gate_mode, run_l1_dedupe
 from evolvmem.experience_v2.gate.rules import SqliteHistoryEvidenceVerifier, run_l0_gate
 from evolvmem.experience_v2.writer import ExperienceWriter, TicketIssuer
@@ -172,6 +177,66 @@ def valid_experience_recall_args(args):
     return all(key not in args or isinstance(args[key], str)
         and (1 if key == "session_id" else 0) <= len(args[key]) <= 128
         for key in ("session_id", "workstream_id"))
+
+
+EXPERIENCE_GET_SPEC = {
+    "name": "experience_get",
+    "description": (
+        "Fetch full L2 details (problem, solution, conditions, verification) for 1-5 experience IDs "
+        "discovered via L1 clues or directory search, and record the expansion in recall analytics. "
+        "Report usage via experience_feedback_report."
+    ),
+    "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    "inputSchema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["ids", "session_id"],
+        "properties": {
+            "ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "items": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
+            "session_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "project": {"type": "string", "maxLength": 300},
+            "delivery_ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 5,
+                "items": {"type": "string", "format": "uuid"},
+            },
+        },
+    },
+}
+
+
+def valid_experience_get_args(args) -> bool:
+    schema = EXPERIENCE_GET_SPEC["inputSchema"]
+    if not isinstance(args, dict) or set(args) - set(schema["properties"]):
+        return False
+    ids = args.get("ids")
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 5
+            or any(not isinstance(i, str) or not i.strip() or len(i) > 128
+                   or any(ord(c) < 32 for c in i) for i in ids)):
+        return False
+    session_id = args.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
+        return False
+    if "project" in args and (not isinstance(args["project"], str) or len(args["project"]) > 300):
+        return False
+    if "delivery_ids" in args:
+        dids = args["delivery_ids"]
+        if not isinstance(dids, list) or not 1 <= len(dids) <= 5:
+            return False
+        for d in dids:
+            if not isinstance(d, str):
+                return False
+            try:
+                uuid.UUID(d)
+            except ValueError:
+                return False
+    return True
 
 
 class _PrecomputedEmbedder:
@@ -433,6 +498,57 @@ def call_pg_experience_recall(
                 agent_client=attribution.client if attribution is not None else '',
                 model=attribution.model if attribution is not None else '',
                 deadline=until, authorized_owner_ids=authorized_owner_ids,
+            )
+    except TimeoutError:
+        return {'error': 'request_timeout'}
+    except ValueError:
+        return {'error': 'invalid_arguments'}
+    except PgExperienceUnavailableError:
+        return {'error': 'pg_experience_unavailable'}
+
+
+def call_pg_experience_catalog(
+    *,
+    owner_id: str,
+    project: str = '',
+    settings: Any = None,
+    deadline: float | None = None,
+    authorized_owner_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    until = min(started + 0.8, deadline) if deadline is not None else started + 0.8
+    owners = [owner_id] if authorized_owner_ids is None else authorized_owner_ids
+    with open_experience_deadline(settings, role='reader', deadline=until) as conn:
+        return experience_catalog_summary(conn, owner_ids=owners, project=project)
+
+
+def call_pg_experience_get(
+    args: dict[str, Any],
+    *,
+    owner_id: str,
+    attribution: AgentAttribution | None = None,
+    settings: Any = None,
+    deadline: float | None = None,
+    authorized_owner_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    if not valid_experience_get_args(args):
+        return {'error': 'invalid_arguments'}
+    started = time.monotonic()
+    if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
+        return {'error': 'invalid_arguments'}
+    until = min(started + 1.8, deadline) if deadline is not None else started + 1.8
+    try:
+        with open_experience_deadline(settings, role='coordinator', deadline=until) as conn:
+            return get_pg_experiences_by_ids(
+                conn,
+                owner_id=owner_id,
+                ids=list(args['ids']),
+                session_id=str(args['session_id']).strip(),
+                project=str(args.get('project') or ''),
+                agent_client=attribution.client if attribution is not None else '',
+                model=attribution.model if attribution is not None else '',
+                deadline=until,
+                authorized_owner_ids=authorized_owner_ids,
             )
     except TimeoutError:
         return {'error': 'request_timeout'}

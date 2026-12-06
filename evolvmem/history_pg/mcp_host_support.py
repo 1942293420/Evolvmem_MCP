@@ -331,6 +331,8 @@ class _UnifiedMcpSupportMixin:
         for name in _TOOL_NAMES:
             if name == "experience_recall":
                 specs.append(deepcopy(exp_v2_mcp.EXPERIENCE_RECALL_SPEC))
+            elif name == "experience_get":
+                specs.append(deepcopy(exp_v2_mcp.EXPERIENCE_GET_SPEC))
             elif name == "experience_delivery_list":
                 specs.append(deepcopy(LIST_SPEC))
             elif name == "experience_delivery_confirm":

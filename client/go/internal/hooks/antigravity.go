@@ -150,7 +150,7 @@ func agyInjectMessageWithUserMarkdown(modelMsg, userMarkdown string) map[string]
 	return map[string]any{"injectSteps": []any{map[string]any{"systemMessage": map[string]any{"systemMessage": combined}}}}
 }
 
-func formatAgyRecallUserMarkdown(surface, proj string, expResp map[string]any, hasProjectCtx, hasPitfall bool) string {
+func formatAgyRecallUserMarkdown(surface, proj string, expResp map[string]any, catalogCnt int, hasProjectCtx, hasPitfall bool) string {
 	results, _ := expResp["results"].([]any)
 	var titles []string
 	for _, raw := range results {
@@ -180,16 +180,16 @@ func formatAgyRecallUserMarkdown(surface, proj string, expResp map[string]any, h
 		if proj = strings.TrimSpace(proj); proj != "" {
 			start += " · 项目 `" + proj + "`"
 		}
-		if len(results) > 0 {
-			return fmt.Sprintf("%s · 启动召回 **%d** 条经验%s", start, len(results), summary)
+		if catalogCnt > 0 {
+			return fmt.Sprintf("%s · L0 导航已就绪（共 %d 条经验按需召回）", start, catalogCnt)
 		}
-		return start + " · 会话记忆与续接上下文已就绪"
+		return start + " · L0 导航已就绪"
 	}
 	if len(results) > 0 {
 		if hasPitfall {
 			summary += " · ⚠ 含报错避坑提醒"
 		}
-		return fmt.Sprintf("✦ **EvolvMem 本轮召回 %d 条相关经验**%s", len(results), summary)
+		return fmt.Sprintf("✦ **EvolvMem 本轮召回 %d 条相关线索**%s", len(results), summary)
 	}
 	if hasPitfall {
 		return "✦ **EvolvMem 报错即时避坑提醒已注入**"
@@ -264,7 +264,7 @@ func RunAntigravity(action, clientHome string, ev *AntigravityEvent) map[string]
 	}
 }
 
-func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, ev *AntigravityEvent, cwd string, wsPaths []string, proj string) map[string]any {
+func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.Config, _pol *config.ServerPolicy, client *mcp.Client, ev *AntigravityEvent, cwd string, wsPaths []string, proj string) map[string]any {
 	var meta *collector.AgyMeta
 	metaDirty := false
 	if ev.ConversationID != "" {
@@ -284,7 +284,8 @@ func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.C
 		"workspace_key":       config.WorkspaceFingerprint(cfg.DeviceID, cwd),
 		"project":             proj,
 		"query":               query,
-		"max_chars":           6000,
+		"max_chars":           600,
+		"disclosure":          "l0",
 		"strict_injection":    cfg.StrictInjection,
 		"client":              "antigravity",
 		"external_session_id": ev.ConversationID,
@@ -308,32 +309,10 @@ func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.C
 		"session_id":     ev.ConversationID,
 	})
 	parts = append(parts, "[EvolvMem connection metadata]\n"+string(metaJSON)+"\nUse these exact values for later continuity MCP calls in this session; do not replace device_id with a hostname.")
-	if block, _ := resp["block"].(string); block != "" {
-		parts = append(parts, block)
+	if l0 := formatL0NavigationBlock(resp); l0 != "" {
+		parts = append(parts, l0)
 	}
 
-	var injected map[string]any
-	if config.FeatureBool(pol, "experience_recall_enabled", true) {
-		expResp, expErr := client.CallTool(ctx, "experience_recall", map[string]any{
-			"query": query, "project": proj, "mode": "hook", "surface": "session-start", "session_id": ev.ConversationID,
-		}, "", 0)
-		if expErr == nil {
-			if blk := formatExperienceBlock(expResp); blk != "" {
-				injected = expResp
-				parts = append(parts, blk)
-				confirmDeliveryAsync(ctx, client, ev.ConversationID, "session-start", expResp)
-			}
-		}
-	}
-
-	if userPrompt != "" && meta != nil {
-		sum := sha256.Sum256([]byte(userPrompt))
-		promptSHA := hex.EncodeToString(sum[:])
-		if meta.LastPromptSHA != promptSHA {
-			meta.LastPromptSHA = promptSHA
-			metaDirty = true
-		}
-	}
 	if metaDirty && meta != nil {
 		_ = collector.SaveAgyMeta(clientHome, meta)
 	}
@@ -349,7 +328,7 @@ func handleAgySessionStart(ctx context.Context, clientHome string, cfg *config.C
 			"retrieved_utc": time.Now().UTC().Format(time.RFC3339Nano),
 		})
 	}
-	userMd := formatAgyRecallUserMarkdown("session-start", proj, injected, false, false)
+	userMd := formatAgyRecallUserMarkdown("session-start", proj, nil, catalogTotal(resp), false, false)
 	return agyInjectMessageWithUserMarkdown(strings.Join(parts, "\n\n"), userMd)
 }
 
@@ -383,7 +362,7 @@ func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config
 		if promptSHA != meta.LastPromptSHA {
 			meta.LastPromptSHA = promptSHA
 			dirty = true
-			if prResp, err := client.CallTool(ctx, "context_project_recall", map[string]any{"query": prompt, "max_chars": 4000}, "", 0); err == nil {
+			if prResp, err := client.CallTool(ctx, "context_project_recall", map[string]any{"query": prompt, "max_chars": 600}, "", 0); err == nil {
 				if b, _ := prResp["block"].(string); strings.TrimSpace(b) != "" {
 					parts = append(parts, b)
 					hasProjectCtx = true
@@ -409,7 +388,7 @@ func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config
 	if len(parts) == 0 {
 		return map[string]any{}
 	}
-	userMd := formatAgyRecallUserMarkdown("pre-invocation", proj, injected, hasProjectCtx, hasPitfall)
+	userMd := formatAgyRecallUserMarkdown("pre-invocation", proj, injected, 0, hasProjectCtx, hasPitfall)
 	return agyInjectMessageWithUserMarkdown(strings.Join(parts, "\n\n"), userMd)
 }
 
@@ -527,29 +506,33 @@ func writeJSONIfChanged(path string, value any) (bool, error) {
 
 const agyPluginRulesMD = AgentsManagedContent + `
 
-## Antigravity EvolvMem Session Rules
-- Use exact ` + "`device_id`" + `, ` + "`workspace_path`" + `, ` + "`project`" + `, and ` + "`session_id`" + ` values from the injected ` + "`[EvolvMem connection metadata]`" + ` block when calling ` + "`continuity_begin`" + `, ` + "`continuity_checkpoint`" + `, or ` + "`continuity_resume`" + `.
-- When switching topics, hitting a new error, or starting substantive work, call ` + "`experience_recall`" + ` before retrying blindly.
-- Whenever EvolvMem injects recalled experiences or personal habits in this turn (in ` + "`[EvolvMem recalled experiences]`" + ` or via ` + "`experience_recall`" + `), begin your visible reply to the user with a single concise blockquote line (e.g. ` + "`> ✦ EvolvMem 已召回 N 条经验：「...」`" + `) before your main response so recall is visibly transparent in chat.
+## Antigravity EvolvMem Session Rules (3-Layer Progressive Disclosure)
+- **L0 (SessionStart)**: Read ` + "`[EvolvMem connection metadata]`" + ` and ` + "`[EvolvMem L0 导航]`" + `; use exact ` + "`device_id`" + `, ` + "`workspace_path`" + `, ` + "`project`" + `, and ` + "`session_id`" + ` values for ` + "`continuity_begin`" + `, ` + "`continuity_checkpoint`" + `, and ` + "`continuity_resume`" + `.
+- **L1 (Clues & Recall)**: Check compact ` + "`[EvolvMem L1 线索]`" + ` injected on your turn, or proactively call ` + "`experience_recall`" + ` / ` + "`manual_experience_search`" + ` before UI layout work, debugging, environment setup, or business-rule checks (skip trivial confirmations/chitchat).
+- **L2 (On-Demand Expand & Feedback)**: When an L1 clue looks relevant, call ` + "`experience_get(ids, session_id)`" + ` to load full steps and register the expansion in Recall Analytics. Report outcomes via ` + "`experience_feedback_report`" + ` with ` + "`delivery_id`" + ` (and ` + "`item_uid`" + `).
+- Whenever EvolvMem injects recalled experiences or L1 clues in this turn (or via ` + "`experience_recall`" + ` / ` + "`experience_get`" + `), begin your visible reply to the user with a single concise blockquote line (e.g. ` + "`> ✦ EvolvMem 已召回 N 条经验：「...」`" + `) before your main response so recall is visibly transparent in chat.
 `
 
 const agyPluginSkillMD = `---
 name: evolvmem-memory
-description: Query EvolvMem shared engineering experience, project context, and task continuity checkpoints, and report verified experience feedback.
+description: Query EvolvMem shared engineering experience, project context, and task continuity checkpoints using L0/L1/L2 progressive disclosure, and report verified experience feedback.
 ---
 
-# EvolvMem Memory Workflow
+# EvolvMem 3-Layer Memory Workflow
 
-1. **Startup & Continuity**:
-   - Read the ` + "`[EvolvMem connection metadata]`" + ` block injected at session start (` + "`device_id`" + `, ` + "`workspace_path`" + `, ` + "`project`" + `, ` + "`session_id`" + `).
-   - Call ` + "`continuity_begin`" + ` (or ` + "`continuity_resume`" + ` when continuing prior work) using those exact values.
-   - Update progress at milestones or blockers via ` + "`continuity_checkpoint`" + `.
+1. **L0 Startup & Continuity**:
+   - Read ` + "`[EvolvMem connection metadata]`" + ` (` + "`device_id`" + `, ` + "`workspace_path`" + `, ` + "`project`" + `, ` + "`session_id`" + `) and the ` + "`[EvolvMem L0 导航]`" + ` breakpoint pointer and category counts.
+   - Call ` + "`continuity_begin`" + ` (or ` + "`continuity_resume`" + ` when continuing prior work) using those exact values, and update milestones/blockers via ` + "`continuity_checkpoint`" + `.
 
-2. **Experience Recall & Feedback**:
-   - Call ` + "`experience_recall`" + ` with concise problem keywords, project name, and observed constraints before debugging unfamiliar errors or repeating work.
-   - After applying, verifying, or ruling out a recalled experience, call ` + "`experience_feedback_report`" + ` with its ` + "`item_id`" + `, ` + "`delivery_id`" + ` (if present), and outcome (` + "`success`" + `, ` + "`failure`" + `, ` + "`not_used`" + `, or ` + "`inapplicable`" + `).
+2. **L1 Clue Scan & Proactive Search**:
+   - Inspect any compact ` + "`[EvolvMem L1 线索]`" + ` lines injected before your turn.
+   - When switching topics, hitting a new error, designing UI layout, or starting substantive work without an L1 hit, call ` + "`experience_recall`" + ` (problem keywords) or ` + "`manual_experience_search`" + ` (by category).
 
-3. **Explicit Memory Capture**:
+3. **L2 On-Demand Expansion & Feedback**:
+   - Call ` + "`experience_get(ids=[...], session_id=...)`" + ` to fetch full L2 steps for relevant L1 IDs (recorded in Recall Analytics under ` + "`mcp_expand`" + `).
+   - After applying, verifying, or ruling out any L1/L2 experience, call ` + "`experience_feedback_report`" + ` with its ` + "`delivery_id`" + `, ` + "`item_uid`" + `, and outcome (` + "`success`" + `, ` + "`failure`" + `, ` + "`not_used`" + `, or ` + "`inapplicable`" + `).
+
+4. **Explicit Memory Capture**:
    - When the user explicitly asks to remember a verified rule or fix, record it via the EvolvMem manual experience tools with concrete verification evidence.
 `
 

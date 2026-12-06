@@ -47,7 +47,7 @@ _MANUAL_EXP_TOOLS = tuple(manual_experience_mcp.MANUAL_EXPERIENCE_SPECS.keys())
 _TOOL_NAMES = (
     "memory_status", "context_session_start", "context_project_recall", "context_search", "context_read", "context_status",
     "continuity_begin", "continuity_find", "continuity_resume", "continuity_checkpoint", "continuity_list",
-    "experience_delivery_list", "experience_delivery_confirm", "experience_recall", "session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry", "session_archive_title_sync",
+    "experience_delivery_list", "experience_delivery_confirm", "experience_recall", "experience_get", "session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry", "session_archive_title_sync",
     "history_projects", "history_search", "history_block",
     *_EXP_V2_TOOLS, *_MANUAL_EXP_TOOLS,
 )
@@ -271,6 +271,26 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
                 raise LanError(str(res["error"]))
             items = list(res.get("results") or [])
             return {**res, "count": len(items), "llm_calls": 0}
+        if name == "experience_get":
+            try:
+                exp_settings = self._exp_settings()
+            except PgExperienceUnavailableError as exc:
+                if str(exc) == "pg_experience_unconfigured":
+                    return {"results": [], "missing_ids": list(args.get("ids") or []), "count": 0, "llm_calls": 0}
+                raise LanError("pg_experience_unavailable") from exc
+            attr = self._resolve_attribution(user_id, identity, session_id=session_id, client_hint=client_hint, args=args)
+            until = deadline if deadline is not None else time.monotonic() + min(timeout_ms, 1800) / 1000
+            owners, acl_reason = self._experience_owners(user_id, until)
+            res = exp_v2_mcp.call_pg_experience_get(
+                args, owner_id=user_id, attribution=attr, settings=exp_settings,
+                deadline=until, authorized_owner_ids=owners,
+            )
+            if acl_reason and isinstance(res, dict):
+                res.setdefault("diagnostics", {})["authorization"] = acl_reason
+            if isinstance(res, dict) and res.get("error"):
+                raise LanError(str(res["error"]))
+            items = list(res.get("results") or [])
+            return {**res, "count": len(items), "llm_calls": 0}
         if name in _EXP_V2_TOOLS:
             req_args = dict(args)
             if name in ("experience_changes_since", "experience_feedback_report"):
@@ -359,7 +379,25 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
                 if name == "history_search":
                     return {"items": history_mcp.search(reader, args)}
                 return {"turns": reader.block_turn_page(**args)}
-        return self.continuity.dispatch(user_id, name, args, statement_timeout_ms=timeout_ms)
+        res = self.continuity.dispatch(user_id, name, args, statement_timeout_ms=timeout_ms)
+        if name == "context_session_start" and isinstance(res, dict):
+            try:
+                exp_settings = self._exp_settings()
+                cat_deadline = deadline if deadline is not None else time.monotonic() + min(timeout_ms, 800) / 1000
+                owners, _ = self._experience_owners(user_id, cat_deadline)
+                res = {
+                    **res,
+                    "experience_catalog": exp_v2_mcp.call_pg_experience_catalog(
+                        owner_id=user_id,
+                        project=str(res.get("project") or args.get("project") or ""),
+                        settings=exp_settings,
+                        deadline=cat_deadline,
+                        authorized_owner_ids=owners,
+                    ),
+                }
+            except Exception:
+                pass
+        return res
 
     def serve_rpc(self, identity: RequestIdentity, request: dict[str, Any], *, publish, session_id=None, client_hint=None, deadline=None) -> None:
         method = request.get("method")
@@ -415,16 +453,21 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
                 publish({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"error": "invalid_arguments"})}], "isError": True}})
                 return
             timeout_s = min(timeout_s, 1.8, requested_ms/1000)
+        elif tool_name == "experience_get":
+            if not exp_v2_mcp.valid_experience_get_args(args):
+                publish({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"error": "invalid_arguments"})}], "isError": True}})
+                return
+            timeout_s = min(timeout_s, 1.8)
         timeout_ms = max(1, int(timeout_s * 1000))
         t0 = time.monotonic()
         until = min(t0 + timeout_s, deadline) if deadline is not None else t0 + timeout_s
         timeout_ms = max(1, int((until-t0)*1000))
         try:
-            recall_deadline = until if tool_name == "experience_recall" else None
+            recall_deadline = until if tool_name in ("experience_recall", "experience_get") else None
             user_id = self._resolve_user_id(identity, deadline=recall_deadline)
             res = self._handle_tool(user_id, identity, tool_name, args, timeout_ms, deadline=recall_deadline,
                                     session_id=session_id, client_hint=client_hint)
-            if (tool_name == "experience_recall" and time.monotonic() >= until
+            if (tool_name in ("experience_recall", "experience_get") and time.monotonic() >= until
                     or time.monotonic() - t0 > timeout_s + 0.25):
                 raise TimeoutError("request_deadline_exceeded")
             out = dict(res)
@@ -433,8 +476,9 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
                 "jsonrpc": "2.0", "id": req_id,
                 "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}], "isError": False},
             }
-            if tool_name == "experience_recall" and args.get("mode") != "hook" and out.get("results"):
-                receipt = self.delivery.prepare(user_id, args["session_id"], out["results"])
+            if ((tool_name == "experience_recall" and args.get("mode") != "hook") or tool_name == "experience_get") and out.get("results"):
+                surface = "mcp_expand" if tool_name == "experience_get" else "mcp"
+                receipt = self.delivery.prepare(user_id, args["session_id"], out["results"], surface=surface)
                 try:
                     if time.monotonic() >= until:
                         raise TimeoutError("request_deadline_exceeded")
