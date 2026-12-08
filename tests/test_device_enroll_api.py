@@ -104,7 +104,7 @@ def test_build_setup_exe_from_signed_release(tmp_path: Path, monkeypatch: pytest
         agent_bin_dir=abin,
     )
     rel_base = tmp_path / "releases"
-    cmd_publish(signed_dir=signed_dir, channel="stable", local_base=rel_base, enable_agent_migration=True)
+    cmd_publish(signed_dir=signed_dir, channel="stable", local_base=rel_base, agent_migration=True)
 
     import evolvmem.client_release as cr
     monkeypatch.setattr(cr, "TRUSTED_RELEASE_PUBLIC_KEYS", {key_meta["key_id"]: key_meta["public_key_b64"]})
