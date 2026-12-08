@@ -243,7 +243,7 @@ func copyFileVerified(src, dst string) error {
 func readFirstTokenLine(r io.Reader) (string, error) {
 	sc := bufio.NewScanner(io.LimitReader(r, 16384))
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		line := strings.TrimSpace(strings.TrimLeft(sc.Text(), "\uFEFF \t\r\n"))
 		if line != "" {
 			return line, nil
 		}

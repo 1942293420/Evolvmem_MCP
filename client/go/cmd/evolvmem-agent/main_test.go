@@ -81,3 +81,21 @@ func TestBuildInstallConfigFreshAndExisting(t *testing.T) {
 		t.Fatalf("unexpected overridden config: %+v", updated)
 	}
 }
+
+func TestReadFirstTokenLineStripsBOM(t *testing.T) {
+	got, err := readFirstTokenLine(strings.NewReader("\xef\xbb\xbfdummy-token-for-test\r\n"))
+	if err != nil {
+		t.Fatalf("readFirstTokenLine(BOM) failed: %v", err)
+	}
+	if got != "dummy-token-for-test" {
+		t.Fatalf("expected dummy-token-for-test, got %q", got)
+	}
+
+	got2, err := readFirstTokenLine(strings.NewReader("\r\n\xef\xbb\xbf\r\nabc\r\n"))
+	if err != nil {
+		t.Fatalf("readFirstTokenLine(empty BOM line then abc) failed: %v", err)
+	}
+	if got2 != "abc" {
+		t.Fatalf("expected abc, got %q", got2)
+	}
+}
