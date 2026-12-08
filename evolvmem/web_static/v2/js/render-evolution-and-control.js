@@ -1051,24 +1051,30 @@
         <div class="team-guide-head">
           <div class="team-guide-title-wrap">
             <strong>🚀 Antigravity（反重力）一键接入（推荐）</strong>
-            ${rawToken
-              ? `<span class="badge badge-ok">已自动填入 Token · 含直连拉包</span>`
-              : `<span class="badge">待填入 Token</span>`}
+            <span class="badge badge-ok">免粘贴 Token · 浏览器授权</span>
           </div>
           <div class="team-guide-btns">
-            ${!rawToken && canAdminWrite && !u.isAdmin
-              ? `<button type="button" class="btn btn-sm" data-act="team-reissue-fill-guide" data-id="${esc(uid)}">🔑 重签并填入</button>`
-              : ""}
-            <button type="button" class="btn btn-sm btn-primary" data-act="team-copy-el" data-target="team-agy-prompt">复制给 Antigravity 的提示词</button>
-            <button type="button" class="btn btn-sm" data-act="team-copy-el" data-target="team-agy-cmd">复制 PowerShell 命令</button>
+            <a class="btn btn-sm btn-primary" href="/api/console-v2/client/setup.exe" download="EvolvMem-Setup.exe">⬇ 下载一键安装包（EvolvMem-Setup.exe）</a>
           </div>
         </div>
-        <div class="muted" style="font-size:12px">发给同事后，同事可直接粘贴到 Antigravity 对话框自动执行，或在 PowerShell 跑下方一行命令；一条命令写完配置、Token 凭据、后台守护、Antigravity MCP/钩子插件并完成自检，装完重启 Antigravity 即用。</div>
-        <pre id="team-agy-prompt" class="team-code-pre team-prompt-pre">${esc(agyPrompt)}</pre>
-        <div class="team-guide-subhead">
-          <span class="muted">或直接在本机 PowerShell 运行（交互安全输入 Token）</span>
-        </div>
-        <pre id="team-agy-cmd" class="team-code-pre">${esc(agyCmd)}</pre>
+        <div style="font-size:13px;line-height:1.6;"><b>1. 下载安装包</b>（<code>EvolvMem-Setup.exe</code>）→ <b>2. 双击运行</b> → <b>3. 浏览器点允许</b>；程序会自动签发设备专属 Token、写入配置与 Antigravity MCP/钩子/规则并自检，完成后重启 Antigravity 即可使用。</div>
+        <details style="margin-top:8px;">
+          <summary class="muted" style="cursor:pointer;font-size:12px;">高级 / 备用方式（PowerShell 手动传 Token 或由 Antigravity AI 代装）</summary>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+            <div class="team-guide-btns">
+              ${!rawToken && canAdminWrite && !u.isAdmin
+                ? `<button type="button" class="btn btn-sm" data-act="team-reissue-fill-guide" data-id="${esc(uid)}">🔑 重签并填入</button>`
+                : ""}
+              <button type="button" class="btn btn-sm" data-act="team-copy-el" data-target="team-agy-prompt">复制给 Antigravity 的提示词</button>
+              <button type="button" class="btn btn-sm" data-act="team-copy-el" data-target="team-agy-cmd">复制 PowerShell 命令</button>
+            </div>
+            <pre id="team-agy-prompt" class="team-code-pre team-prompt-pre">${esc(agyPrompt)}</pre>
+            <div class="team-guide-subhead">
+              <span class="muted">或直接在本机 PowerShell 运行（交互安全输入 Token）</span>
+            </div>
+            <pre id="team-agy-cmd" class="team-code-pre">${esc(agyCmd)}</pre>
+          </div>
+        </details>
       </div>
 
       <div class="team-guide-card">

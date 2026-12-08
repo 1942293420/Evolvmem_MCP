@@ -30,6 +30,8 @@ var (
 	procLockFileEx          = modKernel32.NewProc("LockFileEx")
 	procUnlockFileEx        = modKernel32.NewProc("UnlockFileEx")
 	procFreeConsole         = modKernel32.NewProc("FreeConsole")
+	procSetConsoleOutputCP  = modKernel32.NewProc("SetConsoleOutputCP")
+	procSetConsoleCP        = modKernel32.NewProc("SetConsoleCP")
 )
 
 const (
@@ -432,6 +434,12 @@ func SpawnBackgroundDaemon(exePath string, args ...string) error {
 
 func HideChildWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: true}
+}
+
+// EnableUTF8Console switches the Windows console code page to UTF-8 for readable Chinese prompts.
+func EnableUTF8Console() {
+	_, _, _ = procSetConsoleOutputCP.Call(65001)
+	_, _, _ = procSetConsoleCP.Call(65001)
 }
 
 func WriteDiagnosticsHint(clientHome string, extra map[string]any) {

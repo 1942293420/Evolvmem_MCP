@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -65,6 +66,75 @@ func PlatformKey() string {
 	return runtime.GOOS + "-" + runtime.GOARCH
 }
 
+// DownloadRelease verifies Ed25519 manifest and extracts the current platform artifact into destDir with smoke verification.
+func DownloadRelease(ctx context.Context, client *mcp.Client, destDir string) (string, error) {
+	man, err := client.FetchManifest(ctx)
+	if err != nil {
+		return "", fmt.Errorf("manifest_fetch_failed:%w", err)
+	}
+	payload, err := emcrypto.VerifyManifest(man)
+	if err != nil {
+		return "", fmt.Errorf("update_signature_invalid:%w", err)
+	}
+	if man.Halted && man.RollbackTo == "" {
+		return "", errors.New("update_halted")
+	}
+	target := strings.TrimSpace(payload.Version)
+	if target == "" {
+		return "", errors.New("empty_manifest_version")
+	}
+	platMap := payload.Platforms
+	if len(platMap) == 0 {
+		platMap = man.Platforms
+	}
+	art, ok := platMap[PlatformKey()]
+	if !ok || art.ArtifactPath == "" || art.SHA256 == "" {
+		return "", fmt.Errorf("missing_platform_artifact:%s", PlatformKey())
+	}
+	if code, err := stageVerifiedArtifact(ctx, client, art, destDir); err != nil {
+		return "", fmt.Errorf("%s:%w", code, err)
+	}
+	return target, nil
+}
+
+func stageVerifiedArtifact(ctx context.Context, client *mcp.Client, art emcrypto.PlatformArtifact, stageDir string) (string, error) {
+	if !strings.HasPrefix(art.ArtifactPath, "/agent/") && !strings.HasPrefix(art.ArtifactPath, "/client/") {
+		return "invalid_artifact_path", fmt.Errorf("invalid_path:%s", art.ArtifactPath)
+	}
+	if strings.Contains(art.ArtifactPath, "..") || strings.Contains(art.ArtifactPath, `\`) {
+		return "invalid_artifact_path", fmt.Errorf("unsafe_path:%s", art.ArtifactPath)
+	}
+
+	st, raw, err := client.DoREST(ctx, http.MethodGet, art.ArtifactPath, nil)
+	if err != nil || st < 200 || st >= 300 {
+		return "artifact_download_failed", fmt.Errorf("download_failed:status=%d,err=%v", st, err)
+	}
+	if err := emcrypto.VerifyBytesSHA256(raw, art.SHA256, art.Bytes); err != nil {
+		return "artifact_sha256_mismatch", err
+	}
+
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return "stage_mkdir_failed", err
+	}
+	if strings.HasSuffix(art.ArtifactPath, ".zip") || art.Format == "zip" {
+		if err := extractZip(raw, stageDir); err != nil {
+			return "extract_failed", err
+		}
+	} else {
+		if err := extractTarGz(raw, stageDir); err != nil {
+			return "extract_failed", err
+		}
+	}
+
+	agentPath := filepath.Join(stageDir, AgentBinaryName())
+	cmd := exec.CommandContext(ctx, agentPath, "version")
+	platform.HideChildWindow(cmd)
+	if out, verr := cmd.CombinedOutput(); verr != nil {
+		return "smoke_test_failed", fmt.Errorf("agent_version_failed:%v:%s", verr, strings.TrimSpace(string(out)))
+	}
+	return "", nil
+}
+
 // CheckAndStage verifies Ed25519 manifest, downloads platform artifact, stages versions/<ver>, and sets pending_version.
 func CheckAndStage(ctx context.Context, clientHome, currentVersion string, client *mcp.Client) (targetVersion string, staged bool, resultCode string, err error) {
 	man, err := client.FetchManifest(ctx)
@@ -95,20 +165,6 @@ func CheckAndStage(ctx context.Context, clientHome, currentVersion string, clien
 	if !ok || art.ArtifactPath == "" || art.SHA256 == "" {
 		return target, false, "platform_artifact_missing", fmt.Errorf("missing_platform_artifact:%s", PlatformKey())
 	}
-	if !strings.HasPrefix(art.ArtifactPath, "/agent/") && !strings.HasPrefix(art.ArtifactPath, "/client/") {
-		return target, false, "invalid_artifact_path", fmt.Errorf("invalid_path:%s", art.ArtifactPath)
-	}
-	if strings.Contains(art.ArtifactPath, "..") || strings.Contains(art.ArtifactPath, `\`) {
-		return target, false, "invalid_artifact_path", fmt.Errorf("unsafe_path:%s", art.ArtifactPath)
-	}
-
-	st, raw, err := client.DoREST(ctx, http.MethodGet, art.ArtifactPath, nil)
-	if err != nil || st < 200 || st >= 300 {
-		return target, false, "artifact_download_failed", fmt.Errorf("download_failed:status=%d,err=%v", st, err)
-	}
-	if err := emcrypto.VerifyBytesSHA256(raw, art.SHA256, art.Bytes); err != nil {
-		return target, false, "artifact_sha256_mismatch", err
-	}
 
 	stageDir := filepath.Join(clientHome, "versions", target+".staging")
 	finalDir := VersionDir(clientHome, target)
@@ -118,21 +174,8 @@ func CheckAndStage(ctx context.Context, clientHome, currentVersion string, clien
 	}
 	defer os.RemoveAll(stageDir)
 
-	if strings.HasSuffix(art.ArtifactPath, ".zip") || art.Format == "zip" {
-		if err := extractZip(raw, stageDir); err != nil {
-			return target, false, "extract_failed", err
-		}
-	} else {
-		if err := extractTarGz(raw, stageDir); err != nil {
-			return target, false, "extract_failed", err
-		}
-	}
-
-	agentPath := filepath.Join(stageDir, AgentBinaryName())
-	cmd := exec.CommandContext(ctx, agentPath, "version")
-	platform.HideChildWindow(cmd)
-	if out, verr := cmd.CombinedOutput(); verr != nil {
-		return target, false, "smoke_test_failed", fmt.Errorf("agent_version_failed:%v:%s", verr, strings.TrimSpace(string(out)))
+	if code, serr := stageVerifiedArtifact(ctx, client, art, stageDir); serr != nil {
+		return target, false, code, serr
 	}
 
 	_ = os.RemoveAll(finalDir)

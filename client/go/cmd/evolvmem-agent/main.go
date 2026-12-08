@@ -46,7 +46,10 @@ type agentStatusSnapshot struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: evolvmem-agent <daemon|hook|agy-hook|mcp-proxy|status|self-test|sync-now|discover-history|pause|resume|install|uninstall|migrate-from-ps1|version>")
+		if runtime.GOOS == "windows" {
+			os.Exit(runEnrollCLI(config.ClientHome(), nil, true))
+		}
+		fmt.Fprintln(os.Stderr, "usage: evolvmem-agent <daemon|hook|agy-hook|mcp-proxy|status|self-test|sync-now|discover-history|pause|resume|enroll|install|uninstall|migrate-from-ps1|version>")
 		os.Exit(2)
 	}
 	clientHome := config.ClientHome()
@@ -94,6 +97,8 @@ func main() {
 		fmt.Printf(`{"ok":true,"version":%q,"client_kind":%q}`+"\n", Version, config.ClientKind)
 	case "sync-now", "discover-history":
 		os.Exit(runSyncOnce(clientHome))
+	case "enroll":
+		os.Exit(runEnrollCLI(clientHome, os.Args[2:], false))
 	case "install":
 		os.Exit(runInstallCLI(clientHome, os.Args[2:]))
 	case "uninstall":

@@ -29,6 +29,7 @@ from evolvmem.client_http_handlers import (
     is_client_get_path,
     is_client_post_path,
 )
+from evolvmem import device_enrollment
 from evolvmem.library_foundation import FoundationError, RequestIdentity
 from evolvmem.library_host import LibraryHost, PROTOCOLS, _rpc_error
 
@@ -84,6 +85,9 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
         adapter = None
     if runtime is not None:
         runtime.start_capture_worker(adapter)
+
+    enroll_rate_lock = threading.Lock()
+    enroll_rate_hits: dict[tuple[str, str], list[float]] = {}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -276,7 +280,86 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
         def do_POST(self):
             self._run_request(self._post)
 
+        def _enroll_post(self):
+            if 'Origin' in self.headers:
+                self._reply(403, {'error': 'origin_forbidden'})
+                return
+            if self.headers.get_content_type() != 'application/json':
+                self._reply(415, {'error': 'unsupported_media_type'})
+                return
+            lengths = self.headers.get_all('Content-Length', [])
+            if len(lengths) != 1 or 'Transfer-Encoding' in self.headers:
+                self._reply(400, {'error': 'invalid_body_length'})
+                return
+            try:
+                length = int(lengths[0])
+            except ValueError:
+                length = -1
+            if length < 0:
+                self._reply(400, {'error': 'invalid_body_length'})
+                return
+            if length > 4096:
+                self._reply(413, {'error': 'body_too_large'})
+                return
+            self.connection.settimeout(10)
+            try:
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    self._reply(400, {'error': 'incomplete_body'})
+                    return
+                body = json.loads(raw.decode('utf-8'))
+            except (ValueError, UnicodeError):
+                self._reply(400, {'error': 'invalid_json'})
+                return
+            except OSError:
+                self._reply(400, {'error': 'incomplete_body'})
+                return
+            if not isinstance(body, dict):
+                self._reply(400, {'error': 'invalid_request'})
+                return
+
+            peer_ip = self.client_address[0] if self.client_address else 'unknown'
+            action = 'start' if self.path == '/agent/enroll/start' else 'poll'
+            limit = 10 if action == 'start' else 400
+            now = time.time()
+            with enroll_rate_lock:
+                cutoff = now - 600.0
+                for rk in list(enroll_rate_hits.keys()):
+                    kept = [t for t in enroll_rate_hits[rk] if t >= cutoff]
+                    if kept:
+                        enroll_rate_hits[rk] = kept
+                    else:
+                        enroll_rate_hits.pop(rk, None)
+                hits = enroll_rate_hits.setdefault((peer_ip, action), [])
+                if len(hits) >= limit:
+                    self._reply(429, {'error': 'rate_limited'})
+                    return
+                hits.append(now)
+
+            store_path = device_enrollment.default_store_path()
+            try:
+                if action == 'start':
+                    verify_origin = os.environ.get('EVOLVMEM_ENROLL_VERIFY_ORIGIN', 'http://192.168.1.135')
+                    res = device_enrollment.start_enrollment(
+                        store_path,
+                        device_id=body.get('device_id'),
+                        device_label=body.get('device_label') or '',
+                        platform=body.get('platform') or '',
+                        client_version=body.get('client_version') or '',
+                        peer_ip=peer_ip,
+                        verify_origin=verify_origin,
+                    )
+                else:
+                    res = device_enrollment.poll(store_path, str(body.get('device_code') or ''))
+            except device_enrollment.EnrollmentError as exc:
+                self._reply(exc.status, {'error': exc.code})
+                return
+            self._reply(200, res)
+
         def _post(self):
+            if self.path in ('/agent/enroll/start', '/agent/enroll/poll'):
+                self._enroll_post()
+                return
             user = self._authenticate()
             if user is None:
                 return

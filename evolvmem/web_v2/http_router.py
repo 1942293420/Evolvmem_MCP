@@ -18,6 +18,11 @@ from evolvmem.web_v2.api_client_fleet import (
 from evolvmem.web_v2.api_recall_analytics import get_recall_analytics, get_recall_chain
 from evolvmem.web_v2.api_pitfall_events import binding_request
 from evolvmem.web_v2.api_team_access import build_windows_client_zip
+from evolvmem.web_v2.api_device_enroll import (
+    build_setup_exe,
+    decide_enroll_request,
+    lookup_enroll_request,
+)
 
 from evolvmem.web_v2.api_effects import get_effects, post_gate_control
 from evolvmem.web_v2.api_experiences import (
@@ -259,6 +264,22 @@ def handle_web_v2_request(
                 raise V2ApiError('admin_required', 403)
             blob = build_windows_client_zip()
             _send_bytes(handler, 200, 'application/zip', blob, filename='evolvmem-windows-client.zip')
+            return True
+        if rel == '/enroll' and handler.command == 'GET':
+            approver_ip = handler.client_address[0] if getattr(handler, 'client_address', None) else ''
+            payload = lookup_enroll_request(ensure_control_plane_ready(), session, params.get('code', ''), approver_ip)
+            handler._send_json(payload, 200)
+            return True
+        if rel == '/enroll/decide' and handler.command == 'POST':
+            payload = decide_enroll_request(
+                ensure_control_plane_ready(), session, params.get('code', ''), params.get('decision', ''),
+            )
+            handler._send_json(payload, 200)
+            return True
+        if rel == '/client/setup.exe' and handler.command == 'GET':
+            resolve_actor_and_library(ensure_control_plane_ready(), session, None)
+            exe = build_setup_exe()
+            _send_bytes(handler, 200, 'application/vnd.microsoft.portable-executable', exe, filename='EvolvMem-Setup.exe')
             return True
         status, payload = _dispatch_api(ensure_control_plane_ready(), policy, handler.command, rel, params, session)
         handler._send_json(payload, status)

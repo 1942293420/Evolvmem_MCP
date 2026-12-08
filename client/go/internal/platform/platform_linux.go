@@ -114,6 +114,8 @@ func HideChildWindow(_ *exec.Cmd) {}
 
 func DetachConsoleForDaemon() {}
 
+func EnableUTF8Console() {}
+
 func EnsureAutostartSilent(_, _ string) error { return nil }
 
 func UninstallAutostart(_clientHome string) error {
