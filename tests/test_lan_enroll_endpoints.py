@@ -10,11 +10,19 @@ import pytest
 from evolvmem.lan_server import make_http_server
 
 
+class _DummyLibraryHost:
+    def authenticate(self, _token):
+        return None
+
+    def serve_rpc(self, *_args, **_kwargs):
+        return None
+
+
 @pytest.fixture
 def enroll_lan_server(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("EVOLVMEM_ENROLL_STORE", str(tmp_path / "enroll.json"))
     monkeypatch.setenv("EVOLVMEM_ENROLL_VERIFY_ORIGIN", "http://192.168.1.135")
-    srv = make_http_server(None, host="127.0.0.1", port=0, allow_legacy=False)
+    srv = make_http_server(None, host="127.0.0.1", port=0, library_host=_DummyLibraryHost(), allow_legacy=False)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:

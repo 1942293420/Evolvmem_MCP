@@ -93,12 +93,13 @@ def test_build_setup_exe_from_signed_release(tmp_path: Path, monkeypatch: pytest
     (win_dir / "evolvmem-agent.exe").write_bytes(agent_payload)
     (win_dir / "evolvmem-bootstrap.exe").write_bytes(b"MZbootstrap")
 
-    key_meta = cmd_keygen(tmp_path / "keys")
+    key_dir = tmp_path / "keys"
+    key_meta = cmd_keygen(key_dir)
     signed_dir = tmp_path / "signed"
     cmd_sign(
         source_dir=src,
         version="2.0.15-agent.20261209",
-        key_path=Path(key_meta["private_key_path"]),
+        key_path=key_dir / "evolvmem-client-ed25519.key",
         out_dir=signed_dir,
         agent_bin_dir=abin,
     )
