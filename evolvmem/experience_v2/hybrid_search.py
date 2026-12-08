@@ -56,6 +56,8 @@ def _pg_platform_pattern(domain: str) -> str:
 def _rank_score(row: dict) -> float:
     base = float(row["score"])
     bonus = 0.0
+    if row.get("_project_match"):
+        bonus += 0.05
     if row.get("origin") == "manual":
         bonus += 0.03
     ca = float(row.get("confidence_a") or 1.0)
@@ -70,7 +72,8 @@ def _rank_score(row: dict) -> float:
 
 def _validate(owner_ids, query, query_vector, contract_id, constraints, status, limit,
               offset, deadline, min_similarity, project,
-              min_keyword_score=0.35, min_keyword_matches=2):
+              min_keyword_score=0.35, min_keyword_matches=2,
+              relative_floor=None, relative_margin=0.03):
     if (not isinstance(owner_ids, list) or not 1 <= len(owner_ids) <= 100
             or any(not isinstance(o, str) or not o.strip() or len(o) > 300 for o in owner_ids)):
         raise ValueError("invalid_authorized_owners")
@@ -91,6 +94,14 @@ def _validate(owner_ids, query, query_vector, contract_id, constraints, status, 
         raise ValueError("invalid_keyword_threshold")
     if type(min_keyword_matches) is not int or not 1 <= min_keyword_matches <= 10:
         raise ValueError("invalid_keyword_matches")
+    if relative_floor is not None and (
+        type(relative_floor) not in (int, float) or not math.isfinite(relative_floor)
+        or not 0 < relative_floor <= 1
+    ):
+        raise ValueError("invalid_relative_threshold")
+    if (type(relative_margin) not in (int, float) or not math.isfinite(relative_margin)
+            or not 0 <= relative_margin < 1):
+        raise ValueError("invalid_relative_threshold")
     if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
         raise ValueError("invalid_recall_deadline")
     if query_vector is not None:
@@ -320,12 +331,15 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                   min_keyword_score: float = 0.35,
                   min_keyword_matches: int = 2,
                   exclude_ids: list[str] | tuple[str, ...] | set[str] | None = None,
-                  enforce_domain_isolation: bool = True) -> dict:
+                  enforce_domain_isolation: bool = True,
+                  relative_floor: float | None = None,
+                  relative_margin: float = 0.03) -> dict:
     """Search all eligible notes and query variants in SQL, then fuse bounded relevant candidates."""
     constraints = {} if constraints is None else constraints
     _validate(owner_ids, query, query_vector, contract_id, constraints, status, limit,
               offset, deadline, min_similarity, project,
-              min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches)
+              min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
+              relative_floor=relative_floor, relative_margin=relative_margin)
     where, params = _where(owner_ids, project, constraints, status, category, origin, kind,
                            query=query, exclude_ids=exclude_ids,
                            enforce_domain_isolation=enforce_domain_isolation)
@@ -371,6 +385,7 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                 item["match_types"].append("keyword")
 
     literal = None
+    relaxed_key = None
     vector_where, vector_params = _vector_filter(contract_id)
     if query_vector is not None:
         literal = "[" + ",".join(format(float(v), ".9g") for v in query_vector) + "]"
@@ -426,6 +441,40 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                 best_var_cos[(owner, nid)] = float(cosine)
         diagnostics["variant_vector_candidates"] = len(best_var_cos)
 
+        if relative_floor is not None and not include_total:
+            per_note: dict[tuple[str, str], float] = {}
+            for nid, owner, cosine in nearest:
+                if cosine is None or not math.isfinite(cosine):
+                    continue
+                c = float(cosine)
+                prev = per_note.get((owner, nid))
+                if prev is None or c > prev:
+                    per_note[(owner, nid)] = c
+            for nid, owner, cosine in nearest_var:
+                if cosine is None or not math.isfinite(cosine):
+                    continue
+                c = float(cosine)
+                prev = per_note.get((owner, nid))
+                if prev is None or c > prev:
+                    per_note[(owner, nid)] = c
+            for (owner, nid), vcos in best_var_cos.items():
+                prev = per_note.get((owner, nid))
+                if prev is None or vcos > prev:
+                    per_note[(owner, nid)] = vcos
+            if per_note:
+                ranked_vec = sorted(per_note.items(), key=lambda kv: (-kv[1], kv[0]))
+                top_key, top_cos = ranked_vec[0]
+                second_cos = ranked_vec[1][1] if len(ranked_vec) > 1 else None
+                if (top_cos < min_similarity and top_cos >= relative_floor
+                        and (second_cos is None or top_cos - second_cos >= relative_margin)):
+                    relaxed_key = top_key
+                    item = candidates.setdefault(relaxed_key,
+                        {"keyword_score": 0.0, "cosine": None, "match_types": []})
+                    item["cosine"] = max(item["cosine"] or 0.0, top_cos)
+                    if "vector" not in item["match_types"]:
+                        item["match_types"].append("vector")
+                    diagnostics["relative_top1"] = round(top_cos, 4)
+
         for nid, owner, cosine in nearest:
             if cosine is None or not math.isfinite(cosine) or cosine < min_similarity:
                 continue
@@ -477,7 +526,8 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
         var_kw = float(row.pop("var_keyword_score") or 0.0) if var_kw_ok else 0.0
         note_cos = row["cosine"]
         var_cos = row.pop("var_cosine")
-        valid_cos = [float(c) for c in (note_cos, var_cos) if c is not None and math.isfinite(c) and c >= min_similarity]
+        thr = relative_floor if (relaxed_key is not None and key == relaxed_key) else min_similarity
+        valid_cos = [float(c) for c in (note_cos, var_cos) if c is not None and math.isfinite(c) and c >= thr]
         best_cos = max(valid_cos) if valid_cos else None
 
         matched = []
@@ -493,10 +543,23 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
             row["cosine"] = None
         if not matched:
             continue
+        scope = row.get("scope")
+        if isinstance(scope, str):
+            try:
+                scope = json.loads(scope)
+            except Exception:
+                scope = {}
+        if not isinstance(scope, dict):
+            scope = {}
+        proj_norm = project.strip().lower()
+        note_proj = str(scope.get("project") or scope.get("repo") or "").strip().lower()
+        row["_project_match"] = bool(proj_norm) and note_proj == proj_norm
         row["match_types"] = matched
         row["score"] = max(row["keyword_score"], row["cosine"] or 0)
         fused.append(row)
     fused.sort(key=lambda r: (-_rank_score(r), -r["score"], -len(r["match_types"]), -bool(r["pinned"]),
                               -r["importance"], r["owner_id"], r["id"]))
+    for r in fused:
+        r.pop("_project_match", None)
     _budget(conn, deadline)
     return {"items": fused[offset:offset + limit], "total": total, "diagnostics": diagnostics}

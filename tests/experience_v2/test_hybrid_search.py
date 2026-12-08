@@ -155,6 +155,7 @@ def test_total_is_actual_match_count_with_pagination(db):
     {"constraints":{"os":12}}, {"owner_ids":[]}, {"query_vector":[0]*768},
     {"query_vector":[0]*1024}, {"query_vector":[float("nan")]*1024},
     {"min_similarity":0}, {"limit":0},
+    {"relative_floor":0}, {"relative_floor":1.2}, {"relative_margin":-0.01}, {"relative_margin":1.0},
 ])
 def test_invalid_parameters_rejected_before_sql(db, overrides):
     from evolvmem.experience_v2.hybrid_search import hybrid_search
@@ -383,11 +384,12 @@ def test_hook_mode_strict_thresholds_and_session_dedup(db):
         def encode_query(self, text, *, deadline):
             return vec()
 
-    # Noisy low-overlap bigram candidate (< 0.55) and below both hook/full vector gates (.68 < .72 < .76)
-    seed(db, "hook-noisy", problem="检查脚本与仓库配置流程", solution="查看日志并处理任务", similarity=.68)
-    # Borderline vector candidate (.73): rejected by hook (.76) but allowed in explicit full (.72)
-    seed(db, "full-borderline", problem="数据库连接边界排查步骤", solution="检查连接池上限", similarity=.73)
-    # High-confidence semantic hit (>= .76)
+    # Noisy low-overlap bigram candidate (< 0.55) and below both hook/full vector gates (.595 < .60 < .65),
+    # kept within 0.025 (< 0.03 relative_margin) of full-borderline so relative_top1 does not admit it.
+    seed(db, "hook-noisy", problem="检查脚本与仓库配置流程", solution="查看日志并处理任务", similarity=.595)
+    # Borderline vector candidate (.62): rejected by hook (.65) but allowed in explicit full (.60)
+    seed(db, "full-borderline", problem="数据库连接边界排查步骤", solution="检查连接池上限", similarity=.62)
+    # High-confidence semantic hit (>= .65)
     seed(db, "hook-strong", problem="PostgreSQL connection wait timeout troubleshooting", solution="Increase pool timeout", similarity=.88)
 
     out1 = recall_pg_experiences(
@@ -413,7 +415,7 @@ def test_hook_mode_strict_thresholds_and_session_dedup(db):
     assert out2["results"] == []
     assert out2["diagnostics"]["session_dedup_excluded"] == 1
 
-    # Explicit MCP (mode='full') is NOT suppressed by hook session dedup and excludes low noisy .68.
+    # Explicit MCP (mode='full') is NOT suppressed by hook session dedup and excludes low noisy .595.
     out_full = recall_pg_experiences(
         db, owner_id="alice", query="database connection timeout",
         mode="full", channel="mcp", session_id="sess-dedup-1",
@@ -490,3 +492,42 @@ def test_session_start_recalls_global_and_matching_project_habits(db):
     )
     assert out2["results"] == []
     assert out2["diagnostics"]["session_dedup_excluded"] == 2
+
+
+def test_relative_top1_admits_clear_leader_below_strict_threshold(db):
+    seed(db, "clear-leader", problem="部署运行时包的标准命令", similarity=.55)
+    seed(db, "runner-up", problem="历史日志清理配置", similarity=.50)
+    out = search(
+        db,
+        query="unrelated phrase",
+        min_similarity=0.60,
+        relative_floor=0.52,
+        relative_margin=0.03,
+    )
+    assert ids(out) == ["clear-leader"]
+    assert out["items"][0]["match_types"] == ["vector"]
+    assert out["items"][0]["cosine"] == pytest.approx(.55, abs=1e-4)
+    assert out["diagnostics"]["relative_top1"] == pytest.approx(.55, abs=1e-4)
+
+
+def test_relative_top1_rejects_near_tied_candidates_below_threshold(db):
+    seed(db, "cand-a", problem="部署运行时包的标准命令", similarity=.56)
+    seed(db, "cand-b", problem="历史日志清理配置", similarity=.54)
+    out = search(
+        db,
+        query="unrelated phrase",
+        min_similarity=0.60,
+        relative_floor=0.52,
+        relative_margin=0.03,
+    )
+    assert out["items"] == []
+    assert "relative_top1" not in out["diagnostics"]
+
+
+def test_project_matched_note_outranks_unscoped_note_at_equal_score(db):
+    seed(db, "aaa-unscoped", problem="通用数据库超时处理", scope={}, similarity=.80)
+    seed(db, "zzz-project", problem="项目数据库超时处理", scope={"project": "evolvmem"}, similarity=.80)
+    out = search(db, query="database wait", project="evolvmem", limit=5)
+    assert ids(out)[:2] == ["zzz-project", "aaa-unscoped"]
+    assert "_project_match" not in out["items"][0]
+    assert "_project_match" not in out["items"][1]

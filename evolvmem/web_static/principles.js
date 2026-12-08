@@ -25,7 +25,7 @@
     </div>
     <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="L0 开场导航不预填正文，L1 极简线索严格门控，L2 按需展开并核对交付回执">
       <div class="diagram-node"><strong>L0 导航与分类目录</strong><small>会话启动仅注入连接坐标、最新断点指针与经验分类计数，不预填习惯正文、不产生无效曝光</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>L1 极简线索与门控</strong><small>提问或报错时按严语义/关键词门槛与跨平台隔离筛选，仅注入极简 ID 与一句话线索卡</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>L1 极简线索与门控</strong><small>提问或报错时按语义/关键词门槛、明显领先放行与跨平台隔离筛选，同项目经验排序加权，仅注入极简 ID 与一句话线索卡</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>L2 按需展开与回执</strong><small>AI 调 experience_get 或主动检索获取完整口径，按交付回执确认并纳入漏斗</small></div></div>
     <h3>经验送出后，怎样判断有没有用</h3>
     <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
@@ -48,8 +48,8 @@
       <div class="diagram-node"><strong>更新分数</strong><small>置信度为（成功数＋1）÷（成功数＋失败数＋2）。稳定度自最近一次可信交付起每 90 天减半。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>休眠与唤醒</strong><small>至少三个会话有可信结果且稳定度低于 45% 才自动休眠，置顶条目豁免。本人可在经验库搜索休眠经验，唤醒后重新计分。</small></div>
     </div>
-    <h3>候选入库的人工审核比例</h3><p>每个用户按新会话、历史回填以及四类经验分成八组。系统把明确的入库建议与你在审阅箱的决定逐条比较。累计可比样本达到 20 条、累计一致率达到 80%、最近 20 条达到 75%，该组可升为部分自动。达到 50 条、90%、85% 后可再升为自动处理。跌破当前档位门槛就退回人工审核。</p>
-    <p>部分自动可放行高置信的新经验或合并高度相似的证据，两种自动档都保留约十分之一的人工抽查。进化工坊的「按类别自动晋升与回退」列出各组样本、档位和变更原因。</p>
+    <h3>候选入库的自动准入与人工介入</h3><p>候选经验依次通过 L0 证据核验、L1 语义去重、L2 价值判定与 L3 冲突归并四道 AI 闸门后，默认自动入库，不再因等待人工审核积压；涉及置顶、高重要度或个人习惯的敏感变更仍保留保护机制。</p>
+    <p>若开启按类别人工校准闸门或手动切回人工审核，系统会按新会话、历史回填与四类经验分组统计一致率并支持抽检；平时则通过「曝光与采用记录」中的不适用/失败反馈与自动休眠闭环持续淘汰低效经验。</p>
     <p>在进化工坊的「经验召回与实际效果排行」和经验库列表中，可按经验汇总查看交付、采用、成功/失败、不适用与未知次数；打开「曝光与采用记录」后，可按单条经验或状态筛选、查看反馈说明、一键跳转到当时历史会话、人工校准或触发 AI 语义复核。</p>
     <h3>常驻手册怎样发布</h3>
     <div class="diagram-flow" role="img" aria-label="按本人项目筛选来源、预览变更、由本人确认发布">
@@ -84,12 +84,12 @@
       <div class="diagram-node"><strong>整理一条经验</strong><small>网页新增或编辑，或在会话中明确要求记住</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>保存和维护</strong><small>正文和向量一同保存；失败保留输入，他人按授权只读</small></div>
     </div>
-    <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="系统建议、人工决定与最终写入">
-      <div class="diagram-node"><strong>系统给建议</strong><small>从实际对话定位原话，跳过自动附带的规则和审批材料。检查提案和正式经验，把适用条件、动作和例外一致的新增规则归在一起。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>人工作决定</strong><small>审阅箱只列需要你判断的规则。按组查看依据，采纳、编辑采纳或驳回。编辑采纳时以最终文字核对已有经验和新候选，条件不同的规则分别保留。系统拦截项可单独查看和救回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>执行写入</strong><small>按最终裁决处理，保留每条来源。新增副本随同一规则处理；历史积压先出明细，经确认后归并。</small></div>
+    <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="AI 四道闸门校验、自动归并入库与按需人工介入">
+      <div class="diagram-node"><strong>AI 闸门校验</strong><small>从实际对话定位原话，跳过自动附带的规则和审批材料，依次经 L0 证据、L1 去重、L2 价值与 L3 冲突归并判定。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>自动入库与保护</strong><small>通过 L0–L3 闸门的常规候选自动入库或合并；置顶、高重要度或手动开启人工审核的条目进入审阅箱由本人裁决，系统拦截项可单独查看和救回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>反馈闭环校准</strong><small>写入后保留每条来源，并依靠实际召回后的采纳/不适用/成败反馈自动调节置信度与休眠状态。</small></div>
     </div>
-    <h3>查找经验</h3><p>经验入库时会同步预生成多种口语/故障场景问法并建立双索引；检索在获授权的完整经验库中融合原文、预生成问法的关键词与 1024 维语义相似度。先核对适用范围和得分，再合并结果；向量服务暂不可用时仍可查关键词。</p>
+    <h3>查找经验</h3><p>经验入库时会同步预生成多种口语/故障场景问法并建立双索引；检索在获授权的完整经验库中融合原文、预生成问法的关键词与 1024 维语义相似度，采用主语义门槛、第一名明显领先放行与同项目经验加权排序。先核对适用范围和得分，再合并结果；向量服务暂不可用时仍可查关键词。</p>
     <div class="diagram-flow" role="img" aria-label="选择获授权的经验库，输入关键词或问题，合并原文和语义结果，再按分类展示">
       <div class="diagram-node"><strong>确定经验库</strong><small>按用户授权读取当前经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>关键词＋语义</strong><small>匹配原文并查找相似问题</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

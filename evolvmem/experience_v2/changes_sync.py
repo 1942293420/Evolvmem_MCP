@@ -423,9 +423,9 @@ def recall_pg_experiences(
     owners = [owner_id] if authorized_owner_ids is None else authorized_owner_ids
     observed = {} if constraints is None else constraints
     if mode == 'hook':
-        search_limit, min_similarity, min_keyword_score, min_keyword_matches = 2, 0.76, 0.55, 3
+        search_limit, min_similarity, min_keyword_score, min_keyword_matches = 2, 0.65, 0.55, 3
     else:
-        search_limit, min_similarity, min_keyword_score, min_keyword_matches = 3, 0.72, 0.45, 2
+        search_limit, min_similarity, min_keyword_score, min_keyword_matches = 3, 0.60, 0.45, 2
     _validate(
         owners, query, None, None, observed, 'active', search_limit, 0,
         deadline, min_similarity, project,
@@ -468,6 +468,7 @@ def recall_pg_experiences(
         limit=search_limit, deadline=until,
         min_similarity=min_similarity, min_keyword_score=min_keyword_score,
         min_keyword_matches=min_keyword_matches, exclude_ids=exclude_ids or None,
+        relative_floor=0.52, relative_margin=0.03,
     )
     merged_items: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
