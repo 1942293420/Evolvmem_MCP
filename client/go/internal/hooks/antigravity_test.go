@@ -275,3 +275,35 @@ func TestRepairAntigravityPlugin(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureAntigravityPluginVersionAndForce(t *testing.T) {
+	base := t.TempDir()
+	missingRoot := filepath.Join(base, ".gemini", "config")
+	bootExe := `C:\EvolvMem\evolvmem-bootstrap.exe`
+
+	// force=false does not create missing root
+	changed, err := EnsureAntigravityPlugin(missingRoot, bootExe, "2.0.11-test", false)
+	if err != nil || changed {
+		t.Fatalf("expected no-op when force=false, got changed=%v err=%v", changed, err)
+	}
+	if _, serr := os.Stat(missingRoot); !os.IsNotExist(serr) {
+		t.Fatalf("expected missing root to remain absent")
+	}
+
+	// force=true creates root and writes agent version into plugin.json
+	changed, err = EnsureAntigravityPlugin(missingRoot, bootExe, "2.0.11-test", true)
+	if err != nil || !changed {
+		t.Fatalf("expected force=true creation, got changed=%v err=%v", changed, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(missingRoot, "plugins", "evolvmem", "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["version"] != "2.0.11-test" {
+		t.Fatalf("expected plugin version 2.0.11-test, got %v", doc["version"])
+	}
+}

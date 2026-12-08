@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -90,11 +95,7 @@ func main() {
 	case "sync-now", "discover-history":
 		os.Exit(runSyncOnce(clientHome))
 	case "install":
-		if err := runInstall(clientHome); err != nil {
-			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println(`{"ok":true,"installed":true}`)
+		os.Exit(runInstallCLI(clientHome, os.Args[2:]))
 	case "migrate-from-ps1":
 		os.Exit(runMigrateFromPS1(clientHome, os.Args[2:]))
 	case "daemon":
@@ -165,22 +166,268 @@ func bootstrapExePath(clientHome string) string {
 	return filepath.Join(clientHome, name)
 }
 
-func runInstall(clientHome string) error {
-	cfg, err := config.LoadConfig(clientHome)
+func newRandomUUID4() (string, error) {
+	var b [16]byte
+	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func buildInstallConfig(existing *config.Config, url, expectedUser, deviceID, channel string) (*config.Config, error) {
+	var cfg config.Config
+	if existing != nil {
+		cfg = *existing
+	} else {
+		cfg = config.Config{Version: 1}
+	}
+	if cfg.Version <= 0 {
+		cfg.Version = 1
+	}
+	if u := strings.TrimSpace(url); u != "" {
+		cfg.URL = u
+	}
+	if eu := strings.TrimSpace(expectedUser); eu != "" {
+		cfg.ExpectedUser = eu
+	}
+	if did := strings.TrimSpace(deviceID); did != "" {
+		cfg.DeviceID = did
+	}
+	if ch := strings.TrimSpace(channel); ch != "" {
+		cfg.ReleaseChannel = ch
+	}
+	if strings.TrimSpace(cfg.URL) == "" {
+		return nil, errors.New("missing_url")
+	}
+	if strings.TrimSpace(cfg.ExpectedUser) == "" {
+		return nil, errors.New("missing_expected_user")
+	}
+	if strings.TrimSpace(cfg.DeviceID) == "" {
+		id, err := newRandomUUID4()
+		if err != nil {
+			return nil, fmt.Errorf("device_id_gen_failed:%w", err)
+		}
+		cfg.DeviceID = "win-" + id
+	}
+	cfg.ApplyDefaults()
+	return &cfg, nil
+}
+
+func copyFileVerified(src, dst string) error {
+	raw, err := os.ReadFile(src)
 	if err != nil {
 		return err
 	}
-	if tok, err := platform.LoadToken(clientHome, cfg.ExpectedUser, cfg.TokenEnvVar); err == nil {
+	sum := sha256.Sum256(raw)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", dst, os.Getpid())
+	if err := os.WriteFile(tmp, raw, 0o755); err != nil {
+		return err
+	}
+	gotRaw, rerr := os.ReadFile(tmp)
+	if rerr != nil || sha256.Sum256(gotRaw) != sum {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("copy_verify_failed:%s", filepath.Base(dst))
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func readFirstTokenLine(r io.Reader) (string, error) {
+	sc := bufio.NewScanner(io.LimitReader(r, 16384))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line != "" {
+			return line, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	return "", errors.New("empty_token_stdin")
+}
+
+func isPathWithin(path, base string) bool {
+	cp := strings.ToLower(filepath.Clean(path))
+	cb := strings.ToLower(filepath.Clean(base))
+	return cp == cb || strings.HasPrefix(cp, cb+string(filepath.Separator))
+}
+
+func runInstallCLI(clientHome string, argv []string) int {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	urlFlag := fs.String("url", "", "")
+	expectedUserFlag := fs.String("expected-user", "", "")
+	tokenStdinFlag := fs.Bool("token-stdin", false, "")
+	deviceIDFlag := fs.String("device-id", "", "")
+	channelFlag := fs.String("channel", "", "")
+	noStartFlag := fs.Bool("no-start", false, "")
+	noAutostartFlag := fs.Bool("no-autostart", false, "")
+	skipSelfTestFlag := fs.Bool("skip-self-test", false, "")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+
+	if err := os.MkdirAll(clientHome, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "install mkdir failed: %v\n", err)
+		return 1
+	}
+	existing, _ := config.LoadConfig(clientHome)
+	cfg, err := buildInstallConfig(existing, *urlFlag, *expectedUserFlag, *deviceIDFlag, *channelFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "install config failed: %v\n", err)
+		return 1
+	}
+
+	if *tokenStdinFlag {
+		rawTok, rerr := readFirstTokenLine(os.Stdin)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "install token read failed: %v\n", rerr)
+			return 1
+		}
+		tok, verr := platform.ValidateToken(rawTok)
+		if verr != nil {
+			fmt.Fprintf(os.Stderr, "install token invalid: %v\n", verr)
+			return 1
+		}
+		if serr := platform.SaveToken(clientHome, cfg.ExpectedUser, tok); serr != nil {
+			fmt.Fprintf(os.Stderr, "install token save failed: %v\n", serr)
+			return 1
+		}
+	} else {
+		tok, lerr := platform.LoadToken(clientHome, cfg.ExpectedUser, cfg.TokenEnvVar)
+		if lerr != nil {
+			fmt.Fprintf(os.Stderr, "missing_token: %v\n", lerr)
+			return 1
+		}
 		_ = platform.SaveToken(clientHome, cfg.ExpectedUser, tok)
 	}
+
+	if err := config.WriteJSONAtomic(config.ConfigPath(clientHome), cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "install write config failed: %v\n", err)
+		return 1
+	}
+
+	verDir := updater.VersionDir(clientHome, Version)
+	if exePath, eerr := os.Executable(); eerr == nil {
+		srcDir := filepath.Dir(exePath)
+		if !isPathWithin(srcDir, clientHome) {
+			binNames := []string{updater.AgentBinaryName(), "evolvmem-bootstrap"}
+			if runtime.GOOS == "windows" {
+				binNames = []string{updater.AgentBinaryName(), "evolvmem-bootstrap.exe", updater.TrayBinaryName()}
+			}
+			for _, bname := range binNames {
+				src := filepath.Join(srcDir, bname)
+				if fi, serr := os.Stat(src); serr == nil && !fi.IsDir() {
+					if cerr := copyFileVerified(src, filepath.Join(verDir, bname)); cerr != nil {
+						fmt.Fprintf(os.Stderr, "install binary copy failed (%s): %v\n", bname, cerr)
+						return 1
+					}
+				}
+			}
+			rootNames := []string{"evolvmem-bootstrap"}
+			if runtime.GOOS == "windows" {
+				rootNames = []string{updater.TrayBinaryName(), "evolvmem-bootstrap.exe"}
+			}
+			if _, serr := updater.SyncRootBinaries(clientHome, verDir, rootNames); serr != nil {
+				fmt.Fprintf(os.Stderr, "install sync root binaries failed: %v\n", serr)
+				return 1
+			}
+			var ptr updater.BootstrapPointer
+			_ = config.ReadJSONFile(updater.PointerPath(clientHome), &ptr)
+			ptr.SchemaVersion = 1
+			if ptr.CurrentVersion != "" && ptr.CurrentVersion != Version {
+				ptr.PreviousVersion = ptr.CurrentVersion
+			}
+			ptr.CurrentVersion = Version
+			ptr.LastGoodVersion = Version
+			ptr.PendingVersion = ""
+			ptr.RollbackReason = ""
+			ptr.UpdatedUTC = time.Now().UTC().Format(time.RFC3339Nano)
+			if perr := config.WriteJSONAtomic(updater.PointerPath(clientHome), &ptr); perr != nil {
+				fmt.Fprintf(os.Stderr, "install write pointer failed: %v\n", perr)
+				return 1
+			}
+		}
+	}
+
 	bootExe := bootstrapExePath(clientHome)
-	if _, err := hooks.RepairCodexConfig(cfg.ResolveCodexRoot(), bootExe); err != nil {
-		return err
+	codexRoot := cfg.ResolveCodexRoot()
+	codexPresent := false
+	if fi, serr := os.Stat(codexRoot); serr == nil && fi.IsDir() {
+		codexPresent = true
+		if _, err := hooks.RepairCodexConfig(codexRoot, bootExe); err != nil {
+			fmt.Fprintf(os.Stderr, "install codex hooks failed: %v\n", err)
+			return 1
+		}
 	}
-	if _, err := hooks.RepairAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe); err != nil {
-		return err
+	agyConfigRoot := cfg.ResolveAntigravityConfigRoot()
+	if _, err := hooks.EnsureAntigravityPlugin(agyConfigRoot, bootExe, Version, true); err != nil {
+		fmt.Fprintf(os.Stderr, "install antigravity plugin failed: %v\n", err)
+		return 1
 	}
-	return platform.InstallAutostart(clientHome, bootExe)
+	if !*noAutostartFlag {
+		if err := platform.InstallAutostart(clientHome, bootExe); err != nil {
+			fmt.Fprintf(os.Stderr, "install autostart failed: %v\n", err)
+			return 1
+		}
+	}
+
+	daemonState := "skipped"
+	if !*noStartFlag {
+		if unlock, lerr := platform.TryAcquireFileLock(filepath.Join(clientHome, "locks"), "bootstrap-daemon"); lerr == nil {
+			unlock()
+			if err := platform.SpawnBackgroundDaemon(bootExe, "run-daemon"); err == nil {
+				daemonState = "started"
+			}
+		} else {
+			_ = os.WriteFile(filepath.Join(clientHome, "restart.flag"), []byte(Version+"\n"), 0o600)
+			daemonState = "restart_requested"
+		}
+		if runtime.GOOS == "windows" && os.Getenv("EVOLVMEM_NO_TRAY") == "" {
+			trayExe := filepath.Join(clientHome, updater.TrayBinaryName())
+			if _, serr := os.Stat(trayExe); serr == nil {
+				_ = platform.SpawnBackgroundDaemon(trayExe)
+			}
+		}
+	}
+
+	selfTestState := "skipped"
+	exitCode := 0
+	if !*skipSelfTestFlag {
+		if serr := runSelfTest(clientHome); serr != nil {
+			selfTestState = serr.Error()
+			exitCode = 1
+		} else {
+			selfTestState = "ok"
+		}
+	}
+	out := map[string]any{
+		"ok":                 exitCode == 0,
+		"version":            Version,
+		"client_home":        clientHome,
+		"device_id":          cfg.DeviceID,
+		"antigravity_plugin": filepath.Join(agyConfigRoot, "plugins", "evolvmem"),
+		"codex_hooks":        codexPresent,
+		"daemon":             daemonState,
+		"self_test":          selfTestState,
+	}
+	raw, _ := json.Marshal(out)
+	fmt.Println(string(raw))
+	return exitCode
+}
+
+func runInstall(clientHome string) error {
+	if code := runInstallCLI(clientHome, nil); code != 0 {
+		return fmt.Errorf("install_exit_%d", code)
+	}
+	return nil
 }
 
 func runMigrateFromPS1(clientHome string, argv []string) int {
@@ -291,7 +538,7 @@ func compactErrorCodes(errs []string, maxEntries int) []string {
 
 func sendHeartbeatNow(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, activeChannel, lastSyncOKUTC string, sum collector.SyncSummary) (*mcp.HeartbeatReply, error) {
 	freeBytes, _ := platform.DiskFreeBytes(clientHome)
-	hkStatus := hooks.CheckHooksHealth(cfg.ResolveCodexRoot())
+	hkStatus := hooks.ClientHooksHealth(cfg.ResolveCodexRoot(), cfg.ResolveAntigravityConfigRoot(), bootstrapExePath(clientHome))
 	workerStatus := "idle"
 	if collector.IsPaused(clientHome) {
 		workerStatus = "paused"
@@ -351,7 +598,7 @@ func runDaemon(clientHome string) int {
 		}
 	}
 	_, _ = hooks.RepairCodexConfig(cfg.ResolveCodexRoot(), bootExe)
-	_, _ = hooks.RepairAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe)
+	_, _ = hooks.EnsureAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe, Version, false)
 
 	client := mcp.NewClient(cfg, pol, tok, time.Duration(cfg.UploadRPCTimeoutSeconds)*time.Second)
 
@@ -367,6 +614,18 @@ func runDaemon(clientHome string) int {
 	activeChannel := cfg.ReleaseChannel
 	lastSyncOKUTC := ""
 	lastHeartbeatOKUTC := ""
+	var lastPrune time.Time
+	maybePrune := func() {
+		if !lastPrune.IsZero() && time.Since(lastPrune) < 24*time.Hour {
+			return
+		}
+		var ptr updater.BootstrapPointer
+		_ = config.ReadJSONFile(updater.PointerPath(clientHome), &ptr)
+		_, _ = updater.PruneVersions(clientHome, []string{
+			Version, ptr.CurrentVersion, ptr.PreviousVersion, ptr.LastGoodVersion, ptr.PendingVersion,
+		}, 2)
+		lastPrune = time.Now()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	reply, hErr := sendHeartbeatNow(ctx, clientHome, cfg, pol, client, activeChannel, lastSyncOKUTC, lastSum)
@@ -383,6 +642,7 @@ func runDaemon(clientHome string) int {
 			"version": Version,
 			"ok_utc":  lastHeartbeatOKUTC,
 		})
+		maybePrune()
 	}
 	writeAgentStatus(clientHome, cfg, activeChannel, lastHeartbeatOKUTC, lastSum, hErr)
 
@@ -404,12 +664,17 @@ func runDaemon(clientHome string) int {
 	for {
 		select {
 		case <-syncTick.C:
+			restartFlag := filepath.Join(clientHome, "restart.flag")
+			if _, serr := os.Stat(restartFlag); serr == nil {
+				_ = os.Remove(restartFlag)
+				return updater.UpdateExitCode
+			}
 			if newCfg, cerr := config.LoadConfig(clientHome); cerr == nil {
 				cfg = newCfg
 			}
 			pol = config.LoadServerPolicy(clientHome)
 			_, _ = hooks.RepairCodexConfig(cfg.ResolveCodexRoot(), bootExe)
-	_, _ = hooks.RepairAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe)
+			_, _ = hooks.EnsureAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe, Version, false)
 			client = mcp.NewClient(cfg, pol, tok, time.Duration(cfg.UploadRPCTimeoutSeconds)*time.Second)
 			sctx, scancel := context.WithTimeout(context.Background(), 4*time.Minute)
 			sum := collector.SyncAll(sctx, clientHome, cfg, pol, client, true)
@@ -438,6 +703,7 @@ func runDaemon(clientHome string) int {
 					"version": Version,
 					"ok_utc":  lastHeartbeatOKUTC,
 				})
+				maybePrune()
 			}
 			writeAgentStatus(clientHome, cfg, activeChannel, lastHeartbeatOKUTC, lastSum, herr)
 
@@ -477,7 +743,7 @@ func writeAgentStatus(clientHome string, cfg *config.Config, activeChannel, last
 		Channel:       ch,
 		Health:        health,
 		Paused:        collector.IsPaused(clientHome),
-		HooksStatus:   hooks.CheckHooksHealth(cfg.ResolveCodexRoot()),
+		HooksStatus:   hooks.ClientHooksHealth(cfg.ResolveCodexRoot(), cfg.ResolveAntigravityConfigRoot(), bootstrapExePath(clientHome)),
 		LastSyncOKUTC: sum.LastSyncOKUTC,
 		LastHeartbeat: lastHeartbeatOKUTC,
 		Discovered:    sum.Discovered,

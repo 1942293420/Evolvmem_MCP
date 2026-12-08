@@ -869,6 +869,52 @@
     return uid;
   }
 
+  function buildAgyInstallCmd(mcpUrl, zipUrl, expectedUser) {
+    return [
+      "# 1. 安全输入管理员发给你的专属 Token（输入时隐藏，不留命令历史）",
+      "$s = Read-Host '粘贴你的 EvolvMem Token' -AsSecureString",
+      "$b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)",
+      "try {",
+      "  $t = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)",
+      "  $inst = Join-Path $env:LOCALAPPDATA 'EvolvMem\\installer'; New-Item -ItemType Directory -Force -Path $inst | Out-Null",
+      "  $zip = Join-Path $inst 'evolvmem-windows-client.zip'; $unpacked = Join-Path $inst 'unpacked'",
+      "  $wc = New-Object System.Net.WebClient; $wc.Proxy = $null; $wc.Headers.Add('Authorization', \"Bearer $t\"); $wc.Headers.Add('X-EvolvMem-Expected-User', '" + expectedUser + "'); $wc.DownloadFile('" + zipUrl + "', $zip)",
+      "  Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force",
+      `  $t | & "$unpacked\\evolvmem-windows-client\\agent\\evolvmem-agent.exe" install --url '${mcpUrl}' --expected-user '${expectedUser}' --token-stdin`,
+      "} finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b); Remove-Variable t -ErrorAction SilentlyContinue }",
+      "Write-Output '完成后请完全退出并重新打开 Antigravity'"
+    ].join("\n");
+  }
+
+  function buildAgyAutoInstallPrompt(opts) {
+    const mcpUrl = opts.mcpUrl;
+    const zipUrl = opts.zipUrl;
+    const uid = opts.uid;
+    const expectedUser = opts.expectedUser || uid;
+    const tokenLine = opts.rawToken
+      ? opts.rawToken
+      : "<请先点击上方「重签并填入 Token」，或在此粘贴管理员发给你的专属 Token>";
+    return [
+      "请帮我在当前 Windows 电脑上全自动安装并接入 EvolvMem（Antigravity 反重力客户端 + MCP + 生命周期钩子），全程非交互执行（不要使用 Read-Host）：",
+      "",
+      "### 接入参数",
+      "- 局域网 MCP 地址：" + mcpUrl,
+      "- 客户端安装包地址：" + zipUrl,
+      "- 账号 ID：" + uid,
+      "- ExpectedUser（principal_id）：" + expectedUser,
+      "- 专属 Token：" + tokenLine,
+      "",
+      "### 执行步骤",
+      "1. 在 PowerShell 中向 EvolvMem 直连下载并解压安装包（使用 System.Net.WebClient 并将 $wc.Proxy = $null 绕过系统代理，兼容 PS 5.1/7；严禁在终端输出、日志、配置文件或最终回复中打印明文 Token）：",
+      "   - 创建目录 $inst = Join-Path $env:LOCALAPPDATA 'EvolvMem\\installer'，$zip = Join-Path $inst 'evolvmem-windows-client.zip'，$unpacked = Join-Path $inst 'unpacked'；",
+      "   - 携带请求头 Authorization: \"Bearer $token\" 与 X-EvolvMem-Expected-User: \"" + expectedUser + "\" 下载 " + zipUrl + " 到 $zip；",
+      "   - 执行 Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force。",
+      "2. 通过标准输入将 Token 传给一键安装命令完成写配置、Credential Manager 凭据保存、守护进程启动、Antigravity 插件写入（MCP + Hooks + 规则）与联调自检：",
+      "   $token | & \"$unpacked\\evolvmem-windows-client\\agent\\evolvmem-agent.exe\" install --url '" + mcpUrl + "' --expected-user '" + expectedUser + "' --token-stdin",
+      "3. 汇报 install 返回的 JSON 结果（version、device_id、antigravity_plugin、daemon、self_test；切勿输出 Token），并提醒我完全退出并重新打开 Antigravity 使 MCP 与钩子正式生效。"
+    ].join("\n");
+  }
+
   function buildCodexAutoInstallPrompt(opts) {
     const mcpUrl = opts.mcpUrl;
     const zipUrl = opts.zipUrl;
@@ -978,6 +1024,14 @@
               : ""}
         </div>`;
 
+    const agyPrompt = buildAgyAutoInstallPrompt({
+      mcpUrl: mcpUrl,
+      zipUrl: zipUrl,
+      uid: uid,
+      expectedUser: expectedUser,
+      rawToken: rawToken
+    });
+    const agyCmd = buildAgyInstallCmd(mcpUrl, zipUrl, expectedUser);
     const codexPrompt = buildCodexAutoInstallPrompt({
       mcpUrl: mcpUrl,
       zipUrl: zipUrl,
@@ -996,7 +1050,31 @@
       <div class="team-guide-card team-guide-featured">
         <div class="team-guide-head">
           <div class="team-guide-title-wrap">
-            <strong>⚡ 扔给 Codex 一键自动安装提示词（推荐）</strong>
+            <strong>🚀 Antigravity（反重力）一键接入（推荐）</strong>
+            ${rawToken
+              ? `<span class="badge badge-ok">已自动填入 Token · 含直连拉包</span>`
+              : `<span class="badge">待填入 Token</span>`}
+          </div>
+          <div class="team-guide-btns">
+            ${!rawToken && canAdminWrite && !u.isAdmin
+              ? `<button type="button" class="btn btn-sm" data-act="team-reissue-fill-guide" data-id="${esc(uid)}">🔑 重签并填入</button>`
+              : ""}
+            <button type="button" class="btn btn-sm btn-primary" data-act="team-copy-el" data-target="team-agy-prompt">复制给 Antigravity 的提示词</button>
+            <button type="button" class="btn btn-sm" data-act="team-copy-el" data-target="team-agy-cmd">复制 PowerShell 命令</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px">发给同事后，同事可直接粘贴到 Antigravity 对话框自动执行，或在 PowerShell 跑下方一行命令；一条命令写完配置、Token 凭据、后台守护、Antigravity MCP/钩子插件并完成自检，装完重启 Antigravity 即用。</div>
+        <pre id="team-agy-prompt" class="team-code-pre team-prompt-pre">${esc(agyPrompt)}</pre>
+        <div class="team-guide-subhead">
+          <span class="muted">或直接在本机 PowerShell 运行（交互安全输入 Token）</span>
+        </div>
+        <pre id="team-agy-cmd" class="team-code-pre">${esc(agyCmd)}</pre>
+      </div>
+
+      <div class="team-guide-card">
+        <div class="team-guide-head">
+          <div class="team-guide-title-wrap">
+            <strong>⚡ 扔给 Codex 一键自动安装提示词</strong>
             ${rawToken
               ? `<span class="badge badge-ok">已自动填入 Token · 含直连拉包</span>`
               : `<span class="badge">待填入 Token</span>`}

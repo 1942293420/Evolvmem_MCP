@@ -3,6 +3,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,6 +25,7 @@ var (
 	gdi32                   = syscall.NewLazyDLL("gdi32.dll")
 	kernel32                = syscall.NewLazyDLL("kernel32.dll")
 	procCreateMutexW        = kernel32.NewProc("CreateMutexW")
+	procCloseHandle         = kernel32.NewProc("CloseHandle")
 	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
 	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
@@ -116,13 +119,51 @@ type msg struct {
 }
 
 var (
-	clientHome   string
-	trayHwnd     uintptr
-	iconGreen    uintptr
-	iconYellow   uintptr
-	iconRed      uintptr
-	currentIcon  uintptr
+	clientHome      string
+	trayHwnd        uintptr
+	trayMutex       uintptr
+	trayExePath     string
+	trayExeHash     string
+	lastBinaryCheck time.Time
+	iconGreen       uintptr
+	iconYellow      uintptr
+	iconRed         uintptr
+	currentIcon     uintptr
 )
+
+func trayFileSHA256(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func checkTrayBinaryRestart(hwnd uintptr) {
+	if trayExePath == "" || trayExeHash == "" {
+		return
+	}
+	if !lastBinaryCheck.IsZero() && time.Since(lastBinaryCheck) < 60*time.Second {
+		return
+	}
+	lastBinaryCheck = time.Now()
+	curHash := trayFileSHA256(trayExePath)
+	if curHash == "" || curHash == trayExeHash {
+		return
+	}
+	var nid notifyIconDataW
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.HWnd = hwnd
+	nid.UID = 1
+	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	if trayMutex != 0 {
+		_, _, _ = procCloseHandle.Call(trayMutex)
+		trayMutex = 0
+	}
+	_ = platform.SpawnBackgroundDaemon(trayExePath)
+	_, _, _ = procPostQuitMessage.Call(0)
+}
 
 func makeCircleIcon(r, g, b byte) uintptr {
 	const w, h = 16, 16
@@ -254,6 +295,7 @@ func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case wmTimer:
 		updateTrayState(nimModify)
+		checkTrayBinaryRestart(hwnd)
 		return 0
 	case wmCommand:
 		handleMenuCommand(wParam & 0xffff)
@@ -291,12 +333,19 @@ func main() {
 
 	runtime.LockOSThread()
 	mName, _ := syscall.UTF16PtrFromString(`Local\EvolvMemTrayMutex`)
-	_, _, err := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(mName)))
+	mHandle, _, err := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(mName)))
 	if err == syscall.ERROR_ALREADY_EXISTS {
+		if mHandle != 0 {
+			_, _, _ = procCloseHandle.Call(mHandle)
+		}
 		return
 	}
+	trayMutex = mHandle
 
 	clientHome = home
+	trayExePath = filepath.Join(home, "evolvmem-tray.exe")
+	trayExeHash = trayFileSHA256(trayExePath)
+	lastBinaryCheck = time.Now()
 	iconGreen = makeCircleIcon(34, 197, 94)
 	iconYellow = makeCircleIcon(234, 179, 8)
 	iconRed = makeCircleIcon(239, 68, 68)

@@ -34,10 +34,14 @@ func isEvolvMemHookCmd(cmd string) bool {
 		strings.Contains(low, "evolvmem-agent")
 }
 
-// RepairCodexConfig self-heals ~/.codex/hooks.json and ~/.codex/AGENTS.md on agent startup.
+// RepairCodexConfig self-heals ~/.codex/hooks.json and ~/.codex/AGENTS.md when Codex exists.
 func RepairCodexConfig(codexRoot, bootstrapExe string) (bool, error) {
-	if err := os.MkdirAll(codexRoot, 0o755); err != nil {
-		return false, err
+	if strings.TrimSpace(codexRoot) == "" {
+		return false, nil
+	}
+	info, err := os.Stat(codexRoot)
+	if err != nil || !info.IsDir() {
+		return false, nil
 	}
 	hooksChanged, err := repairHooksJSON(filepath.Join(codexRoot, "hooks.json"), bootstrapExe)
 	if err != nil {
@@ -188,4 +192,25 @@ func CheckHooksHealth(codexRoot string) string {
 		return "ok"
 	}
 	return "invalid_hooks_missing_evolvmem"
+}
+
+// ClientHooksHealth combines Codex and Antigravity integration health without penalizing single-client setups.
+func ClientHooksHealth(codexRoot, agyConfigRoot, bootExe string) string {
+	codexStatus := "absent"
+	if strings.TrimSpace(codexRoot) != "" {
+		if info, err := os.Stat(codexRoot); err == nil && info.IsDir() {
+			codexStatus = CheckHooksHealth(codexRoot)
+		}
+	}
+	agyStatus := CheckAntigravityPluginHealth(agyConfigRoot, bootExe)
+	if codexStatus == "absent" && agyStatus == "absent" {
+		return "missing"
+	}
+	if codexStatus != "absent" && codexStatus != "ok" {
+		return "codex:" + codexStatus
+	}
+	if agyStatus != "absent" && agyStatus != "ok" {
+		return "agy:" + agyStatus
+	}
+	return "ok"
 }

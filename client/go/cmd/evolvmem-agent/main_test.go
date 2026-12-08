@@ -3,7 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
+
+	"evolvmem/agent/internal/config"
 )
 
 func TestCompactErrorCodesDedupAndCap(t *testing.T) {
@@ -33,5 +36,48 @@ func TestCompactErrorCodesDedupAndCap(t *testing.T) {
 	}
 	if len(b) >= 4096 {
 		t.Fatalf("compacted error_codes JSON too large: %d bytes", len(b))
+	}
+}
+
+func TestBuildInstallConfigFreshAndExisting(t *testing.T) {
+	if _, err := buildInstallConfig(nil, "", "u1", "", ""); err == nil {
+		t.Fatal("expected error when URL missing")
+	}
+	if _, err := buildInstallConfig(nil, "http://192.168.1.135:9378/mcp", "", "", ""); err == nil {
+		t.Fatal("expected error when ExpectedUser missing")
+	}
+
+	fresh, err := buildInstallConfig(nil, "http://192.168.1.135:9378/mcp", "alice", "", "")
+	if err != nil {
+		t.Fatalf("fresh buildInstallConfig failed: %v", err)
+	}
+	if !strings.HasPrefix(fresh.DeviceID, "win-") || len(fresh.DeviceID) != 40 {
+		t.Fatalf("unexpected generated device_id: %q", fresh.DeviceID)
+	}
+	if fresh.ReleaseChannel != "stable" {
+		t.Fatalf("expected default stable channel, got %q", fresh.ReleaseChannel)
+	}
+
+	existing := &config.Config{
+		Version:        1,
+		URL:            "http://old:9378/mcp",
+		ExpectedUser:   "bob",
+		DeviceID:       "win-keep-me",
+		ReleaseChannel: "canary",
+	}
+	merged, err := buildInstallConfig(existing, "", "", "", "")
+	if err != nil {
+		t.Fatalf("existing buildInstallConfig failed: %v", err)
+	}
+	if merged.DeviceID != "win-keep-me" || merged.ReleaseChannel != "canary" || merged.URL != "http://old:9378/mcp" {
+		t.Fatalf("unexpected merged config: %+v", merged)
+	}
+
+	updated, err := buildInstallConfig(existing, "http://new:9378/mcp", "carol", "win-override", "early")
+	if err != nil {
+		t.Fatalf("override buildInstallConfig failed: %v", err)
+	}
+	if updated.URL != "http://new:9378/mcp" || updated.ExpectedUser != "carol" || updated.DeviceID != "win-override" || updated.ReleaseChannel != "early" {
+		t.Fatalf("unexpected overridden config: %+v", updated)
 	}
 }

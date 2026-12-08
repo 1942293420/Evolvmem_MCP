@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 DEFAULT_CLIENT_RELEASES_DIR = Path.home() / ".local/share/evolvmem-client-releases"
 TRUSTED_RELEASE_PUBLIC_KEYS: dict[str, str] = {
     "035f8e9c40288170": "rH/LJ4DfZzkEVq9XYofdhgWKfCYE+zkQs3k+ACfBsxg=",
+    "4c91a6621c95b599": "eUwkjAiMOy9EEzS/fXvUql9QsjD2uRyZxWKHoujiaGc=",
 }
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _ARTIFACT_NAME_RE = re.compile(r"^agent-(windows|linux|darwin)-(amd64|arm64)\.(zip|tar\.gz)$")

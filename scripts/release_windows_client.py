@@ -64,13 +64,17 @@ def cmd_keygen(out_dir: Path) -> dict[str, str]:
 
 def _build_readme(*, version: str, mcp_url: str, tls_url: str, zip_url: str, sso_origin: str, web_url: str) -> str:
     return (
-        f"EvolvMem Windows Codex 客户端安装包（版本 {version}）\r\n"
+        f"EvolvMem Windows 客户端安装包（版本 {version}）\r\n"
         "========================================\r\n\r\n"
         f"局域网 MCP 地址（HTTPS 优先）：{tls_url}\r\n"
         f"局域网 MCP 兼容地址（HTTP）：{mcp_url}\r\n"
         f"安装包下载地址：{zip_url} （需携带 Authorization: Bearer <EVOLVMEM_TOKEN>）\r\n"
         f"Web 控制台入口：{sso_origin} （或 {web_url}）\r\n\r\n"
-        "安装步骤（在解压后的 evolvmem-windows-client 目录打开 PowerShell）：\r\n\r\n"
+        "一、Antigravity / Go 客户端一键安装（推荐，在解压后的 evolvmem-windows-client 目录打开 PowerShell）：\r\n\r\n"
+        "1. 交互读入管理员发给你的专属 Token 到 $t（不留明文历史），一键写入配置、Credential Manager、后台守护与 Antigravity 插件并自检：\r\n"
+        "   $t | .\\agent\\evolvmem-agent.exe install --url '" + mcp_url + "' --expected-user '<你的principal_id>' --token-stdin\r\n"
+        "2. 安装输出 ok=true 后，完全退出并重新打开 Antigravity 即可生效。\r\n\r\n"
+        "二、旧版 Codex PS1 方式：\r\n\r\n"
         "1. 将管理员发给你的专属 Token 写入本机用户环境变量 EVOLVMEM_TOKEN\r\n"
         "2. 执行一键安装与自检：\r\n"
         f"   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\windows\\install-evolvmem.ps1 -Url '{mcp_url}' -ExpectedUser '<你的principal_id>' -RunSelfTest\r\n"

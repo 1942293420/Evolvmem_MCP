@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"evolvmem/agent/internal/config"
 	emcrypto "evolvmem/agent/internal/crypto"
@@ -164,5 +165,41 @@ func TestSyncRootBinaries(t *testing.T) {
 	}
 	if len(updated2) != 0 {
 		t.Fatalf("expected 0 updates on identical binaries, got %v", updated2)
+	}
+}
+
+func TestPruneVersions(t *testing.T) {
+	home := t.TempDir()
+	vRoot := filepath.Join(home, "versions")
+	names := []string{"v1", "v2", "v3", "v4", "v5", "v6.staging"}
+	now := time.Now()
+	for i, name := range names {
+		dir := filepath.Join(vRoot, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(dir, "dummy"), []byte("x"), 0o644)
+		mt := now.Add(time.Duration(i-len(names)) * time.Hour)
+		_ = os.Chtimes(dir, mt, mt)
+	}
+
+	// Pinned: v1, v5. keepNewest=2 protects v5 and v4 (since v6.staging is ignored).
+	// Expected removed: v2, v3.
+	removed, err := PruneVersions(home, []string{"v1", "v5"}, 2)
+	if err != nil {
+		t.Fatalf("PruneVersions failed: %v", err)
+	}
+	if len(removed) != 2 {
+		t.Fatalf("expected 2 removed dirs, got %v", removed)
+	}
+	for _, mustExist := range []string{"v1", "v4", "v5", "v6.staging"} {
+		if _, serr := os.Stat(filepath.Join(vRoot, mustExist)); serr != nil {
+			t.Fatalf("expected %s to remain: %v", mustExist, serr)
+		}
+	}
+	for _, mustGone := range []string{"v2", "v3"} {
+		if _, serr := os.Stat(filepath.Join(vRoot, mustGone)); !os.IsNotExist(serr) {
+			t.Fatalf("expected %s to be pruned, err=%v", mustGone, serr)
+		}
 	}
 }

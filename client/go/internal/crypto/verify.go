@@ -16,6 +16,7 @@ import (
 // TrustedPublicKeys maps 16-char SHA-256 key_id -> base64 raw 32-byte Ed25519 public key.
 var TrustedPublicKeys = map[string]string{
 	"035f8e9c40288170": "rH/LJ4DfZzkEVq9XYofdhgWKfCYE+zkQs3k+ACfBsxg=",
+	"4c91a6621c95b599": "eUwkjAiMOy9EEzS/fXvUql9QsjD2uRyZxWKHoujiaGc=",
 }
 
 var versionRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)

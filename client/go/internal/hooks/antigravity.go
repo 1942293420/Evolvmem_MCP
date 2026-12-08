@@ -543,14 +543,23 @@ const agyPluginLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1
 </svg>
 `
 
-// RepairAntigravityPlugin ensures ~/.gemini/config/plugins/evolvmem is installed and up to date when Antigravity exists.
-func RepairAntigravityPlugin(agyConfigRoot, bootstrapExe string) (bool, error) {
+// EnsureAntigravityPlugin writes/repairs ~/.gemini/config/plugins/evolvmem; when force is true it creates agyConfigRoot if absent.
+func EnsureAntigravityPlugin(agyConfigRoot, bootstrapExe, agentVersion string, force bool) (bool, error) {
 	if strings.TrimSpace(agyConfigRoot) == "" || strings.TrimSpace(bootstrapExe) == "" {
 		return false, nil
 	}
 	info, err := os.Stat(agyConfigRoot)
 	if err != nil || !info.IsDir() {
-		return false, nil
+		if !force {
+			return false, nil
+		}
+		if mkErr := os.MkdirAll(agyConfigRoot, 0o755); mkErr != nil {
+			return false, mkErr
+		}
+	}
+	pluginVer := strings.TrimSpace(agentVersion)
+	if pluginVer == "" {
+		pluginVer = "1.0.0"
 	}
 	pluginRoot := filepath.Join(agyConfigRoot, "plugins", "evolvmem")
 	changed := false
@@ -558,7 +567,7 @@ func RepairAntigravityPlugin(agyConfigRoot, bootstrapExe string) (bool, error) {
 	pluginDoc := map[string]any{
 		"name":        "evolvmem",
 		"displayName": "EvolvMem",
-		"version":     "1.0.0",
+		"version":     pluginVer,
 		"description": "EvolvMem shared engineering memory, continuity tracking, lifecycle hooks, and session history integration for Antigravity.",
 		"logo":        "assets/logo.svg",
 		"suggestedPrompts": []string{
@@ -649,4 +658,33 @@ func RepairAntigravityPlugin(agyConfigRoot, bootstrapExe string) (bool, error) {
 	}
 
 	return changed, nil
+}
+
+// RepairAntigravityPlugin ensures ~/.gemini/config/plugins/evolvmem is installed and up to date when Antigravity exists.
+func RepairAntigravityPlugin(agyConfigRoot, bootstrapExe string) (bool, error) {
+	return EnsureAntigravityPlugin(agyConfigRoot, bootstrapExe, "", false)
+}
+
+// CheckAntigravityPluginHealth verifies the Antigravity plugin's MCP and hooks configs when ~/.gemini/config exists.
+func CheckAntigravityPluginHealth(agyConfigRoot, bootstrapExe string) string {
+	if strings.TrimSpace(agyConfigRoot) == "" {
+		return "absent"
+	}
+	info, err := os.Stat(agyConfigRoot)
+	if err != nil || !info.IsDir() {
+		return "absent"
+	}
+	pluginRoot := filepath.Join(agyConfigRoot, "plugins", "evolvmem")
+	bootLow := strings.ToLower(strings.TrimSpace(bootstrapExe))
+	for _, rel := range []string{"mcp_config.json", "hooks.json"} {
+		raw, rerr := os.ReadFile(filepath.Join(pluginRoot, rel))
+		if rerr != nil {
+			return "invalid_plugin"
+		}
+		low := strings.ToLower(string(raw))
+		if !(strings.Contains(low, "evolvmem-bootstrap") || (bootLow != "" && strings.Contains(low, bootLow))) {
+			return "invalid_plugin"
+		}
+	}
+	return "ok"
 }

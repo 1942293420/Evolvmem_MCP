@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -210,4 +211,60 @@ func extractTarGz(raw []byte, dst string) error {
 		}
 	}
 	return nil
+}
+
+// PruneVersions removes stale subdirectories under versions/ while keeping pinned names, staging dirs, and newest keepNewest dirs.
+func PruneVersions(clientHome string, keep []string, keepNewest int) ([]string, error) {
+	versionsDir := filepath.Join(clientHome, "versions")
+	entries, err := os.ReadDir(versionsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	keepSet := map[string]bool{}
+	for _, k := range keep {
+		if s := strings.TrimSpace(k); s != "" {
+			keepSet[s] = true
+		}
+	}
+	type cand struct {
+		name    string
+		modTime time.Time
+	}
+	var allDirs []cand
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasSuffix(name, ".staging") {
+			continue
+		}
+		mt := time.Time{}
+		if info, ierr := e.Info(); ierr == nil {
+			mt = info.ModTime()
+		}
+		allDirs = append(allDirs, cand{name: name, modTime: mt})
+	}
+	sort.Slice(allDirs, func(i, j int) bool {
+		if !allDirs[i].modTime.Equal(allDirs[j].modTime) {
+			return allDirs[i].modTime.After(allDirs[j].modTime)
+		}
+		return allDirs[i].name > allDirs[j].name
+	})
+	for i := 0; i < len(allDirs) && i < keepNewest; i++ {
+		keepSet[allDirs[i].name] = true
+	}
+	var removed []string
+	for _, d := range allDirs {
+		if keepSet[d.name] {
+			continue
+		}
+		if rerr := os.RemoveAll(filepath.Join(versionsDir, d.name)); rerr == nil {
+			removed = append(removed, d.name)
+		}
+	}
+	return removed, nil
 }

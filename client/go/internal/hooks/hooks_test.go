@@ -50,3 +50,38 @@ func TestPitfallErrorSignatureAndCodexRepair(t *testing.T) {
 		t.Fatalf("unexpected repaired AGENTS.md: %s", string(rawAgents))
 	}
 }
+
+func TestClientHooksHealthAndCodexNoAutoMkdir(t *testing.T) {
+	base := t.TempDir()
+	missingCodex := filepath.Join(base, ".codex")
+	agyRoot := filepath.Join(base, ".gemini", "config")
+	bootExe := `C:\EvolvMem\evolvmem-bootstrap.exe`
+
+	// RepairCodexConfig must not create ~/.codex for Antigravity-only users.
+	changed, err := RepairCodexConfig(missingCodex, bootExe)
+	if err != nil || changed {
+		t.Fatalf("expected RepairCodexConfig no-op on missing dir, changed=%v err=%v", changed, err)
+	}
+	if _, serr := os.Stat(missingCodex); !os.IsNotExist(serr) {
+		t.Fatalf("expected missing .codex not to be created")
+	}
+
+	// Both absent -> missing
+	if st := ClientHooksHealth(missingCodex, agyRoot, bootExe); st != "missing" {
+		t.Fatalf("expected missing, got %s", st)
+	}
+
+	// Only Antigravity present and valid -> ok
+	if _, err := EnsureAntigravityPlugin(agyRoot, bootExe, "2.0.11", true); err != nil {
+		t.Fatal(err)
+	}
+	if st := ClientHooksHealth(missingCodex, agyRoot, bootExe); st != "ok" {
+		t.Fatalf("expected ok for Antigravity-only setup, got %s", st)
+	}
+
+	// Broken Antigravity config -> agy:invalid_plugin
+	_ = os.WriteFile(filepath.Join(agyRoot, "plugins", "evolvmem", "hooks.json"), []byte(`{}`), 0o644)
+	if st := ClientHooksHealth(missingCodex, agyRoot, bootExe); st != "agy:invalid_plugin" {
+		t.Fatalf("expected agy:invalid_plugin, got %s", st)
+	}
+}
