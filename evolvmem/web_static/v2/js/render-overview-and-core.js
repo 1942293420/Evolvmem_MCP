@@ -327,7 +327,16 @@
       <div class="split-workspace">
         <div class="list-panel">
           <div class="list-head">
-            <strong>${history ? "已处理记录" : "审阅队列"} (${history || !production ? list.length : trackCount(s.inboxTrack)})</strong>
+            <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong>${history ? "已处理记录" : "审阅队列"} (${history || !production ? list.length : trackCount(s.inboxTrack)})</strong>
+              ${(function () {
+                if (!w || history) return "";
+                const pendingUids = list.filter(function (p) { return p.status === "pending"; }).map(function (p) { return p.uid; });
+                if (!pendingUids.length) return "";
+                const allSel = pendingUids.every(function (u) { return s.selectedProposalUids.indexOf(u) >= 0; });
+                return `<button type="button" class="btn btn-ghost btn-sm" data-act="toggle-select-all-proposals">${allSel ? "取消全选" : "全选本页 (" + pendingUids.length + ")"}</button>`;
+              })()}
+            </span>
             ${production && (s.inboxNext || s.inboxCursors?.length) ? `<span>
               <button type="button" class="btn btn-sm" data-act="inbox-prev" ${s.inboxCursors?.length ? "" : "disabled"}>上一页</button>
               <button type="button" class="btn btn-sm" data-act="inbox-next" ${s.inboxNext ? "" : "disabled"}>下一页</button>
@@ -356,9 +365,10 @@
                 ${p.status === "pending" ? `<input type="checkbox" id="proposal-check-${esc(p.uid)}" class="prop-check" data-uid="${esc(p.uid)}" aria-label="批量选择：${esc(p.problem)}" ${checked ? "checked" : ""} ${w ? "" : "disabled"} />` : ""}
                 <button type="button" id="proposal-open-${esc(p.uid)}" class="review-item-open" data-act="select-proposal" data-uid="${esc(p.uid)}" aria-current="${Boolean(isAct)}">
                 <span class="list-entry-meta">
-                  <span style="display:flex;align-items:center;gap:6px">
+                  <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                     ${E.catBadge(p.category)}
                     ${stTag}
+                    ${p.confidence != null && !(s.shadowMode && p.status === "pending") ? `<span class="badge">AI 置信 ${esc(Number(p.confidence).toFixed(2))}</span>` : ""}
                     ${p.groupSize > 1 ? `<span class="badge">同一规则 · ${p.groupSize} 条提案</span>` : ""}
                   </span>
                   <span>${esc(E.KIND_ZH[p.kind] || p.kind)}</span>

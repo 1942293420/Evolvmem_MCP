@@ -1190,6 +1190,18 @@
       }
       return true;
     }
+    if (act === "toggle-select-all-proposals") {
+      const pendingUids = s.proposals
+        .filter(function (p) { return p.track === s.inboxTrack && p.status === "pending"; })
+        .map(function (p) { return p.uid; });
+      const allSel = pendingUids.length > 0 && pendingUids.every(function (u) { return s.selectedProposalUids.indexOf(u) >= 0; });
+      if (allSel) {
+        s.selectedProposalUids = s.selectedProposalUids.filter(function (u) { return pendingUids.indexOf(u) < 0; });
+      } else {
+        pendingUids.forEach(function (u) { if (s.selectedProposalUids.indexOf(u) < 0) s.selectedProposalUids.push(u); });
+      }
+      return true;
+    }
     if (act === "batch-approve") { s.selectedProposalUids.slice().forEach(function (uid) { E.applyAction("approve-prop", { uid: uid, batch: true }); }); s.selectedProposalUids = []; return true; }
     if (act === "batch-reject-open") {
       E.openModal("批量选择驳回原因", `<div class="tag-row">${E.REJECT_REASONS.map(function (r) {

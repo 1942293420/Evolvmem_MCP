@@ -237,6 +237,47 @@ def ensure_client_watchdog_units(bundle_dir: Path, systemd_user_dir: Path = DEFA
     (sd / "evolvmem-client-watchdog.timer").write_text(timer, encoding="utf-8")
 
 
+def ensure_review_digest_units(bundle_dir: Path, systemd_user_dir: Path = DEFAULT_SYSTEMD_USER_DIR) -> None:
+    """Install and enable the daily 09:00 Feishu review-inbox digest timer."""
+    sd = Path(systemd_user_dir)
+    sd.mkdir(parents=True, exist_ok=True)
+    py_bin = Path.home() / ".worktrees/evolvmem-evolution/.venv/bin/python"
+    exp_cfg = Path.home() / ".config/evolvmem-pg/experience-v2.json"
+    ctrl_cfg = Path.home() / ".config/evolvmem-pg/control.json"
+    pol_cfg = Path.home() / ".config/evolvmem/product-policy.json"
+
+    extra_envs: list[str] = []
+    web_dropin = sd / "evolvmem-web.service.d"
+    if web_dropin.is_dir():
+        web_envs, _, _ = _parse_existing_dropin_settings(web_dropin)
+        for line in web_envs:
+            if line.startswith(("Environment=EVOLVMEM_CONSOLE_OWNER_ID=", "Environment=EVOLVMEM_COMPANY_SSO_PUBLIC_ORIGIN=")):
+                extra_envs.append(line)
+
+    svc_lines = [
+        "[Unit]",
+        "Description=EvolvMem Daily Review Inbox Feishu Digest",
+        "",
+        "[Service]",
+        "Type=oneshot",
+        f"WorkingDirectory={bundle_dir}",
+        f"Environment=PYTHONPATH={bundle_dir}",
+        f"Environment=EVOLVMEM_EXPERIENCE_PG_CONFIG={exp_cfg}",
+        f"Environment=EVOLVMEM_CONSOLE_PG_CONFIG={ctrl_cfg}",
+        f"Environment=EVOLVMEM_PRODUCT_POLICY_FILE={pol_cfg}",
+        *extra_envs,
+        f"ExecStart={py_bin} -m evolvmem.experience_v2.review_digest",
+        "",
+    ]
+    timer = (
+        "[Unit]\nDescription=Run EvolvMem Daily Review Inbox Feishu Digest at 09:00\n\n"
+        "[Timer]\nOnCalendar=*-*-* 09:00:00\nPersistent=true\nUnit=evolvmem-review-digest.service\n\n"
+        "[Install]\nWantedBy=timers.target\n"
+    )
+    (sd / "evolvmem-review-digest.service").write_text("\n".join(svc_lines), encoding="utf-8")
+    (sd / "evolvmem-review-digest.timer").write_text(timer, encoding="utf-8")
+
+
 def activate_bundle(
     bundle_dir: Path,
     *,
@@ -304,8 +345,10 @@ def activate_bundle(
 
     if reload_systemd:
         ensure_client_watchdog_units(bundle_dir, systemd_user_dir=systemd_user_dir)
+        ensure_review_digest_units(bundle_dir, systemd_user_dir=systemd_user_dir)
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         subprocess.run(["systemctl", "--user", "enable", "--now", "evolvmem-client-watchdog.timer"], check=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", "evolvmem-review-digest.timer"], check=True)
         if restart_services:
             for svc in services:
                 if svc in LONG_RUNNING_SERVICES:

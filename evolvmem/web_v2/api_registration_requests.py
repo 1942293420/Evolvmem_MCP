@@ -6,7 +6,7 @@ import os
 import threading
 from typing import Any
 
-from evolvmem.client_alerts import (
+from evolvmem.feishu_dm import (
     DEFAULT_FEISHU_AUTH_PATH,
     _load_feishu_app_credentials,
     _send_feishu_dm,

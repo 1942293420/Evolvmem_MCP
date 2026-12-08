@@ -48,8 +48,8 @@
       <div class="diagram-node"><strong>更新分数</strong><small>置信度为（成功数＋1）÷（成功数＋失败数＋2）。稳定度自最近一次可信交付起每 90 天减半。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>休眠与唤醒</strong><small>至少三个会话有可信结果且稳定度低于 45% 才自动休眠，置顶条目豁免。本人可在经验库搜索休眠经验，唤醒后重新计分。</small></div>
     </div>
-    <h3>候选入库的自动准入与人工介入</h3><p>候选经验依次通过 L0 证据核验、L1 语义去重、L2 价值判定与 L3 冲突归并四道 AI 闸门后，默认自动入库，不再因等待人工审核积压；涉及置顶、高重要度或个人习惯的敏感变更仍保留保护机制。</p>
-    <p>若开启按类别人工校准闸门或手动切回人工审核，系统会按新会话、历史回填与四类经验分组统计一致率并支持抽检；平时则通过「曝光与采用记录」中的不适用/失败反馈与自动休眠闭环持续淘汰低效经验。</p>
+    <h3>候选入库的自动准入与人工介入</h3><p>候选经验依次通过 L0 证据核验、L1 语义去重、L2 价值判定与 L3 冲突归并四道 AI 闸门后，<strong>L3 置信度 ≥ 0.90</strong> 的常规条目默认自动入库；置信度低于 0.90、涉及置顶/高重要度、标记需复核或判定异常的条目进入审阅箱待本人确认。</p>
+    <p>系统每天上午 09:00 通过飞书私聊发送一次待审经验日报，附带直达审阅箱的链接；审阅箱卡片直接展示 AI 置信度，并支持「全选本页」后一键批量通过或驳回。已入库条目继续依靠实际召回后的不适用/失败反馈与自动休眠闭环持续淘汰低效经验。</p>
     <p>在进化工坊的「经验召回与实际效果排行」和经验库列表中，可按经验汇总查看交付、采用、成功/失败、不适用与未知次数；打开「曝光与采用记录」后，可按单条经验或状态筛选、查看反馈说明、一键跳转到当时历史会话、人工校准或触发 AI 语义复核。</p>
     <h3>常驻手册怎样发布</h3>
     <div class="diagram-flow" role="img" aria-label="按本人项目筛选来源、预览变更、由本人确认发布">
@@ -84,9 +84,9 @@
       <div class="diagram-node"><strong>整理一条经验</strong><small>网页新增或编辑，或在会话中明确要求记住</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>保存和维护</strong><small>正文和向量一同保存；失败保留输入，他人按授权只读</small></div>
     </div>
-    <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="AI 四道闸门校验、自动归并入库与按需人工介入">
+    <h3>候选经验怎样审阅</h3><div class="diagram-flow" aria-label="AI 四道闸门校验、高置信自动入库与每日飞书日报批量审阅">
       <div class="diagram-node"><strong>AI 闸门校验</strong><small>从实际对话定位原话，跳过自动附带的规则和审批材料，依次经 L0 证据、L1 去重、L2 价值与 L3 冲突归并判定。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>自动入库与保护</strong><small>通过 L0–L3 闸门的常规候选自动入库或合并；置顶、高重要度或手动开启人工审核的条目进入审阅箱由本人裁决，系统拦截项可单独查看和救回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>高置信自动入库 / 其余进审阅箱</strong><small>L3 置信度 ≥ 0.90 的常规候选自动入库或合并；低于 0.90、置顶/高重要度、需复核或判定异常的条目进入审阅箱，每日 09:00 飞书私聊汇总，卡片显示 AI 置信度并支持「全选本页」批量通过或驳回。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>反馈闭环校准</strong><small>写入后保留每条来源，并依靠实际召回后的采纳/不适用/成败反馈自动调节置信度与休眠状态。</small></div>
     </div>
     <h3>查找经验</h3><p>经验入库时会同步预生成多种口语/故障场景问法并建立双索引；检索在获授权的完整经验库中融合原文、预生成问法的关键词与 1024 维语义相似度，采用主语义门槛、第一名明显领先放行与同项目经验加权排序。先核对适用范围和得分，再合并结果；向量服务暂不可用时仍可查关键词。</p>

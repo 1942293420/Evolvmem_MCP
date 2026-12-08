@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import re
 from typing import Any, Callable, Literal
 import uuid
@@ -20,6 +21,15 @@ from evolvmem.product_policy import load_policy
 RELATIONS: tuple[str, ...] = ('duplicate', 'refines', 'scope_split', 'outdated', 'refuted', 'contested')
 _FENCE_RE = re.compile(r'^\s*```(?:json)?\s*|\s*```\s*\Z', re.IGNORECASE)
 _WS_RE = re.compile(r'\s+')
+
+
+def _auto_admit_min_confidence() -> float:
+    raw = os.environ.get('EVOLVMEM_AUTO_ADMIT_MIN_CONFIDENCE', '').strip()
+    try:
+        v = float(raw) if raw else 0.9
+    except ValueError:
+        v = 0.9
+    return min(1.0, max(0.0, v))
 
 L3_SYSTEM_PROMPT = (
     '你是经验关系对账裁判。对比新提议与候选已有经验，给出唯一关系分类，严禁物理覆盖旧经验。\n'
@@ -434,6 +444,22 @@ def run_l3_reconcile_gate(
                 meta_l3['held_for_category_review'] = True
             if not judgment.get('valid_judgment', True):
                 verdict = 'review'
+        elif gate_mode == 'auto':
+            # Protected incumbents stay guarded by challenger probation (needs_probation) and pinned contested guard.
+            protected = row_data['pinned'] or row_data['importance'] >= 8
+            hold = None
+            if not judgment.get('valid_judgment', True):
+                hold = 'invalid_judgment'
+                verdict = 'review'
+            elif protected:
+                hold = 'protected'
+            elif any(r['needs_check'] for r in refs):
+                hold = 'needs_check'
+            elif float(judgment['confidence']) < _auto_admit_min_confidence():
+                hold = 'low_confidence'
+            if hold:
+                gate_mode = 'review'
+                meta_l3['held_for_auto_review'] = hold
         mark = groups.member(conn, row_data['owner_id'], proposal_uid)
         if mark and _compatible_duplicate(row_data, judgment):
             meta_l3['review_target_key'] = _judged_key(judgment['incumbent'])
