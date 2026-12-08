@@ -259,8 +259,8 @@ func windowsAutostartConfig(clientHome, bootstrapExe string) (runVal, taskExe, t
 }
 
 func installAutostartPSScript(clientHome, runVal, taskExe, taskArgs string) string {
-	return fmt.Sprintf(`
-$ErrorActionPreference = 'Stop'
+	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 foreach ($oldName in @('EvolvMem Codex Sync')) {
     $t = Get-ScheduledTask -TaskName $oldName -ErrorAction SilentlyContinue
@@ -282,7 +282,8 @@ Register-ScheduledTask -TaskName 'EvolvMem Agent Watchdog' -Action $action -Trig
 }
 
 func runHiddenPowerShell(psScript string) error {
-	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript)
+	encoded := EncodePowerShellUTF16LE(psScript)
+	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded)
 	HideChildWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -300,8 +301,8 @@ func InstallAutostart(clientHome, bootstrapExe string) error {
 // EnsureAutostartSilent repairs legacy HKCU Run or Scheduled Task Watchdog entries if they do not match the expected silent spec.
 func EnsureAutostartSilent(clientHome, bootstrapExe string) error {
 	runVal, taskExe, taskArgs := windowsAutostartConfig(clientHome, bootstrapExe)
-	checkAndInstall := fmt.Sprintf(`
-$ErrorActionPreference = 'Stop'
+	checkAndInstall := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $expectedExe = '%s'
 $expectedArgs = '%s'
 $expectedRun = '%s'

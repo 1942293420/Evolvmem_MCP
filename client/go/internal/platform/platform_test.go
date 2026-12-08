@@ -26,3 +26,11 @@ func TestBuildWindowsAutostartSpec(t *testing.T) {
 		t.Fatalf("unexpected fallback runVal: %q", runVal2)
 	}
 }
+
+func TestEncodePowerShellUTF16LE(t *testing.T) {
+	// "hi" in UTF-16LE is 0x68 0x00 0x69 0x00 -> base64 "aABpAA=="
+	got := EncodePowerShellUTF16LE("hi")
+	if got != "aABpAA==" {
+		t.Fatalf("expected aABpAA==, got %q", got)
+	}
+}

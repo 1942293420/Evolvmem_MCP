@@ -1,10 +1,13 @@
 package platform
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf16"
 )
 
 func ValidateToken(tok string) (string, error) {
@@ -54,4 +57,14 @@ func BuildWindowsAutostartSpec(clientHome, bootstrapExe string, trayExists bool)
 		return fmt.Sprintf(`"%s"`, trayExe), trayExe, "--ensure-daemon"
 	}
 	return fmt.Sprintf(`"%s" run-daemon`, bootstrapExe), bootstrapExe, "run-daemon"
+}
+
+// EncodePowerShellUTF16LE encodes a PowerShell script for powershell.exe -EncodedCommand.
+func EncodePowerShellUTF16LE(script string) string {
+	u16 := utf16.Encode([]rune(script))
+	raw := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		binary.LittleEndian.PutUint16(raw[i*2:], v)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
 }
