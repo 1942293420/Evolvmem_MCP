@@ -46,7 +46,7 @@ type agentStatusSnapshot struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: evolvmem-agent <daemon|hook|agy-hook|mcp-proxy|status|self-test|sync-now|discover-history|pause|resume|install|migrate-from-ps1|version>")
+		fmt.Fprintln(os.Stderr, "usage: evolvmem-agent <daemon|hook|agy-hook|mcp-proxy|status|self-test|sync-now|discover-history|pause|resume|install|uninstall|migrate-from-ps1|version>")
 		os.Exit(2)
 	}
 	clientHome := config.ClientHome()
@@ -96,6 +96,8 @@ func main() {
 		os.Exit(runSyncOnce(clientHome))
 	case "install":
 		os.Exit(runInstallCLI(clientHome, os.Args[2:]))
+	case "uninstall":
+		os.Exit(runUninstallCLI(clientHome, os.Args[2:]))
 	case "migrate-from-ps1":
 		os.Exit(runMigrateFromPS1(clientHome, os.Args[2:]))
 	case "daemon":
@@ -428,6 +430,104 @@ func runInstall(clientHome string) error {
 		return fmt.Errorf("install_exit_%d", code)
 	}
 	return nil
+}
+
+func runUninstallCLI(clientHome string, argv []string) int {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	purgeFlag := fs.Bool("purge", false, "")
+	keepTokenFlag := fs.Bool("keep-token", false, "")
+	noStopFlag := fs.Bool("no-stop", false, "")
+	noAutostartFlag := fs.Bool("no-autostart", false, "")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
+
+	cfg, err := config.LoadConfig(clientHome)
+	if err != nil {
+		cfg = &config.Config{}
+		cfg.ApplyDefaults()
+	}
+
+	var errs []string
+	stoppedCount := 0
+	if !*noStopFlag {
+		stopped, serr := platform.StopClientProcesses(clientHome)
+		stoppedCount = stopped
+		if serr != nil {
+			errs = append(errs, "stop_processes:"+serr.Error())
+		}
+		if stoppedCount > 0 && runtime.GOOS == "windows" {
+			time.Sleep(350 * time.Millisecond)
+		}
+	}
+
+	autostartRemoved := false
+	if !*noAutostartFlag {
+		if aerr := platform.UninstallAutostart(clientHome); aerr != nil {
+			errs = append(errs, "uninstall_autostart:"+aerr.Error())
+		} else {
+			autostartRemoved = true
+		}
+	}
+
+	agyRemoved, agyErr := hooks.RemoveAntigravityPlugin(cfg.ResolveAntigravityConfigRoot())
+	if agyErr != nil {
+		errs = append(errs, "remove_antigravity_plugin:"+agyErr.Error())
+	}
+
+	codexRemoved, codexErr := hooks.RemoveCodexHooks(cfg.ResolveCodexRoot())
+	if codexErr != nil {
+		errs = append(errs, "remove_codex_hooks:"+codexErr.Error())
+	}
+
+	tokenDeleted := false
+	if !*keepTokenFlag {
+		if terr := platform.DeleteToken(clientHome, cfg.ExpectedUser); terr != nil {
+			errs = append(errs, "delete_token:"+terr.Error())
+		} else {
+			tokenDeleted = true
+		}
+	}
+
+	purged := false
+	var remainingLocked []string
+	if *purgeFlag {
+		if entries, rerr := os.ReadDir(clientHome); rerr == nil {
+			for _, ent := range entries {
+				target := filepath.Join(clientHome, ent.Name())
+				if remErr := os.RemoveAll(target); remErr != nil {
+					remainingLocked = append(remainingLocked, ent.Name())
+				}
+			}
+			if len(remainingLocked) == 0 {
+				_ = os.Remove(clientHome)
+			}
+			purged = true
+		} else if os.IsNotExist(rerr) {
+			purged = true
+		} else {
+			errs = append(errs, "purge_client_home:"+rerr.Error())
+		}
+	}
+
+	out := map[string]any{
+		"ok":                        len(errs) == 0,
+		"client_home":               clientHome,
+		"stopped_processes":         stoppedCount,
+		"autostart_removed":         autostartRemoved,
+		"antigravity_plugin_removed": agyRemoved,
+		"codex_hooks_removed":       codexRemoved,
+		"token_deleted":             tokenDeleted,
+		"purged":                    purged,
+		"remaining_locked":          remainingLocked,
+		"errors":                    errs,
+	}
+	raw, _ := json.Marshal(out)
+	fmt.Println(string(raw))
+	if len(errs) > 0 {
+		return 1
+	}
+	return 0
 }
 
 func runMigrateFromPS1(clientHome string, argv []string) int {

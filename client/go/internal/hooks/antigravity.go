@@ -688,3 +688,21 @@ func CheckAntigravityPluginHealth(agyConfigRoot, bootstrapExe string) string {
 	}
 	return "ok"
 }
+
+// RemoveAntigravityPlugin removes ~/.gemini/config/plugins/evolvmem if installed.
+func RemoveAntigravityPlugin(agyConfigRoot string) (bool, error) {
+	if strings.TrimSpace(agyConfigRoot) == "" {
+		return false, nil
+	}
+	pluginRoot := filepath.Join(agyConfigRoot, "plugins", "evolvmem")
+	if _, err := os.Stat(filepath.Join(pluginRoot, "plugin.json")); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := os.RemoveAll(pluginRoot); err != nil {
+		return false, err
+	}
+	return true, nil
+}

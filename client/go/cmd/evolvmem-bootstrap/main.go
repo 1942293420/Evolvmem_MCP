@@ -21,7 +21,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: evolvmem-bootstrap <run-daemon|hook|agy-hook|mcp-proxy|status|self-test|sync-now|pause|resume|discover-history|version> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: evolvmem-bootstrap <run-daemon|hook|agy-hook|mcp-proxy|status|self-test|sync-now|pause|resume|discover-history|uninstall|version> [args...]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]

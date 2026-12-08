@@ -55,6 +55,16 @@ func LoadToken(clientHome, _expectedUser, envVarName string) (string, error) {
 	return "", fmt.Errorf("missing_credential")
 }
 
+func DeleteToken(clientHome, _expectedUser string) error {
+	if clientHome == "" {
+		return nil
+	}
+	if err := os.Remove(filepath.Join(clientHome, "token.secret")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func DiskFreeBytes(path string) (int64, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
@@ -105,3 +115,18 @@ func HideChildWindow(_ *exec.Cmd) {}
 func DetachConsoleForDaemon() {}
 
 func EnsureAutostartSilent(_, _ string) error { return nil }
+
+func UninstallAutostart(_clientHome string) error {
+	home, _ := os.UserHomeDir()
+	unitPath := filepath.Join(home, ".config", "systemd", "user", "evolvmem-agent.service")
+	_ = exec.Command("systemctl", "--user", "disable", "--now", "evolvmem-agent.service").Run()
+	if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	return nil
+}
+
+func StopClientProcesses(_clientHome string) (int, error) {
+	return 0, nil
+}

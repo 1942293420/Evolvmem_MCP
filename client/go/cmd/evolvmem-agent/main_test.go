@@ -3,10 +3,14 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"evolvmem/agent/internal/config"
+	"evolvmem/agent/internal/hooks"
+	"evolvmem/agent/internal/platform"
 )
 
 func TestCompactErrorCodesDedupAndCap(t *testing.T) {
@@ -97,5 +101,66 @@ func TestReadFirstTokenLineStripsBOM(t *testing.T) {
 	}
 	if got2 != "abc" {
 		t.Fatalf("expected abc, got %q", got2)
+	}
+}
+
+func TestRunUninstallCLI(t *testing.T) {
+	base := t.TempDir()
+	clientHome := filepath.Join(base, "client-home")
+	profDir := filepath.Join(base, "profile")
+	t.Setenv("HOME", profDir)
+	t.Setenv("USERPROFILE", profDir)
+
+	if err := os.MkdirAll(clientHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codexDir := filepath.Join(profDir, ".codex")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(codexDir, "hooks.json"), []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo keep-custom"}]}]}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(codexDir, "AGENTS.md"), []byte("# Custom\nKeep this rule.\n"), 0o644)
+
+	cfg := &config.Config{
+		URL:          "http://192.168.1.135:9378/mcp",
+		ExpectedUser: "uninstall-test-user",
+		CodexRoot:    codexDir,
+	}
+	cfg.ApplyDefaults()
+	if err := config.WriteJSONAtomic(config.ConfigPath(clientHome), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := platform.SaveToken(clientHome, cfg.ExpectedUser, "tok-uninstall-test"); err != nil {
+		t.Fatal(err)
+	}
+	bootExe := filepath.Join(clientHome, "evolvmem-bootstrap")
+	if _, err := hooks.RepairCodexConfig(codexDir, bootExe); err != nil {
+		t.Fatal(err)
+	}
+	agyRoot := filepath.Join(profDir, ".gemini", "config")
+	if _, err := hooks.EnsureAntigravityPlugin(agyRoot, bootExe, "2.0.14-test", true); err != nil {
+		t.Fatal(err)
+	}
+
+	code := runUninstallCLI(clientHome, []string{"--no-stop", "--no-autostart", "--purge"})
+	if code != 0 {
+		t.Fatalf("runUninstallCLI failed with code %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(agyRoot, "plugins", "evolvmem")); !os.IsNotExist(err) {
+		t.Fatalf("expected antigravity plugin removed")
+	}
+	rawHooks, _ := os.ReadFile(filepath.Join(codexDir, "hooks.json"))
+	if !strings.Contains(string(rawHooks), "keep-custom") || strings.Contains(string(rawHooks), "evolvmem-bootstrap") {
+		t.Fatalf("unexpected codex hooks.json after uninstall: %s", string(rawHooks))
+	}
+	rawAgents, _ := os.ReadFile(filepath.Join(codexDir, "AGENTS.md"))
+	if !strings.Contains(string(rawAgents), "Keep this rule.") || strings.Contains(string(rawAgents), hooks.AgentsBlockMarker) {
+		t.Fatalf("unexpected codex AGENTS.md after uninstall: %s", string(rawAgents))
+	}
+	if _, err := platform.LoadToken(clientHome, cfg.ExpectedUser, ""); err == nil {
+		t.Fatalf("expected token deleted")
+	}
+	if _, err := os.Stat(clientHome); !os.IsNotExist(err) {
+		t.Fatalf("expected purged clientHome removed")
 	}
 }

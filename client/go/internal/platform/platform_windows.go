@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -21,6 +22,7 @@ var (
 	modAdvapi32             = syscall.NewLazyDLL("advapi32.dll")
 	procCredReadW           = modAdvapi32.NewProc("CredReadW")
 	procCredWriteW          = modAdvapi32.NewProc("CredWriteW")
+	procCredDeleteW         = modAdvapi32.NewProc("CredDeleteW")
 	procCredFree            = modAdvapi32.NewProc("CredFree")
 	modKernel32             = syscall.NewLazyDLL("kernel32.dll")
 	procLocalFree           = modKernel32.NewProc("LocalFree")
@@ -197,6 +199,28 @@ func LoadToken(clientHome, expectedUser, envVarName string) (string, error) {
 	return "", errors.New("missing_credential")
 }
 
+// DeleteToken deletes the stored Credential Manager entry and DPAPI token fallback file.
+func DeleteToken(clientHome, expectedUser string) error {
+	targetPtr, _ := syscall.UTF16PtrFromString(credTargetName(expectedUser))
+	r1, _, e1 := procCredDeleteW.Call(uintptr(unsafe.Pointer(targetPtr)), credTypeGeneric, 0)
+	var credErr error
+	if r1 == 0 {
+		if errno, ok := e1.(syscall.Errno); !ok || errno != 1168 {
+			credErr = fmt.Errorf("cred_delete_failed:%v", e1)
+		}
+	}
+	var dpapiErr error
+	if clientHome != "" {
+		if err := os.Remove(filepath.Join(clientHome, "token.dpapi")); err != nil && !os.IsNotExist(err) {
+			dpapiErr = err
+		}
+	}
+	if credErr != nil {
+		return credErr
+	}
+	return dpapiErr
+}
+
 func readHKCUEnvVar(name string) string {
 	cmd := exec.Command("reg.exe", "query", `HKCU\Environment`, "/v", name)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000, HideWindow: true}
@@ -281,15 +305,90 @@ Register-ScheduledTask -TaskName 'EvolvMem Agent Watchdog' -Action $action -Trig
 `, strings.ReplaceAll(runVal, "'", "''"), strings.ReplaceAll(taskExe, "'", "''"), strings.ReplaceAll(taskArgs, "'", "''"), strings.ReplaceAll(clientHome, "'", "''"))
 }
 
-func runHiddenPowerShell(psScript string) error {
+func runHiddenPowerShellOutput(psScript string) (string, error) {
 	encoded := EncodePowerShellUTF16LE(psScript)
 	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded)
 	HideChildWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("register_scheduled_task_failed:%v:%s", err, strings.TrimSpace(string(out)))
+		return strings.TrimSpace(string(out)), fmt.Errorf("register_scheduled_task_failed:%v:%s", err, strings.TrimSpace(string(out)))
 	}
-	return nil
+	return strings.TrimSpace(string(out)), nil
+}
+
+func runHiddenPowerShell(psScript string) error {
+	_, err := runHiddenPowerShellOutput(psScript)
+	return err
+}
+
+// UninstallAutostart removes HKCU Run and Scheduled Task Watchdog entries registered for EvolvMem.
+func UninstallAutostart(_clientHome string) error {
+	ps := `$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$t = Get-ScheduledTask -TaskName 'EvolvMem Agent Watchdog' -ErrorAction SilentlyContinue
+if ($t) {
+    try { Stop-ScheduledTask -InputObject $t -ErrorAction SilentlyContinue } catch {}
+    Unregister-ScheduledTask -TaskName 'EvolvMem Agent Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
+}
+$old = Get-ScheduledTask -TaskName 'EvolvMem Codex Sync' -ErrorAction SilentlyContinue
+if ($old) {
+    try { Disable-ScheduledTask -InputObject $old | Out-Null } catch {}
+    try { Stop-ScheduledTask -InputObject $old -ErrorAction SilentlyContinue } catch {}
+}
+$runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if (Test-Path $runPath) {
+    $prop = Get-ItemProperty -Path $runPath -Name 'EvolvMemAgent' -ErrorAction SilentlyContinue
+    if ($null -ne $prop) {
+        Remove-ItemProperty -Path $runPath -Name 'EvolvMemAgent' -ErrorAction SilentlyContinue
+    }
+}
+`
+	return runHiddenPowerShell(ps)
+}
+
+// StopClientProcesses terminates tray and daemon processes running from clientHome while leaving mcp-proxy intact.
+func StopClientProcesses(clientHome string) (int, error) {
+	homeClean := filepath.Clean(strings.TrimSpace(clientHome))
+	if homeClean == "" || homeClean == "." {
+		return 0, nil
+	}
+	ps := fmt.Sprintf(`$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$homeDir = '%s'
+$selfPid = %d
+$parentPid = %d
+$count = 0
+$procs = Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -in @('evolvmem-tray.exe','evolvmem-bootstrap.exe','evolvmem-agent.exe') -and
+    $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and $_.ProcessId -ne $parentPid
+}
+foreach ($p in $procs) {
+    $cmd = [string]$p.CommandLine
+    $exe = [string]$p.ExecutablePath
+    $inHome = ($cmd.IndexOf($homeDir, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($exe.IndexOf($homeDir, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+    if (-not $inHome) { continue }
+    $isTarget = ($p.Name -ieq 'evolvmem-tray.exe') -or ($cmd -match '(?i)(?:^|\s)(?:run-daemon|daemon)(?:\s|$)')
+    if (-not $isTarget) { continue }
+    try {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+        $count++
+    } catch {}
+}
+Write-Output $count
+`, strings.ReplaceAll(homeClean, "'", "''"), os.Getpid(), os.Getppid())
+	out, err := runHiddenPowerShellOutput(ps)
+	if err != nil {
+		return 0, err
+	}
+	lines := strings.Fields(out)
+	if len(lines) == 0 {
+		return 0, nil
+	}
+	n, perr := strconv.Atoi(lines[len(lines)-1])
+	if perr != nil {
+		return 0, nil
+	}
+	return n, nil
 }
 
 // InstallAutostart registers HKCU Run startup + per-user Scheduled Task Watchdog and disables old PS1 task.

@@ -214,3 +214,106 @@ func ClientHooksHealth(codexRoot, agyConfigRoot, bootExe string) string {
 	}
 	return "ok"
 }
+
+// RemoveCodexHooks strips EvolvMem hooks from ~/.codex/hooks.json and the managed block from ~/.codex/AGENTS.md while preserving user content.
+func RemoveCodexHooks(codexRoot string) (bool, error) {
+	if strings.TrimSpace(codexRoot) == "" {
+		return false, nil
+	}
+	info, err := os.Stat(codexRoot)
+	if err != nil || !info.IsDir() {
+		return false, nil
+	}
+	changed := false
+
+	hooksPath := filepath.Join(codexRoot, "hooks.json")
+	if raw, rerr := os.ReadFile(hooksPath); rerr == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		var doc map[string]any
+		if json.Unmarshal(raw, &doc) == nil && doc != nil {
+			if hooksMap, ok := doc["hooks"].(map[string]any); ok && hooksMap != nil {
+				newHooksMap := map[string]any{}
+				hooksModified := false
+				for eventName, rawList := range hooksMap {
+					existingList, ok := rawList.([]any)
+					if !ok {
+						newHooksMap[eventName] = rawList
+						continue
+					}
+					var keptEntries []any
+					for _, item := range existingList {
+						m, ok := item.(map[string]any)
+						if !ok {
+							keptEntries = append(keptEntries, item)
+							continue
+						}
+						inner, ok := m["hooks"].([]any)
+						if !ok {
+							keptEntries = append(keptEntries, item)
+							continue
+						}
+						var keptInner []any
+						for _, hi := range inner {
+							hm, ok := hi.(map[string]any)
+							if !ok {
+								keptInner = append(keptInner, hi)
+								continue
+							}
+							cmdStr, _ := hm["command"].(string)
+							if isEvolvMemHookCmd(cmdStr) {
+								hooksModified = true
+							} else {
+								keptInner = append(keptInner, hm)
+							}
+						}
+						if len(keptInner) > 0 {
+							copyM := map[string]any{}
+							for mk, mv := range m {
+								copyM[mk] = mv
+							}
+							copyM["hooks"] = keptInner
+							keptEntries = append(keptEntries, copyM)
+						}
+					}
+					if len(keptEntries) > 0 {
+						newHooksMap[eventName] = keptEntries
+					}
+				}
+				if hooksModified {
+					doc["hooks"] = newHooksMap
+					if werr := config.WriteJSONAtomic(hooksPath, doc); werr != nil {
+						return changed, werr
+					}
+					changed = true
+				}
+			}
+		}
+	}
+
+	agentsPath := filepath.Join(codexRoot, "AGENTS.md")
+	if raw, rerr := os.ReadFile(agentsPath); rerr == nil {
+		text := string(raw)
+		if idx := strings.Index(text, AgentsBlockMarker); idx >= 0 {
+			if endRel := strings.Index(text[idx:], AgentsBlockEnd); endRel >= 0 {
+				before := strings.TrimRight(text[:idx], " \t\r\n")
+				after := strings.TrimLeft(text[idx+endRel+len(AgentsBlockEnd):], " \t\r\n")
+				var rebuilt string
+				switch {
+				case before != "" && after != "":
+					rebuilt = before + "\n\n" + after + "\n"
+				case before != "":
+					rebuilt = before + "\n"
+				case after != "":
+					rebuilt = strings.TrimRight(after, "\r\n") + "\n"
+				default:
+					rebuilt = ""
+				}
+				if err := os.WriteFile(agentsPath, []byte(rebuilt), 0o644); err != nil {
+					return changed, err
+				}
+				changed = true
+			}
+		}
+	}
+
+	return changed, nil
+}

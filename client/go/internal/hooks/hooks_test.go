@@ -85,3 +85,37 @@ func TestClientHooksHealthAndCodexNoAutoMkdir(t *testing.T) {
 		t.Fatalf("expected agy:invalid_plugin, got %s", st)
 	}
 }
+
+func TestRemoveCodexHooksPreservesUserContent(t *testing.T) {
+	codexDir := t.TempDir()
+	customHooks := `{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "powershell.exe evolvmem-codex.ps1 -Action session-start"}]},
+      {"hooks": [{"type": "command", "command": "echo user-custom-hook"}]}
+    ]
+  }
+}`
+	_ = os.WriteFile(filepath.Join(codexDir, "hooks.json"), []byte(customHooks), 0o600)
+	_ = os.WriteFile(filepath.Join(codexDir, "AGENTS.md"), []byte("# My Custom Rules\nAlways write tests.\n"), 0o644)
+
+	if _, err := RepairCodexConfig(codexDir, `C:\EvolvMem\evolvmem-bootstrap.exe`); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := RemoveCodexHooks(codexDir)
+	if err != nil || !removed {
+		t.Fatalf("expected RemoveCodexHooks changed=true, got removed=%v err=%v", removed, err)
+	}
+
+	rawHooks, _ := os.ReadFile(filepath.Join(codexDir, "hooks.json"))
+	sHooks := string(rawHooks)
+	if !strings.Contains(sHooks, "user-custom-hook") || strings.Contains(sHooks, "evolvmem-bootstrap") || strings.Contains(sHooks, "evolvmem-codex.ps1") {
+		t.Fatalf("unexpected cleaned hooks.json: %s", sHooks)
+	}
+	rawAgents, _ := os.ReadFile(filepath.Join(codexDir, "AGENTS.md"))
+	sAgents := string(rawAgents)
+	if !strings.Contains(sAgents, "Always write tests.") || strings.Contains(sAgents, AgentsBlockMarker) || strings.Contains(sAgents, "experience_feedback_report") {
+		t.Fatalf("unexpected cleaned AGENTS.md: %s", sAgents)
+	}
+}

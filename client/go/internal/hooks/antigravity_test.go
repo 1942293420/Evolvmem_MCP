@@ -307,3 +307,22 @@ func TestEnsureAntigravityPluginVersionAndForce(t *testing.T) {
 		t.Fatalf("expected plugin version 2.0.11-test, got %v", doc["version"])
 	}
 }
+
+func TestRemoveAntigravityPlugin(t *testing.T) {
+	base := t.TempDir()
+	agyRoot := filepath.Join(base, ".gemini", "config")
+	removed, err := RemoveAntigravityPlugin(agyRoot)
+	if err != nil || removed {
+		t.Fatalf("expected no-op remove when absent, removed=%v err=%v", removed, err)
+	}
+	if _, err := EnsureAntigravityPlugin(agyRoot, `C:\EvolvMem\evolvmem-bootstrap.exe`, "2.0.14-test", true); err != nil {
+		t.Fatal(err)
+	}
+	removed, err = RemoveAntigravityPlugin(agyRoot)
+	if err != nil || !removed {
+		t.Fatalf("expected plugin removed, removed=%v err=%v", removed, err)
+	}
+	if _, serr := os.Stat(filepath.Join(agyRoot, "plugins", "evolvmem")); !os.IsNotExist(serr) {
+		t.Fatalf("expected evolvmem plugin directory deleted")
+	}
+}

@@ -62,6 +62,20 @@ func LoadToken(clientHome, expectedUser, envVarName string) (string, error) {
 	return "", fmt.Errorf("missing_credential")
 }
 
+func DeleteToken(clientHome, expectedUser string) error {
+	acct := expectedUser
+	if acct == "" {
+		acct = "default"
+	}
+	_ = exec.Command("security", "delete-generic-password", "-a", acct, "-s", "EvolvMem.Token").Run()
+	if clientHome != "" {
+		if err := os.Remove(filepath.Join(clientHome, "token.secret")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func DiskFreeBytes(path string) (int64, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
@@ -119,3 +133,17 @@ func HideChildWindow(_ *exec.Cmd) {}
 func DetachConsoleForDaemon() {}
 
 func EnsureAutostartSilent(_, _ string) error { return nil }
+
+func UninstallAutostart(_clientHome string) error {
+	home, _ := os.UserHomeDir()
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", "com.evolvmem.agent.plist")
+	_ = exec.Command("launchctl", "unload", plistPath).Run()
+	if err := os.Remove(plistPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func StopClientProcesses(_clientHome string) (int, error) {
+	return 0, nil
+}
