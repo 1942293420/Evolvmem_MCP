@@ -95,6 +95,9 @@ def test_build_setup_exe_from_signed_release(tmp_path: Path, monkeypatch: pytest
 
     key_dir = tmp_path / "keys"
     key_meta = cmd_keygen(key_dir)
+    import evolvmem.client_release as cr
+    monkeypatch.setattr(cr, "TRUSTED_RELEASE_PUBLIC_KEYS", {key_meta["key_id"]: key_meta["public_key_b64"]})
+
     signed_dir = tmp_path / "signed"
     cmd_sign(
         source_dir=src,
@@ -105,9 +108,6 @@ def test_build_setup_exe_from_signed_release(tmp_path: Path, monkeypatch: pytest
     )
     rel_base = tmp_path / "releases"
     cmd_publish(signed_dir=signed_dir, channel="stable", local_base=rel_base, agent_migration=True)
-
-    import evolvmem.client_release as cr
-    monkeypatch.setattr(cr, "TRUSTED_RELEASE_PUBLIC_KEYS", {key_meta["key_id"]: key_meta["public_key_b64"]})
 
     exe_bytes = ade.build_setup_exe(env={"EVOLVMEM_CLIENT_RELEASES_DIR": str(rel_base)})
     assert exe_bytes == agent_payload
