@@ -49,7 +49,7 @@ func main() {
 		if runtime.GOOS == "windows" {
 			os.Exit(runEnrollCLI(config.ClientHome(), nil, true))
 		}
-		fmt.Fprintln(os.Stderr, "usage: evolvmem-agent <daemon|hook|agy-hook|mcp-proxy|status|self-test|sync-now|discover-history|pause|resume|enroll|install|uninstall|migrate-from-ps1|version>")
+		fmt.Fprintln(os.Stderr, "usage: evolvmem-agent <daemon|hook|agy-hook|mcp-proxy|setup-agent|status|self-test|sync-now|discover-history|pause|resume|enroll|install|uninstall|migrate-from-ps1|version>")
 		os.Exit(2)
 	}
 	clientHome := config.ClientHome()
@@ -87,6 +87,8 @@ func main() {
 	case "resume":
 		_ = os.Remove(collector.PauseFlagPath(clientHome))
 		fmt.Println(`{"ok":true,"paused":false}`)
+	case "setup-agent":
+		os.Exit(runSetupAgentCLI(clientHome, os.Args[2:]))
 	case "status":
 		printStatus(clientHome)
 	case "self-test":
@@ -111,6 +113,41 @@ func main() {
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
 		os.Exit(2)
 	}
+}
+
+func runSetupAgentCLI(clientHome string, argv []string) int {
+	target := "all"
+	if len(argv) > 0 && strings.TrimSpace(argv[0]) != "" {
+		target = strings.ToLower(strings.TrimSpace(argv[0]))
+	}
+	cfg, err := config.LoadConfig(clientHome)
+	if err != nil {
+		cfg = &config.Config{}
+		cfg.ApplyDefaults()
+	}
+	bootExe := filepath.Join(clientHome, updater.BootstrapBinaryName())
+	if target == "all" {
+		results := hooks.SetupAllDetectedAgents(cfg, bootExe, Version)
+		allOK := true
+		for _, r := range results {
+			if !r.OK {
+				allOK = false
+			}
+		}
+		raw, _ := json.MarshalIndent(map[string]any{"ok": allOK, "results": results}, "", "  ")
+		fmt.Println(string(raw))
+		if !allOK {
+			return 1
+		}
+		return 0
+	}
+	res := hooks.SetupAgent(target, cfg, bootExe, Version)
+	raw, _ := json.MarshalIndent(res, "", "  ")
+	fmt.Println(string(raw))
+	if !res.OK {
+		return 1
+	}
+	return 0
 }
 
 func printStatus(clientHome string) {
@@ -405,6 +442,10 @@ func runInstallCLI(clientHome string, argv []string) int {
 			fmt.Fprintf(os.Stderr, "install autostart failed: %v\n", err)
 			return 1
 		}
+		if runtime.GOOS == "windows" {
+			trayExe := filepath.Join(clientHome, updater.TrayBinaryName())
+			_ = platform.EnsureTrayShortcuts(trayExe)
+		}
 	}
 
 	daemonState := "skipped"
@@ -494,6 +535,7 @@ func runUninstallCLI(clientHome string, argv []string) int {
 		} else {
 			autostartRemoved = true
 		}
+		_ = platform.RemoveTrayShortcuts()
 	}
 
 	agyRemoved, agyErr := hooks.RemoveAntigravityPlugin(cfg.ResolveAntigravityConfigRoot())

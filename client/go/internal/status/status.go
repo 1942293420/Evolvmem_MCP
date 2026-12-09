@@ -32,6 +32,7 @@ type ServerProbe struct {
 type AgentMCPStatus struct {
 	Name          string
 	AgentKey      string
+	Installed     bool
 	Configured    bool
 	MCPMode       string // "mcp-proxy" | "http-direct" | "not_configured"
 	HooksStatus   string // "ok" | "missing" | "invalid" | "n/a"
@@ -112,35 +113,102 @@ func findProxy(proxies []platform.MCPProxyProcess, agent string) (platform.MCPPr
 	return platform.MCPProxyProcess{}, false
 }
 
-func detectJSONMCP(path string) (configured bool, mode string) {
+func detectJSONMCPDetailed(path, expectedUser string) (configured bool, mode string, staleUser bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return false, "not_configured"
+		return false, "not_configured", false
 	}
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) != nil || doc == nil {
-		return false, "not_configured"
+		return false, "not_configured", false
 	}
 	servers, ok := doc["mcpServers"].(map[string]any)
 	if !ok {
-		return false, "not_configured"
+		return false, "not_configured", false
 	}
 	ev, ok := servers["evolvmem"].(map[string]any)
 	if !ok {
-		return false, "not_configured"
+		return false, "not_configured", false
 	}
 	rawEv, _ := json.Marshal(ev)
 	low := strings.ToLower(string(rawEv))
 	if strings.Contains(low, "mcp-proxy") {
-		return true, "mcp-proxy"
+		return true, "mcp-proxy", false
 	}
 	if u, _ := ev["url"].(string); strings.TrimSpace(u) != "" {
-		return true, "http-direct"
+		return true, "http-direct", hasStaleExpectedUserHeader(ev, expectedUser)
 	}
 	if u, _ := ev["serverUrl"].(string); strings.TrimSpace(u) != "" {
-		return true, "http-direct"
+		return true, "http-direct", hasStaleExpectedUserHeader(ev, expectedUser)
 	}
-	return true, "mcp-proxy"
+	return true, "mcp-proxy", false
+}
+
+func hasStaleExpectedUserHeader(ev map[string]any, expectedUser string) bool {
+	want := strings.TrimSpace(expectedUser)
+	if want == "" {
+		return false
+	}
+	hdrs, ok := ev["headers"].(map[string]any)
+	if !ok || hdrs == nil {
+		return false
+	}
+	for k, v := range hdrs {
+		if strings.EqualFold(strings.TrimSpace(k), "X-EvolvMem-Expected-User") {
+			got := strings.TrimSpace(fmt.Sprintf("%v", v))
+			if got != "" && !strings.EqualFold(got, want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func detectJSONMCP(path string) (configured bool, mode string) {
+	cfg, mode, _ := detectJSONMCPDetailed(path, "")
+	return cfg, mode
+}
+
+func detectDSHMCP(dshRoot string) (configured bool, mode string, profiles []string, legacyHTTP bool) {
+	profNames := hooks.DiscoverDSHProfiles(dshRoot)
+	hasProxy := false
+	hasHTTP := false
+	for _, name := range profNames {
+		raw, err := os.ReadFile(filepath.Join(dshRoot, "profiles", name, "cordis.patch.yml"))
+		if err != nil {
+			continue
+		}
+		txt := string(raw)
+		low := strings.ToLower(txt)
+		if !strings.Contains(low, "id: mcp-evolvmem") && !strings.Contains(low, "servername: evolvmem") {
+			continue
+		}
+		profiles = append(profiles, name)
+		if strings.Contains(low, "mcp-proxy") {
+			hasProxy = true
+		} else if strings.Contains(low, "streamable-http") || strings.Contains(low, "http://") || strings.Contains(low, "https://") {
+			hasHTTP = true
+		} else {
+			hasProxy = true
+		}
+	}
+	if len(profiles) > 0 {
+		if hasProxy && !hasHTTP {
+			return true, "mcp-proxy", profiles, false
+		}
+		if hasProxy && hasHTTP {
+			return true, "mcp-proxy", profiles, true
+		}
+		return true, "http-direct", profiles, true
+	}
+	// Fallback to legacy json configs if present
+	if ok, m := detectJSONMCP(filepath.Join(dshRoot, "mcp.json")); ok {
+		return true, m, nil, m == "http-direct"
+	}
+	if ok, m := detectJSONMCP(filepath.Join(dshRoot, "config.json")); ok {
+		return true, m, nil, m == "http-direct"
+	}
+	return false, "not_configured", nil, false
 }
 
 func detectCodexTOMLMCP(path string) (configured bool, mode string) {
@@ -287,6 +355,7 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 	agy := AgentMCPStatus{
 		Name:          "Antigravity",
 		AgentKey:      "antigravity",
+		Installed:     isDir(agyRoot) || isDir(agyCfgRoot),
 		Configured:    agyCfg,
 		MCPMode:       agyMode,
 		HooksStatus:   agyHooks,
@@ -328,6 +397,7 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 	codex := AgentMCPStatus{
 		Name:          "Codex",
 		AgentKey:      "codex",
+		Installed:     isDir(codexRoot),
 		Configured:    codexCfg,
 		MCPMode:       codexMode,
 		HooksStatus:   codexHooks,
@@ -363,9 +433,11 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 		claudeCfg, claudeMode = detectJSONMCP(filepath.Join(homeDir, ".claude", "settings.json"))
 	}
 	claudeProxy, claudeProxyUp := findProxy(proxies, "claude")
+	claudeInstalled := isDir(filepath.Join(homeDir, ".claude"))
 	claude := AgentMCPStatus{
 		Name:         "Claude Code",
 		AgentKey:     "claude",
+		Installed:    claudeInstalled,
 		Configured:   claudeCfg,
 		MCPMode:      claudeMode,
 		HooksStatus:  "n/a",
@@ -382,26 +454,25 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 		claude.Summary = "已接入 · HTTP 直连 MCP"
 	case claudeCfg:
 		claude.State = "configured"
-		claude.Summary = "已配置 · 待启动加载"
-	case isDir(filepath.Join(homeDir, ".claude")):
+		claude.Summary = "已写入 mcp-proxy · 打开/重启 Claude Code 即连接"
+	case claudeInstalled:
 		claude.State = "absent"
-		claude.Summary = "检测到 .claude · 尚未接入 EvolvMem MCP"
+		claude.Summary = "检测到 .claude · 点击右侧「一键接入」配置 MCP"
 	default:
 		claude.State = "absent"
-		claude.Summary = "未检测到安装"
+		claude.Summary = "未检测到安装（仍可点击右侧预先接入）"
 	}
 
 	// 4. DSH
 	dshRoot := cfg.ResolveDSHRoot()
-	dshCfg, dshMode := detectJSONMCP(filepath.Join(dshRoot, "mcp.json"))
-	if !dshCfg {
-		dshCfg, dshMode = detectJSONMCP(filepath.Join(dshRoot, "config.json"))
-	}
+	dshCfg, dshMode, dshProfiles, dshLegacyHTTP := detectDSHMCP(dshRoot)
 	dshProxy, dshProxyUp := findProxy(proxies, "dsh")
 	dshCap := config.CollectorEnabled(pol, "dsh")
+	dshInstalled := isDir(dshRoot)
 	dsh := AgentMCPStatus{
 		Name:          "DSH",
 		AgentKey:      "dsh",
+		Installed:     dshInstalled,
 		Configured:    dshCfg,
 		MCPMode:       dshMode,
 		HooksStatus:   "n/a",
@@ -410,37 +481,58 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 		ProxyVersion:  dshProxy.Version,
 		CaptureSource: dshCap,
 	}
+	profText := strings.Join(dshProfiles, "/")
 	switch {
 	case dshProxyUp:
 		dsh.State = "connected"
-		dsh.Summary = fmt.Sprintf("已连接 · mcp-proxy 运行中 (PID %d)", dshProxy.PID)
+		verText := dshProxy.Version
+		if verText == "" {
+			verText = snap.Version
+		}
+		dsh.Summary = fmt.Sprintf("已连接 · mcp-proxy 运行中 (PID %d, %s)", dshProxy.PID, verText)
+	case dshCfg && dshMode == "mcp-proxy" && !dshLegacyHTTP:
+		dsh.State = "configured"
+		if profText != "" {
+			dsh.Summary = fmt.Sprintf("已写入 mcp-proxy (%s) · 重启 DSH 即连接", profText)
+		} else {
+			dsh.Summary = "已写入 mcp-proxy · 打开/重启 DSH 即连接"
+		}
+	case dshCfg && dshLegacyHTTP:
+		dsh.State = "warning"
+		if profText != "" {
+			dsh.Summary = fmt.Sprintf("旧版 HTTP 配置 (%s) · 建议点右侧「立即修复」切到安全 mcp-proxy", profText)
+		} else {
+			dsh.Summary = "旧版 HTTP 配置 · 建议点右侧「立即修复」切到安全 mcp-proxy"
+		}
 	case dshCfg:
 		dsh.State = "connected"
-		if dshMode == "mcp-proxy" {
-			dsh.State = "configured"
-			dsh.Summary = "已配置 mcp-proxy · 待启动加载"
-		} else {
-			dsh.Summary = "已接入 · HTTP 直连 MCP"
-		}
-	case isDir(dshRoot):
+		dsh.Summary = "已接入 · HTTP 直连 MCP"
+	case dshInstalled:
 		dsh.State = "absent"
-		if dshCap {
-			dsh.Summary = "会话同步已开启 · 尚未配置 EvolvMem MCP"
-		} else {
-			dsh.Summary = "检测到 .dsh · 未配置 EvolvMem MCP"
-		}
+		dsh.Summary = "检测到 .dsh · 点击右侧「一键接入」配置 MCP"
 	default:
 		dsh.State = "absent"
 		dsh.Summary = "未检测到安装"
 	}
 
-	// 5. Kimi
+	// 5. Kimi Code
 	kimiRoot := cfg.ResolveKimiRoot()
-	kimiCfg, kimiMode := detectJSONMCP(filepath.Join(kimiRoot, "mcp.json"))
+	kimiInstalled := isDir(kimiRoot)
+	kimiCfg, kimiMode, kimiStale := detectJSONMCPDetailed(filepath.Join(kimiRoot, "mcp.json"), cfg.ExpectedUser)
+	if !kimiCfg {
+		altLegacy := filepath.Join(homeDir, ".kimi")
+		if altLegacy != kimiRoot && isDir(altLegacy) {
+			if ok, m, st := detectJSONMCPDetailed(filepath.Join(altLegacy, "mcp.json"), cfg.ExpectedUser); ok {
+				kimiCfg, kimiMode, kimiStale = ok, m, st
+				kimiInstalled = true
+			}
+		}
+	}
 	kimiProxy, kimiProxyUp := findProxy(proxies, "kimi")
 	kimi := AgentMCPStatus{
-		Name:          "Kimi",
+		Name:          "Kimi Code",
 		AgentKey:      "kimi",
+		Installed:     kimiInstalled,
 		Configured:    kimiCfg,
 		MCPMode:       kimiMode,
 		HooksStatus:   "n/a",
@@ -452,16 +544,26 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 	switch {
 	case kimiProxyUp:
 		kimi.State = "connected"
-		kimi.Summary = fmt.Sprintf("已连接 · mcp-proxy 运行中 (PID %d)", kimiProxy.PID)
-	case kimiCfg:
+		verText := kimiProxy.Version
+		if verText == "" {
+			verText = snap.Version
+		}
+		kimi.Summary = fmt.Sprintf("已连接 · mcp-proxy 运行中 (PID %d, %s)", kimiProxy.PID, verText)
+	case kimiCfg && kimiStale:
+		kimi.State = "warning"
+		kimi.Summary = "旧版 HTTP 配置账号头不匹配 · 请点右侧「立即修复」升级"
+	case kimiCfg && kimiMode == "mcp-proxy":
 		kimi.State = "configured"
-		kimi.Summary = "已配置 MCP · 待启动加载"
-	case isDir(kimiRoot):
+		kimi.Summary = "已写入 mcp-proxy · 打开/重启 Kimi Code 即连接"
+	case kimiCfg:
+		kimi.State = "connected"
+		kimi.Summary = "已接入 · HTTP 直连 MCP（可点右侧升级 mcp-proxy）"
+	case kimiInstalled:
 		kimi.State = "absent"
-		kimi.Summary = "检测到 .kimi · 尚未配置 EvolvMem MCP"
+		kimi.Summary = fmt.Sprintf("检测到 %s · 点击右侧「一键接入」配置 MCP", filepath.Base(kimiRoot))
 	default:
 		kimi.State = "absent"
-		kimi.Summary = "未检测到安装"
+		kimi.Summary = "未检测到安装（仍可点击右侧预先接入）"
 	}
 
 	snap.Agents = []AgentMCPStatus{agy, codex, claude, dsh, kimi}

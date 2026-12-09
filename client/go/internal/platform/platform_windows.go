@@ -494,6 +494,51 @@ func EnableUTF8Console() {
 	_, _, _ = procSetConsoleCP.Call(65001)
 }
 
+// EnsureTrayShortcuts creates Desktop and Start Menu shortcuts for the EvolvMem tray GUI window.
+func EnsureTrayShortcuts(trayExe string) error {
+	exe := filepath.Clean(strings.TrimSpace(trayExe))
+	if exe == "" {
+		return nil
+	}
+	if _, err := os.Stat(exe); err != nil {
+		return err
+	}
+	escExe := strings.ReplaceAll(exe, "'", "''")
+	escDir := strings.ReplaceAll(filepath.Dir(exe), "'", "''")
+	ps := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$wsh = New-Object -ComObject WScript.Shell
+$targets = @(
+    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'EvolvMem 客户端.lnk'),
+    (Join-Path ([Environment]::GetFolderPath('Programs')) 'EvolvMem 客户端.lnk')
+)
+foreach ($p in $targets) {
+    $sc = $wsh.CreateShortcut($p)
+    $sc.TargetPath = '%s'
+    $sc.Arguments = '--show'
+    $sc.WorkingDirectory = '%s'
+    $sc.Description = 'EvolvMem 客户端 · 连接与 Agent MCP 状态'
+    $sc.Save()
+}
+`, escExe, escDir)
+	return runHiddenPowerShell(ps)
+}
+
+// RemoveTrayShortcuts removes the Desktop and Start Menu shortcuts created for evolvmem-tray.exe.
+func RemoveTrayShortcuts() error {
+	ps := `$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$targets = @(
+    (Join-Path ([Environment]::GetFolderPath('Desktop')) 'EvolvMem 客户端.lnk'),
+    (Join-Path ([Environment]::GetFolderPath('Programs')) 'EvolvMem 客户端.lnk')
+)
+foreach ($p in $targets) {
+    if (Test-Path $p) { Remove-Item -Force -ErrorAction SilentlyContinue $p }
+}
+`
+	return runHiddenPowerShell(ps)
+}
+
 func WriteDiagnosticsHint(clientHome string, extra map[string]any) {
 	raw, _ := json.Marshal(extra)
 	_ = os.WriteFile(filepath.Join(clientHome, "platform-hint.json"), raw, 0o600)

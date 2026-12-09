@@ -30,26 +30,28 @@ const (
 	wmSetFont     = 0x0030
 	wmDashUpdated = 0x8000 + 3
 
-	wsOverlapped  = 0x00000000
-	wsCaption     = 0x00C00000
-	wsSysMenu     = 0x00080000
-	wsMinimizeBox = 0x00020000
-	wsVisible     = 0x10000000
-	wsChild       = 0x40000000
-	wsTabStop     = 0x00010000
-	bsPushButton  = 0x00000000
-	bsDefButton   = 0x00000001
+	wsOverlapped   = 0x00000000
+	wsCaption      = 0x00C00000
+	wsSysMenu      = 0x00080000
+	wsMinimizeBox  = 0x00020000
+	wsClipChildren = 0x02000000
+	wsVisible      = 0x10000000
+	wsChild        = 0x40000000
+	wsTabStop      = 0x00010000
+	bsPushButton   = 0x00000000
+	bsDefButton    = 0x00000001
 
 	swHide    = 0
 	swShow    = 5
 	swRestore = 9
 
 	idBtnRefresh     = 2001
-	idBtnSyncNow     = 2002
-	idBtnTogglePause = 2003
-	idBtnRepairAgy   = 2004
+	idBtnSetupAll    = 2002
+	idBtnSyncNow     = 2003
+	idBtnTogglePause = 2004
 	idBtnOpenConsole = 2005
 	idBtnHidePanel   = 2006
+	idBtnAgentBase   = 2100 // 2100..2104 for the 5 agent rows
 
 	dtLeft        = 0x00000000
 	dtCenter      = 0x00000001
@@ -110,9 +112,11 @@ type paintStruct struct {
 }
 
 var (
-	panelHwnd    uintptr
-	panelDPI     float64 = 1.0
-	btnPauseHwnd uintptr
+	panelHwnd      uintptr
+	panelDPI       float64 = 1.0
+	btnPauseHwnd   uintptr
+	agentBtnHwnds  [5]uintptr
+	agentOrderKeys = [5]string{"antigravity", "codex", "claude", "dsh", "kimi"}
 
 	fontTitle   uintptr
 	fontSection uintptr
@@ -227,8 +231,8 @@ func createPanelWindow() uintptr {
 	}
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	winW := px(768)
-	winH := px(672)
+	winW := px(820)
+	winH := px(696)
 	scrW, _, _ := procGetSystemMetrics.Call(0)
 	scrH, _, _ := procGetSystemMetrics.Call(1)
 	if int32(scrW) > 0 && winW > int32(scrW)-px(32) {
@@ -246,7 +250,7 @@ func createPanelWindow() uintptr {
 		posY = 40
 	}
 
-	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox)
+	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren)
 	hwnd, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(clsPtr)),
@@ -258,6 +262,19 @@ func createPanelWindow() uintptr {
 	return hwnd
 }
 
+func panelLayoutMetrics() (pad, hdrH, c1Top, c1Bot, c2Top, rowStartY, rowH, rowBtnW, rowBtnH int32) {
+	pad = px(18)
+	hdrH = px(62)
+	c1Top = hdrH + px(12)
+	c1Bot = c1Top + px(152)
+	c2Top = c1Bot + px(12)
+	rowStartY = c2Top + px(42)
+	rowH = px(50)
+	rowBtnW = px(78)
+	rowBtnH = px(28)
+	return
+}
+
 func createPanelButtons(hwnd uintptr) {
 	var rc rect
 	_, _, _ = procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
@@ -267,17 +284,17 @@ func createPanelButtons(hwnd uintptr) {
 		def   bool
 	}{
 		{idBtnRefresh, "刷新探测", true},
+		{idBtnSetupAll, "一键接入全部", false},
 		{idBtnSyncNow, "立即同步", false},
 		{idBtnTogglePause, "暂停同步", false},
-		{idBtnRepairAgy, "修复 Antigravity", false},
 		{idBtnOpenConsole, "打开 Web 控制台", false},
 		{idBtnHidePanel, "隐藏到托盘", false},
 	}
 
-	marginX := px(18)
+	pad, _, _, _, _, rowStartY, rowH, rowBtnW, rowBtnH := panelLayoutMetrics()
 	gap := px(8)
 	n := int32(len(btnSpecs))
-	availW := rc.Right - marginX*2 - gap*(n-1)
+	availW := rc.Right - pad*2 - gap*(n-1)
 	btnW := availW / n
 	btnH := px(32)
 	btnY := rc.Bottom - px(46)
@@ -285,7 +302,7 @@ func createPanelButtons(hwnd uintptr) {
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	btnCls, _ := syscall.UTF16PtrFromString("BUTTON")
 	for i, spec := range btnSpecs {
-		x := marginX + int32(i)*(btnW+gap)
+		x := pad + int32(i)*(btnW+gap)
 		st := uintptr(wsChild | wsVisible | wsTabStop | bsPushButton)
 		if spec.def {
 			st = uintptr(wsChild | wsVisible | wsTabStop | bsDefButton)
@@ -304,6 +321,25 @@ func createPanelButtons(hwnd uintptr) {
 			if spec.id == idBtnTogglePause {
 				btnPauseHwnd = bh
 			}
+		}
+	}
+
+	// Per-Agent action buttons inside Card 2
+	rowBtnX := rc.Right - pad - px(14) - rowBtnW
+	for i := 0; i < len(agentBtnHwnds); i++ {
+		ry := rowStartY + int32(i)*rowH + px(10)
+		txt, _ := syscall.UTF16PtrFromString("一键接入")
+		bh, _, _ := procCreateWindowExW.Call(
+			0,
+			uintptr(unsafe.Pointer(btnCls)),
+			uintptr(unsafe.Pointer(txt)),
+			uintptr(wsChild|wsVisible|wsTabStop|bsPushButton),
+			uintptr(rowBtnX), uintptr(ry), uintptr(rowBtnW), uintptr(rowBtnH),
+			hwnd, uintptr(idBtnAgentBase+i), hInst, 0,
+		)
+		if bh != 0 {
+			_, _, _ = procSendMessageW.Call(bh, wmSetFont, fontSmall, 1)
+			agentBtnHwnds[i] = bh
 		}
 	}
 }
@@ -360,6 +396,20 @@ func refreshLocalSnapshot(triggerProbe bool) {
 		p, _ := syscall.UTF16PtrFromString(lbl)
 		_, _, _ = procSetWindowTextW.Call(btnPauseHwnd, uintptr(unsafe.Pointer(p)))
 	}
+	for i, ag := range snap.Agents {
+		if i >= len(agentBtnHwnds) || agentBtnHwnds[i] == 0 {
+			continue
+		}
+		lbl := "一键接入"
+		switch ag.State {
+		case "warning":
+			lbl = "立即修复"
+		case "connected", "configured":
+			lbl = "更新配置"
+		}
+		p, _ := syscall.UTF16PtrFromString(lbl)
+		_, _, _ = procSetWindowTextW.Call(agentBtnHwnds[i], uintptr(unsafe.Pointer(p)))
+	}
 	if panelHwnd != 0 {
 		_, _, _ = procInvalidateRect.Call(panelHwnd, 0, 0)
 	}
@@ -369,6 +419,10 @@ func refreshLocalSnapshot(triggerProbe bool) {
 }
 
 func triggerAsyncProbe() {
+	triggerAsyncProbeWithKeep(false)
+}
+
+func triggerAsyncProbeWithKeep(keepFeedback bool) {
 	dashMu.Lock()
 	if dashProbeActive {
 		dashMu.Unlock()
@@ -395,7 +449,9 @@ func triggerAsyncProbe() {
 		dashProbe = probe
 		dashSnap = snap
 		dashProbeActive = false
-		dashFeedback = fmt.Sprintf("最近刷新: %s", time.Now().Format("15:04:05"))
+		if !keepFeedback || strings.TrimSpace(dashFeedback) == "" {
+			dashFeedback = fmt.Sprintf("最近刷新: %s", time.Now().Format("15:04:05"))
+		}
 		dashMu.Unlock()
 
 		if panelHwnd != 0 {
@@ -404,9 +460,10 @@ func triggerAsyncProbe() {
 	}()
 }
 
-func repairAntigravityAsync() {
+func setupAgentAsync(agentKey string) {
 	dashMu.Lock()
-	dashFeedback = "正在检查并修复 Antigravity MCP 与插件配置..."
+	dashFeedback = fmt.Sprintf("正在为 %s 写入安全 mcp-proxy 与插件配置...", agentKey)
+	ver := dashSnap.Version
 	dashMu.Unlock()
 	if panelHwnd != 0 {
 		_, _, _ = procInvalidateRect.Call(panelHwnd, 0, 0)
@@ -415,25 +472,65 @@ func repairAntigravityAsync() {
 		cfg, err := config.LoadConfig(clientHome)
 		msg := ""
 		if err != nil {
-			// Not configured yet: launch interactive enroll window.
 			bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
 			_ = exec.Command(bootExe, "enroll").Start()
 			msg = "本机尚未接入，已打开设备码授权向导"
 		} else {
 			bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
-			changed, rerr := hooks.EnsureAntigravityPlugin(cfg.ResolveAntigravityConfigRoot(), bootExe, dashSnap.Version, true)
-			if rerr != nil {
-				msg = "修复 Antigravity 插件失败: " + rerr.Error()
-			} else if changed {
-				msg = "已重新写入 Antigravity MCP 与插件（请重启 Antigravity 生效）"
+			res := hooks.SetupAgent(agentKey, cfg, bootExe, ver)
+			msg = res.Message
+		}
+		dashMu.Lock()
+		dashFeedback = msg
+		dashMu.Unlock()
+		if panelHwnd != 0 {
+			_, _, _ = procPostMessageW.Call(panelHwnd, wmDashUpdated, 0, 0)
+		}
+		triggerAsyncProbeWithKeep(true)
+	}()
+}
+
+func setupAllAgentsAsync() {
+	dashMu.Lock()
+	dashFeedback = "正在扫描本机已安装的 Agent 并一键写入 EvolvMem MCP 配置..."
+	ver := dashSnap.Version
+	dashMu.Unlock()
+	if panelHwnd != 0 {
+		_, _, _ = procInvalidateRect.Call(panelHwnd, 0, 0)
+	}
+	go func() {
+		cfg, err := config.LoadConfig(clientHome)
+		msg := ""
+		if err != nil {
+			bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
+			_ = exec.Command(bootExe, "enroll").Start()
+			msg = "本机尚未接入，已打开设备码授权向导"
+		} else {
+			bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
+			results := hooks.SetupAllDetectedAgents(cfg, bootExe, ver)
+			var okNames, failNames []string
+			for _, r := range results {
+				if r.OK {
+					okNames = append(okNames, r.Agent)
+				} else {
+					failNames = append(failNames, r.Agent)
+				}
+			}
+			if len(results) == 0 {
+				msg = "未检测到已安装的 Agent 目录（可点某一行右侧按钮单独预配置）"
+			} else if len(failNames) == 0 {
+				msg = fmt.Sprintf("已完成全部接入/更新（%s），重启对应工具生效", strings.Join(okNames, ", "))
 			} else {
-				msg = "Antigravity MCP、Hooks 与规则已是最新配置（若显示待加载，请重启 Antigravity）"
+				msg = fmt.Sprintf("成功: %s；失败: %s", strings.Join(okNames, ", "), strings.Join(failNames, ", "))
 			}
 		}
 		dashMu.Lock()
 		dashFeedback = msg
 		dashMu.Unlock()
-		triggerAsyncProbe()
+		if panelHwnd != 0 {
+			_, _, _ = procPostMessageW.Call(panelHwnd, wmDashUpdated, 0, 0)
+		}
+		triggerAsyncProbeWithKeep(true)
 	}()
 }
 
@@ -473,9 +570,8 @@ func paintPanel(hwnd uintptr) {
 
 	fillRectColor(memDC, 0, 0, w, h, rgb(244, 246, 250))
 
-	pad := px(18)
+	pad, hdrH, c1Top, c1Bot, c2Top, rowStartY, rowH, rowBtnW, _ := panelLayoutMetrics()
 	// Header Card
-	hdrH := px(62)
 	fillRectColor(memDC, 0, 0, w, hdrH, rgb(255, 255, 255))
 	fillRectColor(memDC, 0, hdrH, w, hdrH+px(1), rgb(226, 232, 240))
 
@@ -489,8 +585,6 @@ func paintPanel(hwnd uintptr) {
 	drawText(memDC, fontBold, pillFg, w-px(112), px(16), w-pad-px(8), px(46), pillText, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 
 	// Card 1: Server & Daemon Status
-	c1Top := hdrH + px(12)
-	c1Bot := c1Top + px(154)
 	drawRoundedCard(memDC, pad, c1Top, w-pad, c1Bot, px(10), rgb(255, 255, 255), rgb(220, 227, 238))
 	drawText(memDC, fontSection, rgb(15, 23, 42), pad+px(14), c1Top+px(10), w-pad-px(14), c1Top+px(32), "服务器与守护进程连接状态", dtLeft|dtSingleLine|dtVCenter)
 
@@ -531,35 +625,35 @@ func paintPanel(hwnd uintptr) {
 	}
 
 	// Card 2: Agent MCP & Hooks Status
-	c2Top := c1Bot + px(12)
 	c2Bot := h - px(82)
 	drawRoundedCard(memDC, pad, c2Top, w-pad, c2Bot, px(10), rgb(255, 255, 255), rgb(220, 227, 238))
-	drawText(memDC, fontSection, rgb(15, 23, 42), pad+px(14), c2Top+px(10), w-pad-px(14), c2Top+px(32), "各 Agent MCP 与 Hooks 连接状态", dtLeft|dtSingleLine|dtVCenter)
+	drawText(memDC, fontSection, rgb(15, 23, 42), pad+px(14), c2Top+px(10), w-pad-px(14), c2Top+px(32), "各 Agent MCP 与 Hooks 连接状态（点击右侧按钮一键接入/修复）", dtLeft|dtSingleLine|dtVCenter)
 
-	rowY := c2Top + px(40)
-	rowH := px(44)
+	rowY := rowStartY
+	pillRight := w - pad - px(14) - rowBtnW - px(8)
+	pillLeft := pillRight - px(78)
 	for i, ag := range snap.Agents {
-		if rowY+rowH > c2Bot-px(6) {
+		if rowY+rowH > c2Bot-px(4) {
 			break
 		}
 		if i > 0 {
 			fillRectColor(memDC, pad+px(14), rowY-px(2), w-pad-px(14), rowY-px(1), rgb(241, 245, 249))
 		}
 		dotCol, badgeBg, badgeFg, badgeTxt := agentPalette(ag.State)
-		drawDot(memDC, pad+px(16), rowY+px(17), px(9), dotCol)
-		drawText(memDC, fontBold, rgb(15, 23, 42), pad+px(32), rowY+px(4), pad+px(156), rowY+px(24), ag.Name, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
+		drawDot(memDC, pad+px(16), rowY+px(19), px(9), dotCol)
+		drawText(memDC, fontBold, rgb(15, 23, 42), pad+px(32), rowY+px(5), pad+px(150), rowY+px(25), ag.Name, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 
 		modeLabel := "未配置"
 		if ag.Configured {
 			modeLabel = ag.MCPMode
 		}
 		metaLine := fmt.Sprintf("MCP: %s · Hooks: %s", modeLabel, ag.HooksStatus)
-		drawText(memDC, fontSmall, rgb(100, 116, 139), pad+px(32), rowY+px(22), pad+px(260), rowY+px(40), metaLine, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
+		drawText(memDC, fontSmall, rgb(100, 116, 139), pad+px(32), rowY+px(25), pad+px(250), rowY+px(43), metaLine, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 
-		drawRoundedCard(memDC, w-pad-px(104), rowY+px(9), w-pad-px(14), rowY+px(33), px(10), badgeBg, badgeBg)
-		drawText(memDC, fontSmall, badgeFg, w-pad-px(104), rowY+px(9), w-pad-px(14), rowY+px(33), badgeTxt, dtCenter|dtSingleLine|dtVCenter)
+		drawRoundedCard(memDC, pillLeft, rowY+px(11), pillRight, rowY+px(37), px(10), badgeBg, badgeBg)
+		drawText(memDC, fontSmall, badgeFg, pillLeft, rowY+px(11), pillRight, rowY+px(37), badgeTxt, dtCenter|dtSingleLine|dtVCenter)
 
-		drawText(memDC, fontBody, rgb(51, 65, 85), pad+px(164), rowY+px(4), w-pad-px(114), rowY+px(26), ag.Summary, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
+		drawText(memDC, fontBody, rgb(51, 65, 85), pad+px(156), rowY+px(5), pillLeft-px(10), rowY+px(27), ag.Summary, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 		rowY += rowH
 	}
 
@@ -688,10 +782,13 @@ func panelWndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 		_, _, _ = procShowWindow.Call(hwnd, swHide)
 		return 0
 	case wmCommand:
-		switch wParam & 0xffff {
-		case idBtnRefresh:
+		cmdID := wParam & 0xffff
+		switch {
+		case cmdID == idBtnRefresh:
 			triggerAsyncProbe()
-		case idBtnSyncNow:
+		case cmdID == idBtnSetupAll:
+			setupAllAgentsAsync()
+		case cmdID == idBtnSyncNow:
 			bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
 			dashMu.Lock()
 			dashFeedback = "正在触发立即同步..."
@@ -703,15 +800,22 @@ func panelWndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 				_ = cmd.Run()
 				triggerAsyncProbe()
 			}()
-		case idBtnTogglePause:
+		case cmdID == idBtnTogglePause:
 			handleMenuCommand(idMenuPause)
 			refreshLocalSnapshot(false)
-		case idBtnRepairAgy:
-			repairAntigravityAsync()
-		case idBtnOpenConsole:
+		case cmdID == idBtnOpenConsole:
 			handleMenuCommand(idMenuConsole)
-		case idBtnHidePanel:
+		case cmdID == idBtnHidePanel:
 			_, _, _ = procShowWindow.Call(hwnd, swHide)
+		case cmdID >= idBtnAgentBase && cmdID < idBtnAgentBase+uintptr(len(agentOrderKeys)):
+			idx := int(cmdID - idBtnAgentBase)
+			key := agentOrderKeys[idx]
+			dashMu.Lock()
+			if idx < len(dashSnap.Agents) && dashSnap.Agents[idx].AgentKey != "" {
+				key = dashSnap.Agents[idx].AgentKey
+			}
+			dashMu.Unlock()
+			setupAgentAsync(key)
 		}
 		return 0
 	}

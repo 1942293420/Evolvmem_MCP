@@ -177,7 +177,15 @@ func (c *Config) ResolveKimiRoot() string {
 		return filepath.Clean(s)
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".kimi")
+	kimiCode := filepath.Join(home, ".kimi-code")
+	if fi, err := os.Stat(kimiCode); err == nil && fi.IsDir() {
+		return kimiCode
+	}
+	legacy := filepath.Join(home, ".kimi")
+	if fi, err := os.Stat(legacy); err == nil && fi.IsDir() {
+		return legacy
+	}
+	return kimiCode
 }
 
 func (c *Config) ResolveAntigravityRoot() string {

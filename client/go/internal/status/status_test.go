@@ -110,4 +110,38 @@ func TestCollectLocalAndProbeServer(t *testing.T) {
 	if !strings.HasSuffix(probe.WebURL, ":9377") {
 		t.Fatalf("expected :9377 web console URL, got %q", probe.WebURL)
 	}
+
+	// Verify DSH cordis.patch.yml and Kimi Code ~/.kimi-code/mcp.json detection + upgrade flow
+	dshRoot := filepath.Join(prof, ".dsh")
+	_ = os.MkdirAll(filepath.Join(dshRoot, "profiles", "desktop"), 0o755)
+	_ = os.WriteFile(filepath.Join(dshRoot, "profiles", "desktop", "cordis.patch.yml"), []byte("- insert:\n    - id: mcp-evolvmem\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: evolvmem\n        transport: streamable-http\n        url: http://192.168.1.135:9378/mcp\n"), 0o600)
+
+	kimiRoot := filepath.Join(prof, ".kimi-code")
+	_ = os.MkdirAll(kimiRoot, 0o755)
+	_ = os.WriteFile(filepath.Join(kimiRoot, "mcp.json"), []byte(`{"mcpServers":{"evolvmem":{"transport":"http","url":"http://192.168.1.135:9378/mcp","headers":{"X-EvolvMem-Expected-User":"legacy-name"}}}}`), 0o600)
+
+	snapWarn := CollectLocal(clientHome, nil)
+	if snapWarn.Agents[3].AgentKey != "dsh" || snapWarn.Agents[3].State != "warning" {
+		t.Fatalf("expected legacy DSH http config to report warning, got %+v", snapWarn.Agents[3])
+	}
+	if snapWarn.Agents[4].AgentKey != "kimi" || snapWarn.Agents[4].State != "warning" {
+		t.Fatalf("expected stale Kimi user header to report warning, got %+v", snapWarn.Agents[4])
+	}
+
+	if res := hooks.SetupAgent("dsh", cfg, bootExe, "2.0.19-test"); !res.OK {
+		t.Fatalf("dsh setup failed: %+v", res)
+	}
+	if res := hooks.SetupAgent("kimi", cfg, bootExe, "2.0.19-test"); !res.OK {
+		t.Fatalf("kimi setup failed: %+v", res)
+	}
+	snapReady := CollectLocal(clientHome, []platform.MCPProxyProcess{
+		{PID: 5151, Agent: "dsh", Version: "2.0.19-test"},
+		{PID: 6161, Agent: "kimi", Version: "2.0.19-test"},
+	})
+	if snapReady.Agents[3].State != "connected" || snapReady.Agents[3].ProxyPID != 5151 {
+		t.Fatalf("expected DSH connected via mcp-proxy, got %+v", snapReady.Agents[3])
+	}
+	if snapReady.Agents[4].State != "connected" || snapReady.Agents[4].ProxyPID != 6161 {
+		t.Fatalf("expected Kimi Code connected via mcp-proxy, got %+v", snapReady.Agents[4])
+	}
 }

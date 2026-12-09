@@ -153,3 +153,7 @@ func StopClientProcesses(_clientHome string) (int, error) {
 func ListMCPProxyProcesses() ([]MCPProxyProcess, error) {
 	return nil, nil
 }
+
+func EnsureTrayShortcuts(_ string) error { return nil }
+
+func RemoveTrayShortcuts() error { return nil }
