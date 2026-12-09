@@ -59,8 +59,10 @@ const (
 )
 
 var (
-	procSetProcessDPIAware      = user32.NewProc("SetProcessDPIAware")
-	procShowWindow              = user32.NewProc("ShowWindow")
+	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
+	procGetModuleHandleW              = kernel32.NewProc("GetModuleHandleW")
+	procShowWindow                    = user32.NewProc("ShowWindow")
 	procIsWindowVisible         = user32.NewProc("IsWindowVisible")
 	procFindWindowW             = user32.NewProc("FindWindowW")
 	procPostMessageW            = user32.NewProc("PostMessageW")
@@ -139,8 +141,19 @@ func px(logical int32) int32 {
 	return int32(v + 0.5)
 }
 
-func measureDPIScale() float64 {
+func initDPIAwareness() {
+	if procSetProcessDpiAwarenessContext.Find() == nil {
+		// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+		r, _, _ := procSetProcessDpiAwarenessContext.Call(^uintptr(3))
+		if r != 0 {
+			return
+		}
+	}
 	_, _, _ = procSetProcessDPIAware.Call()
+}
+
+func measureDPIScale() float64 {
+	initDPIAwareness()
 	dc, _, _ := procGetDC.Call(0)
 	if dc == 0 {
 		return 1.0
@@ -197,6 +210,7 @@ func createPanelWindow() uintptr {
 	panelDPI = measureDPIScale()
 	initPanelFonts()
 
+	hInst, _, _ := procGetModuleHandleW.Call(0)
 	clsPtr, _ := syscall.UTF16PtrFromString(panelClassName)
 	titlePtr, _ := syscall.UTF16PtrFromString(panelTitleText)
 	cursor, _, _ := procLoadCursorW.Call(0, 32512) // IDC_ARROW
@@ -204,6 +218,7 @@ func createPanelWindow() uintptr {
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		Style:         0x0003, // CS_HREDRAW | CS_VREDRAW
 		LpfnWndProc:   syscall.NewCallback(panelWndProc),
+		HInstance:     hInst,
 		HCursor:       cursor,
 		HIcon:         iconGreen,
 		HIconSm:       iconGreen,
@@ -212,8 +227,8 @@ func createPanelWindow() uintptr {
 	}
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
-	winW := px(720)
-	winH := px(620)
+	winW := px(768)
+	winH := px(672)
 	scrW, _, _ := procGetSystemMetrics.Call(0)
 	scrH, _, _ := procGetSystemMetrics.Call(1)
 	if int32(scrW) > 0 && winW > int32(scrW)-px(32) {
@@ -238,7 +253,7 @@ func createPanelWindow() uintptr {
 		uintptr(unsafe.Pointer(titlePtr)),
 		style,
 		uintptr(posX), uintptr(posY), uintptr(winW), uintptr(winH),
-		0, 0, 0, 0,
+		0, 0, hInst, 0,
 	)
 	return hwnd
 }
@@ -267,6 +282,7 @@ func createPanelButtons(hwnd uintptr) {
 	btnH := px(32)
 	btnY := rc.Bottom - px(46)
 
+	hInst, _, _ := procGetModuleHandleW.Call(0)
 	btnCls, _ := syscall.UTF16PtrFromString("BUTTON")
 	for i, spec := range btnSpecs {
 		x := marginX + int32(i)*(btnW+gap)
@@ -281,7 +297,7 @@ func createPanelButtons(hwnd uintptr) {
 			uintptr(unsafe.Pointer(txt)),
 			st,
 			uintptr(x), uintptr(btnY), uintptr(btnW), uintptr(btnH),
-			hwnd, spec.id, 0, 0,
+			hwnd, spec.id, hInst, 0,
 		)
 		if bh != 0 {
 			_, _, _ = procSendMessageW.Call(bh, wmSetFont, fontBody, 1)
@@ -468,9 +484,9 @@ func paintPanel(hwnd uintptr) {
 	drawText(memDC, fontSmall, rgb(100, 116, 139), pad, px(36), w-px(210), px(56), subTitle, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 
 	pillBg, pillFg, pillText := overallBadge(snap)
-	drawRoundedCard(memDC, w-px(178), px(16), w-pad, px(46), px(14), pillBg, pillBg)
-	drawDot(memDC, w-px(164), px(27), px(8), pillFg)
-	drawText(memDC, fontBold, pillFg, w-px(150), px(16), w-pad-px(6), px(46), pillText, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
+	drawRoundedCard(memDC, w-px(142), px(16), w-pad, px(46), px(14), pillBg, pillBg)
+	drawDot(memDC, w-px(126), px(27), px(8), pillFg)
+	drawText(memDC, fontBold, pillFg, w-px(112), px(16), w-pad-px(8), px(46), pillText, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 
 	// Card 1: Server & Daemon Status
 	c1Top := hdrH + px(12)

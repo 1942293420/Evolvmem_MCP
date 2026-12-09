@@ -489,7 +489,7 @@ func ProbeServer(ctx context.Context, clientHome string) ServerProbe {
 
 	mc := mcp.NewClient(cfg, pol, tok, 6*time.Second)
 	t0 := time.Now()
-	res, cerr := mc.CallTool(ctx, "memory_status", map[string]any{}, fmt.Sprintf("tray-%d", t0.UnixNano()), 2500)
+	res, cerr := mc.CallTool(ctx, "memory_status", map[string]any{}, fmt.Sprintf("tray-%d", t0.UnixNano()), 0)
 	probe.LatencyMS = time.Since(t0).Milliseconds()
 	if cerr != nil {
 		msg := cerr.Error()

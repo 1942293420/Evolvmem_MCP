@@ -24,6 +24,11 @@ func TestCollectLocalAndProbeServer(t *testing.T) {
 
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if budget := r.Header.Get("X-EvolvMem-Recall-Budget-Ms"); budget != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error": "invalid_recall_budget"}`))
+			return
+		}
 		var req map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "application/json")
