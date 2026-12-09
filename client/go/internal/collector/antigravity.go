@@ -25,15 +25,18 @@ import (
 const FormatAntigravity = "antigravity-session-jsonl-v1"
 
 type AgyMeta struct {
-	Version               int      `json:"version"`
-	ConversationID        string   `json:"conversation_id"`
-	Cwd                   string   `json:"cwd,omitempty"`
-	WorkspacePaths        []string `json:"workspace_paths,omitempty"`
-	TranscriptPath        string   `json:"transcript_path,omitempty"`
-	ModelName             string   `json:"model_name,omitempty"`
-	LastPromptSHA         string   `json:"last_prompt_sha,omitempty"`
-	PendingPitfallContext string   `json:"pending_pitfall_context,omitempty"`
-	UpdatedUTC            string   `json:"updated_utc,omitempty"`
+	Version               int               `json:"version"`
+	ConversationID        string            `json:"conversation_id"`
+	Cwd                   string            `json:"cwd,omitempty"`
+	WorkspacePaths        []string          `json:"workspace_paths,omitempty"`
+	TranscriptPath        string            `json:"transcript_path,omitempty"`
+	ModelName             string            `json:"model_name,omitempty"`
+	LastPromptSHA         string            `json:"last_prompt_sha,omitempty"`
+	PendingPitfallContext string            `json:"pending_pitfall_context,omitempty"`
+	PendingContextRecall  string            `json:"pending_context_recall,omitempty"`
+	ContextRecallTotal    int               `json:"context_recall_total,omitempty"`
+	ContextRecallLastUTC  map[string]string `json:"context_recall_last_utc,omitempty"`
+	UpdatedUTC            string            `json:"updated_utc,omitempty"`
 }
 
 func AgyMetaPath(clientHome, cid string) string {

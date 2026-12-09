@@ -1133,8 +1133,11 @@
       const {noteId, ...filters} = s.recallFilters;
       const previous = opts.beforeId ? s.liveRecallAnalytics?.traces : null;
       s.recallLoading = true;
-      const res = await req("GET", "/recall-analytics" + qs({...filters, days: filters.days || "30", note_id: noteId,
-        owner_id: s.libraryCtx, scope: s.recallScope, before_id: opts.beforeId}), undefined, valid);
+      const [res, tuningRes] = await Promise.all([
+        req("GET", "/recall-analytics" + qs({...filters, days: filters.days || "30", note_id: noteId,
+          owner_id: s.libraryCtx, scope: s.recallScope, before_id: opts.beforeId}), undefined, valid),
+        opts.beforeId ? Promise.resolve(null) : req("GET", "/recall-tuning", undefined, valid, { preserveOnError: true }),
+      ]);
       if (!valid()) return;
       s.recallLoading = false;
       if (res.status === 200 && res.data.ok) {
@@ -1142,7 +1145,39 @@
         s.liveRecallAnalytics = res.data;
         s.recallScope = res.data.scope;
       }
+      if (tuningRes && tuningRes.status === 200 && tuningRes.data && tuningRes.data.ok) {
+        s.recallTuning = tuningRes.data;
+      }
       E.renderAll();
+    },
+
+    async saveRecallTuning(payload, okMsg) {
+      const s = E.state;
+      if (s.apiMode !== "live") {
+        if (payload && payload.reset) {
+          s.recallTuning = null;
+        } else if (payload && payload.tuning) {
+          s.recallTuning = Object.assign({}, s.recallTuning || { scope_type: "global", scope_id: "*", policy_version: 1, can_edit: true }, { tuning: payload.tuning });
+        }
+        if (okMsg) E.toast(okMsg);
+        E.renderAll();
+        return s.recallTuning;
+      }
+      const ctx = requestContext();
+      s.recallTuningSaving = true;
+      E.renderAll();
+      const res = await req("POST", "/recall-tuning", payload || {});
+      if (!currentRequest(ctx)) return null;
+      s.recallTuningSaving = false;
+      if (res.status !== 200 || !res.data || !res.data.ok) {
+        E.toast("保存失败：" + ((res.data && (res.data.detail || res.data.error)) || res.status), "danger");
+        E.renderAll();
+        return null;
+      }
+      s.recallTuning = res.data;
+      if (okMsg) E.toast(okMsg);
+      E.renderAll();
+      return res.data;
     },
 
     scheduleRecallSearch() {

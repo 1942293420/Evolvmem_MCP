@@ -107,6 +107,7 @@
       recallScope: "my_agent", recallFilters: E.defaultRecallFilters(), liveRecallAnalytics: null,
       recallLoading: false, recallBoardTab: "helpful", recallChainDetail: null,
       recallChainLoading: false, selectedRecallChainId: null, recallStageDrawer: null,
+      recallTuning: null, recallTuningOpen: false, recallTuningSaving: false,
       theme: "light",
       libraryCtx: "owner_main",
       apiMode: "sandbox",

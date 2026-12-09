@@ -242,16 +242,48 @@ def _append_preview_and_impression(
     return used_chars
 
 
+def _fetch_l0_pinned_rows(
+    conn,
+    owner_ids: list[str],
+    project: str,
+    limit: int,
+) -> list[tuple[str, str, str, str]]:
+    if not owner_ids or limit <= 0:
+        return []
+    proj = str(project or '').strip()
+    cur = conn.execute(
+        """SELECT id, category, problem, reusable_experience
+             FROM experience_notes
+            WHERE owner_id = ANY(%s::text[])
+              AND status = 'active'
+              AND deleted_at IS NULL
+              AND pinned = TRUE
+              AND (valid_from IS NULL OR valid_from <= CURRENT_TIMESTAMP)
+              AND (valid_until IS NULL OR valid_until > CURRENT_TIMESTAMP)
+              AND (coalesce(scope->>'project', scope->>'repo', '') = ''
+                   OR (%s <> '' AND lower(btrim(coalesce(scope->>'project', scope->>'repo', ''))) = lower(btrim(%s))))
+            ORDER BY CASE WHEN %s <> '' AND lower(btrim(coalesce(scope->>'project', scope->>'repo', ''))) = lower(btrim(%s))
+                          THEN 0 ELSE 1 END,
+                     importance DESC, updated_at DESC, id ASC
+            LIMIT %s""",
+        (owner_ids, proj, proj, proj, proj, int(limit)),
+    )
+    return list(cur.fetchall() or [])
+
+
 def experience_catalog_summary(
     conn,
     *,
     owner_ids: list[str],
     project: str = '',
+    pinned_enabled: bool = True,
+    pinned_limit: int = 5,
+    pinned_max_chars: int = 500,
 ) -> dict[str, Any]:
-    """Return read-only active experience counts by category without text payloads or impressions."""
+    """Return read-only active experience counts by category and optional L0 pinned ironclad rules."""
     owners = list(dict.fromkeys(str(o).strip() for o in (owner_ids or []) if str(o).strip()))
     if not owners:
-        return {'total': 0, 'by_category': {}, 'habit_count': 0, 'project_count': 0}
+        return {'total': 0, 'by_category': {}, 'habit_count': 0, 'project_count': 0, 'pinned_rules': []}
     proj = str(project or '').strip()
     rows = conn.execute(
         """SELECT category,
@@ -279,11 +311,30 @@ def experience_catalog_summary(
         total += c_int
         habit_count += int(hcnt or 0)
         project_count += int(pcnt or 0)
+    pinned_rules: list[dict[str, str]] = []
+    if pinned_enabled and pinned_limit > 0 and pinned_max_chars > 0:
+        used_chars = 0
+        for nid, cat, problem, reusable in _fetch_l0_pinned_rows(conn, owners, proj, int(pinned_limit)):
+            rule_text = ' '.join(str(reusable or problem or '').split())[:80]
+            if not rule_text:
+                continue
+            if used_chars + len(rule_text) > pinned_max_chars:
+                if not pinned_rules and pinned_max_chars > 0:
+                    rule_text = rule_text[:pinned_max_chars]
+                else:
+                    break
+            used_chars += len(rule_text)
+            pinned_rules.append({
+                'id': str(nid),
+                'category': str(cat or ''),
+                'rule': rule_text,
+            })
     return {
         'total': total,
         'by_category': by_category,
         'habit_count': habit_count,
         'project_count': project_count,
+        'pinned_rules': pinned_rules,
     }
 
 
@@ -398,6 +449,7 @@ def recall_pg_experiences(
     query: str | None = None,
     project: str = '',
     constraints: dict[str, Any] | None = None,
+    category: str | None = None,
     mode: str = 'full',
     max_chars: int = 3600,
     channel: str = 'mcp',
@@ -407,6 +459,7 @@ def recall_pg_experiences(
     deadline: float | None = None,
     embedding_client=None,
     authorized_owner_ids: list[str] | None = None,
+    tuning: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Adapt shared retrieval to MCP previews; only this adapter logs exposures.
 
@@ -415,17 +468,40 @@ def recall_pg_experiences(
     """
     import time
     from evolvmem.experience_v2.hybrid_search import hybrid_search, _validate, _budget
+    from evolvmem.experience_v2.recall_tuning import (
+        VALID_CATEGORIES, channel_search_params, normalize_recall_tuning,
+    )
 
     if not owner_id or mode not in ('full', 'hook'):
         raise ValueError('invalid_recall_arguments')
     if type(max_chars) is not int or not 1 <= max_chars <= 16000:
         raise ValueError('invalid_recall_budget')
+    cat_filter = str(category).strip() if isinstance(category, str) and category.strip() else None
+    if category is not None and (not isinstance(category, str) or (cat_filter is not None and cat_filter not in VALID_CATEGORIES)):
+        raise ValueError('invalid_recall_filter')
+
+    eff_tuning = normalize_recall_tuning(tuning)
+    if channel == 'context-trigger' and (
+        not eff_tuning['context_trigger_enabled']
+        or (cat_filter is not None and cat_filter not in eff_tuning['context_categories'])
+    ):
+        return {
+            'results': [],
+            'used_chars': 0,
+            'source': 'pg_experience_v2',
+            'diagnostics': {'disabled_by_policy': True, 'channel': channel, 'category': cat_filter or ''},
+            'feedback_hint': '采纳或跳过召回经验后，请调用 experience_feedback_report 回报 delivery_id、adoption 和 outcome。',
+        }
+
     owners = [owner_id] if authorized_owner_ids is None else authorized_owner_ids
     observed = {} if constraints is None else constraints
-    if mode == 'hook':
-        search_limit, min_similarity, min_keyword_score, min_keyword_matches = 2, 0.65, 0.55, 3
-    else:
-        search_limit, min_similarity, min_keyword_score, min_keyword_matches = 3, 0.60, 0.45, 2
+    chan_params = channel_search_params(eff_tuning, mode=mode, channel=channel)
+    search_limit = int(chan_params['limit'])
+    min_similarity = float(chan_params['min_similarity'])
+    min_keyword_score = float(chan_params['min_keyword_score'])
+    min_keyword_matches = int(chan_params['min_keyword_matches'])
+    relative_floor = float(chan_params['relative_floor'])
+    relative_margin = float(chan_params['relative_margin'])
     _validate(
         owners, query, None, None, observed, 'active', search_limit, 0,
         deadline, min_similarity, project,
@@ -445,6 +521,12 @@ def recall_pg_experiences(
             (owner_id, session_id),
         ).fetchall()
         exclude_ids = [str(r[0]) for r in rows if r and r[0]]
+    if channel == 'context-trigger' and eff_tuning['l0_pinned_enabled'] and int(eff_tuning['l0_pinned_limit']) > 0:
+        _budget(conn, until)
+        pinned_rows = _fetch_l0_pinned_rows(conn, owners, project, int(eff_tuning['l0_pinned_limit']))
+        pinned_ids = [str(r[0]) for r in pinned_rows if r and r[0]]
+        if pinned_ids:
+            exclude_ids = list(dict.fromkeys([*exclude_ids, *pinned_ids]))
 
     vector, contract, embedding_error = None, None, ''
     try:
@@ -465,10 +547,11 @@ def recall_pg_experiences(
     result = hybrid_search(
         conn, owner_ids=owners, query=query,
         query_vector=vector, contract_id=contract, project=project, constraints=observed,
+        category=cat_filter,
         limit=search_limit, deadline=until,
         min_similarity=min_similarity, min_keyword_score=min_keyword_score,
         min_keyword_matches=min_keyword_matches, exclude_ids=exclude_ids or None,
-        relative_floor=0.52, relative_margin=0.03,
+        relative_floor=relative_floor, relative_margin=relative_margin,
     )
     merged_items: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -537,6 +620,15 @@ def recall_pg_experiences(
     conn.commit()
     diagnostics = dict(result['diagnostics'])
     diagnostics['session_dedup_excluded'] = len(exclude_ids)
+    diagnostics['tuning'] = {
+        'channel': channel,
+        'limit': search_limit,
+        'min_similarity': min_similarity,
+        'min_keyword_score': min_keyword_score,
+        'min_keyword_matches': min_keyword_matches,
+        'relative_floor': relative_floor,
+        'relative_margin': relative_margin,
+    }
     if embedding_error:
         diagnostics['embedding_error'] = embedding_error
     diagnostics.update(embedding_ms=round((encoded-started)*1000, 2),

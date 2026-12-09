@@ -252,6 +252,7 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
             }[name]
             return fn(user_id, args, statement_timeout_ms=timeout_ms)
         if name == "experience_recall":
+            from evolvmem.experience_v2.recall_tuning import load_effective_recall_tuning
             try:
                 exp_settings = self._exp_settings()
             except PgExperienceUnavailableError as exc:
@@ -261,10 +262,11 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
             attr = self._resolve_attribution(user_id, identity, session_id=session_id, client_hint=client_hint, args=args)
             until = deadline if deadline is not None else time.monotonic() + min(timeout_ms, 1800)/1000
             owners, acl_reason = self._experience_owners(user_id, until)
+            tuning = load_effective_recall_tuning(self.control_store, user_id=user_id, device_id=identity.device_id)
             if args.get("surface") == "instant-trigger" and not args.get("project") and args.get("workspace_key"):
                 args = {**args, "project":self._pitfall_workspace_project(user_id, args["workspace_key"], until)}
             res = exp_v2_mcp.call_pg_experience_recall(args, owner_id=user_id, attribution=attr,
-                settings=exp_settings, deadline=until, authorized_owner_ids=owners)
+                settings=exp_settings, deadline=until, authorized_owner_ids=owners, tuning=tuning)
             if acl_reason and isinstance(res, dict):
                 res.setdefault("diagnostics", {})["authorization"] = acl_reason
             if isinstance(res, dict) and res.get("error"):
@@ -381,10 +383,12 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
                 return {"turns": reader.block_turn_page(**args)}
         res = self.continuity.dispatch(user_id, name, args, statement_timeout_ms=timeout_ms)
         if name == "context_session_start" and isinstance(res, dict):
+            from evolvmem.experience_v2.recall_tuning import load_effective_recall_tuning
             try:
                 exp_settings = self._exp_settings()
                 cat_deadline = deadline if deadline is not None else time.monotonic() + min(timeout_ms, 800) / 1000
                 owners, _ = self._experience_owners(user_id, cat_deadline)
+                tuning = load_effective_recall_tuning(self.control_store, user_id=user_id, device_id=identity.device_id)
                 res = {
                     **res,
                     "experience_catalog": exp_v2_mcp.call_pg_experience_catalog(
@@ -393,6 +397,7 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
                         settings=exp_settings,
                         deadline=cat_deadline,
                         authorized_owner_ids=owners,
+                        tuning=tuning,
                     ),
                 }
             except Exception:

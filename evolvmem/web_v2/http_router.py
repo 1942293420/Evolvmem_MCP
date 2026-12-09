@@ -11,9 +11,11 @@ from evolvmem.web_v2.api_history_images import handle_history_image
 from evolvmem.web_v2.api_history_raw import serve_history_raw
 from evolvmem.web_v2.api_client_fleet import (
     get_client_fleet,
+    get_recall_tuning,
     post_client_fleet_channel,
     post_client_fleet_device,
     post_client_fleet_policy,
+    post_recall_tuning,
 )
 from evolvmem.web_v2.api_recall_analytics import get_recall_analytics, get_recall_chain
 from evolvmem.web_v2.api_pitfall_events import binding_request
@@ -179,6 +181,10 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
         return int(out.pop('http_status', 200)), out
     if method == 'GET' and rel == '/client-fleet':
         return 200, get_client_fleet(console, session)
+    if method == 'GET' and rel == '/recall-tuning':
+        return 200, get_recall_tuning(console, session, params)
+    if method == 'POST' and rel == '/recall-tuning':
+        return 200, post_recall_tuning(console, session, params)
     if method == 'POST' and rel == '/client-fleet/policy':
         return 200, post_client_fleet_policy(console, session, params)
     if method == 'POST' and rel == '/client-fleet/device':

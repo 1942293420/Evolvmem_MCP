@@ -3,7 +3,19 @@
   "use strict";
   const E = root.EvolvMemV2, esc = E.esc;
   const clients = { antigravity: "Antigravity (反重力)", codex: "Codex", dsh: "DSH", unknown: "未记录" };
-  const channels = { "session-start": "会话启动", "prompt-submit": "提问线索 (L1)", "instant-trigger": "报错即时避坑", mcp: "AI 主动查询", mcp_expand: "按需展开 (L2)" };
+  const channels = { "session-start": "会话启动", "prompt-submit": "提问线索 (L1)", "context-trigger": "操作上下文触发 (L1)", "instant-trigger": "报错即时避坑", mcp: "AI 主动查询", mcp_expand: "按需展开 (L2)" };
+  const DEFAULT_TUNING = {
+    l0_pinned_enabled: true, l0_pinned_limit: 5, l0_pinned_max_chars: 500,
+    prompt_limit: 2, prompt_min_similarity: 0.65, prompt_min_keyword_score: 0.55,
+    prompt_min_keyword_matches: 3, prompt_relative_floor: 0.52, prompt_relative_margin: 0.03,
+    context_trigger_enabled: true, context_limit: 2, context_min_similarity: 0.60,
+    context_min_keyword_score: 0.45, context_min_keyword_matches: 2,
+    context_relative_floor: 0.48, context_relative_margin: 0.03,
+    context_cooldown_seconds: 120, context_max_per_session: 6,
+    context_categories: ["前端经验", "系统环境经验", "数据经验", "业务经验"],
+    mcp_limit: 3, mcp_min_similarity: 0.60, mcp_min_keyword_score: 0.45, mcp_min_keyword_matches: 2
+  };
+  const TUNING_CATEGORIES = ["前端经验", "系统环境经验", "数据经验", "业务经验"];
   const verdicts = { recalled: "检索命中", delivered: "确认送达AI", evaluated: "已完成归因核验", adopted: "已采纳", helpful: "真正帮到", failed: "用后失败", not_used: "未使用", inapplicable: "不适用", unused: "未用·不适用", unknown: "待核实", offered_only: "仅检索命中", legacy_unverified: "历史未回执" };
   const sources = { owner_manual_feedback: "人工校准", agent_explicit_report: "智能体回报", archive_rule: "归档规则", llm_semantic_review: "AI 语义复核", pending_unknown: "待核实" };
   const states = { delivered: "已确认送达", offered: "仅检索命中", legacy_unverified: "历史未回执" };
@@ -166,13 +178,68 @@
         '</tbody></table>' : empty("当前条件下没有召回记录。可扩大时间范围或重置筛选。")) +
       (page.next_before_id ? '<button class="btn" data-act="recall-more" data-before="' + esc(page.next_before_id) + '">加载更早记录</button>' : "") + '</section>';
   }
+  function tuningField(key, label, value, attrs, disabled) {
+    return '<label class="ra-tuning-field"><span>' + esc(label) + '</span><input class="input" id="rt-' + esc(key) +
+      '" data-rt-key="' + esc(key) + '" value="' + esc(value) + '" ' + attrs + (disabled ? ' disabled' : '') + ' /></label>';
+  }
+  function tuningPanel() {
+    const s = E.state, info = s.recallTuning || {}, t = Object.assign({}, DEFAULT_TUNING, info.tuning || {});
+    const canEdit = s.apiMode !== "live" ? !!E.canWrite() : !!info.can_edit;
+    const disabled = !canEdit || !!s.recallTuningSaving;
+    const cats = Array.isArray(t.context_categories) ? t.context_categories : DEFAULT_TUNING.context_categories;
+    const summaryText = 'L0常驻≤' + n(t.l0_pinned_limit) + '条 · 上下文触发:' + (t.context_trigger_enabled ? '开' : '关') +
+      '(冷却' + n(t.context_cooldown_seconds) + 's/上限' + n(t.context_max_per_session) + '次) · 提问' +
+      Number(t.prompt_min_similarity).toFixed(2) + ' / 上下文' + Number(t.context_min_similarity).toFixed(2);
+    return '<details class="ra-panel ra-tuning-panel" id="ra-tuning-panel"' + (s.recallTuningOpen ? ' open' : '') + '>' +
+      '<summary class="ra-tuning-summary"><span><strong>三层披露与召回系数动态调参</strong><small>' + esc(summaryText) + '</small></span>' +
+      '<span class="badge">策略 v' + esc(info.policy_version || 1) + '</span></summary>' +
+      '<div class="ra-tuning-body"><p class="muted" style="font-size:12.5px;margin-bottom:10px">调整后即时写入全局策略：L0 仅常驻置顶铁律；L1 走零 token 混合检索；L2 按需展开。桌面客户端随心跳自动同步冷却与开关。</p>' +
+      '<div class="ra-tuning-grid">' +
+      '<section class="ra-tuning-group"><h3>L0 常驻铁律（置顶）</h3>' +
+      '<label class="ra-tuning-chk"><input type="checkbox" id="rt-l0_pinned_enabled"' + (t.l0_pinned_enabled ? ' checked' : '') + (disabled ? ' disabled' : '') + '/> 开启 L0 置顶铁律常驻</label>' +
+      tuningField("l0_pinned_limit", "常驻条数上限", t.l0_pinned_limit, 'type="number" min="0" max="20" step="1"', disabled) +
+      tuningField("l0_pinned_max_chars", "常驻字符上限", t.l0_pinned_max_chars, 'type="number" min="0" max="2000" step="50"', disabled) +
+      '</section>' +
+      '<section class="ra-tuning-group"><h3>L1 操作上下文触发 (context-trigger)</h3>' +
+      '<label class="ra-tuning-chk"><input type="checkbox" id="rt-context_trigger_enabled"' + (t.context_trigger_enabled ? ' checked' : '') + (disabled ? ' disabled' : '') + '/> 读/改领域文件后零 token 自动召回</label>' +
+      '<div class="ra-tuning-cats"><small>监听领域：</small>' + TUNING_CATEGORIES.map(c =>
+        '<label><input type="checkbox" class="rt-context-cat" value="' + esc(c) + '"' + (cats.includes(c) ? ' checked' : '') + (disabled ? ' disabled' : '') + '/> ' + esc(c) + '</label>'
+      ).join("") + '</div>' +
+      '<div class="ra-tuning-pair">' +
+      tuningField("context_min_similarity", "向量门槛", t.context_min_similarity, 'type="number" min="0.20" max="0.95" step="0.01"', disabled) +
+      tuningField("context_min_keyword_score", "词匹配门槛", t.context_min_keyword_score, 'type="number" min="0.10" max="1.00" step="0.01"', disabled) +
+      tuningField("context_min_keyword_matches", "最少命中词数", t.context_min_keyword_matches, 'type="number" min="1" max="10" step="1"', disabled) +
+      tuningField("context_relative_floor", "Top1 保底分", t.context_relative_floor, 'type="number" min="0.20" max="0.95" step="0.01"', disabled) +
+      tuningField("context_relative_margin", "领先差值", t.context_relative_margin, 'type="number" min="0.00" max="0.30" step="0.01"', disabled) +
+      tuningField("context_limit", "单次条数", t.context_limit, 'type="number" min="1" max="10" step="1"', disabled) +
+      tuningField("context_cooldown_seconds", "同领域冷却(秒)", t.context_cooldown_seconds, 'type="number" min="0" max="3600" step="10"', disabled) +
+      tuningField("context_max_per_session", "单会话上限(次)", t.context_max_per_session, 'type="number" min="0" max="50" step="1"', disabled) +
+      '</div></section>' +
+      '<section class="ra-tuning-group"><h3>L1 提问线索 &amp; AI 主动查询</h3><div class="ra-tuning-pair">' +
+      tuningField("prompt_min_similarity", "提问向量门槛", t.prompt_min_similarity, 'type="number" min="0.20" max="0.95" step="0.01"', disabled) +
+      tuningField("prompt_min_keyword_score", "提问词门槛", t.prompt_min_keyword_score, 'type="number" min="0.10" max="1.00" step="0.01"', disabled) +
+      tuningField("prompt_min_keyword_matches", "提问命中词数", t.prompt_min_keyword_matches, 'type="number" min="1" max="10" step="1"', disabled) +
+      tuningField("prompt_relative_floor", "提问 Top1 保底", t.prompt_relative_floor, 'type="number" min="0.20" max="0.95" step="0.01"', disabled) +
+      tuningField("prompt_relative_margin", "提问领先差值", t.prompt_relative_margin, 'type="number" min="0.00" max="0.30" step="0.01"', disabled) +
+      tuningField("prompt_limit", "提问单次条数", t.prompt_limit, 'type="number" min="1" max="10" step="1"', disabled) +
+      tuningField("mcp_min_similarity", "主动向量门槛", t.mcp_min_similarity, 'type="number" min="0.20" max="0.95" step="0.01"', disabled) +
+      tuningField("mcp_min_keyword_score", "主动词门槛", t.mcp_min_keyword_score, 'type="number" min="0.10" max="1.00" step="0.01"', disabled) +
+      tuningField("mcp_limit", "主动单次条数", t.mcp_limit, 'type="number" min="1" max="10" step="1"', disabled) +
+      '</div></section></div>' +
+      '<div class="ra-tuning-actions">' +
+      (canEdit
+        ? '<button type="button" class="btn btn-sm btn-primary" data-act="recall-tuning-save"' + (s.recallTuningSaving ? ' disabled' : '') + '>' + (s.recallTuningSaving ? '保存中…' : '保存并立即生效') + '</button>' +
+          '<button type="button" class="btn btn-sm" data-act="recall-tuning-reset"' + (s.recallTuningSaving ? ' disabled' : '') + '>恢复推荐默认</button>'
+        : '<small class="muted">当前为非管理员只读视角，仅管理员可修改召回系数。</small>') +
+      '</div></div></details>';
+  }
   E.views["recall-analytics"] = function () {
     const s = E.state, demo = s.apiMode !== "live" && !E.isProduction();
     if (s.recallStageDrawer?.open) return '<div class="stage-scroll"><div class="ra-page ra-stage-view" id="ra-stage-view">' +
       E.renderRecallStageDrawer(s.recallStageDrawer) + '</div></div>';
     const data = (demo ? E.demoRecallAnalytics() : s.liveRecallAnalytics) || {};
     return '<div class="stage-scroll"><div class="ra-page"><header class="ra-title"><h1>召回实效</h1>' + (demo ? '<span class="badge">沙盒演示数据</span>' : "") +
-      '</header>' + filters(data) + (s.recallLoading ? '<p role="status">正在读取召回统计…</p>' : "") +
+      '</header>' + filters(data) + tuningPanel() + (s.recallLoading ? '<p role="status">正在读取召回统计…</p>' : "") +
       (data.funnel ? funnel(data.funnel,data.verification_sources || {}) + kpis(data.funnel) +
         '<div class="ra-grid"><div class="ra-wide">' + trend(data.daily_trend || [],data.days) + '</div>' +
         breakdown(data,"client","按 AI 客户端",clients,false) + breakdown(data,"channel","按触发通道",channels,false) +

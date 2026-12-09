@@ -23,9 +23,9 @@
       <div class="diagram-node"><strong>阅读提问</strong><small>用实际问题作标题，在分支中查看新增消息</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>查看图片</strong><small>核对知识库权限，从这条消息的归档读取原图</small></div>
     </div>
-    <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="L0 开场导航不预填正文，L1 极简线索严格门控，L2 按需展开并核对交付回执">
-      <div class="diagram-node"><strong>L0 导航与分类目录</strong><small>会话启动仅注入连接坐标、最新断点指针与经验分类计数，不预填习惯正文、不产生无效曝光</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>L1 极简线索与门控</strong><small>提问或报错时按语义/关键词门槛、明显领先放行与跨平台隔离筛选，同项目经验排序加权，仅注入极简 ID 与一句话线索卡</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="L0 常驻置顶铁律，L1 零 token 混合线索严格门控，L2 按需展开并核对交付回执">
+      <div class="diagram-node"><strong>L0 导航与常驻铁律</strong><small>会话启动注入连接坐标、断点指针、分类计数，以及受条数与字符上限保护的置顶核心铁律（不产生无效曝光）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>L1 极简线索与门控</strong><small>提问（<code>prompt-submit</code>）、读/改领域文件（<code>context-trigger</code>）或报错（<code>instant-trigger</code>）时按动态阈值、同领域冷却与跨平台隔离做零 token 混合检索，仅注入极简 ID 与一句话线索卡（自动排除 L0 常驻条目）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>L2 按需展开与回执</strong><small>AI 调 experience_get 或主动检索获取完整口径，按交付回执确认并纳入漏斗</small></div></div>
     <h3>经验送出后，怎样判断有没有用</h3>
     <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
@@ -33,7 +33,7 @@
       <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及独立计量的轻量 AI 语义复核（仅对未知片段给带行号参考结论）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
     <h3>从客户端召回到实际效果</h3>
-    <p>Antigravity 在会话启动时仅注入 L0 导航与分类目录，不预喂习惯正文；在提问和报错时运行本机钩子（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），仅对高相关命中注入 L1 极简线索，由 AI 通过 <code>experience_get</code> 按需展开 L2 完整解法或主动调用 <code>experience_recall</code>，并在回复首行显式提示本次召回或补充情况。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息；所有「按需展开 (L2)」「提问线索 (L1)」「AI 主动查询」「报错即时避坑」交付均纳入召回实效统计。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
+    <p>Antigravity 在会话启动时仅注入 L0 导航、分类目录与受上限保护的置顶铁律；在提问、读/改前端/部署/数据文件（<code>PostToolUse</code> 上下文触发）和报错时运行本机钩子（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），仅对高相关命中注入 L1 极简线索，由 AI 通过 <code>experience_get</code> 按需展开 L2 完整解法或主动调用 <code>experience_recall</code>，并在回复首行显式提示本次召回或补充情况。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息；所有「按需展开 (L2)」「提问线索 (L1)」「操作上下文触发 (L1)」「AI 主动查询」「报错即时避坑」交付均纳入召回实效统计。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
     <div class="diagram-flow" role="img" aria-label="召回实效的五个阶段">
       <div class="diagram-node"><strong>检索命中</strong><small>记录触发通道、顺位和匹配分数</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认送达 AI</strong><small>核对交付回执与时间</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
@@ -41,7 +41,7 @@
       <div class="diagram-node"><strong>实际采纳</strong><small>有依据确认 AI 使用了经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>真正帮到</strong><small>已采纳并取得成功结果</small></div>
     </div>
-    <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况。点击任一漏斗阶段、脚注、KPI 卡片或核验来源，即可进入全宽页内阶段明细表，明细表顶栏直接嵌入五阶段可视化漏斗卡片、脚注芯片与核验来源芯片，单击即可切换，无需返回总览；还可按客户端、通道筛选及搜索明细，返回时恢复总览。阶段明细或总览可打开居中宽屏双栏的单次召回五步全链路弹窗，对照经验、回执和有权读取的对话摘录，校准后关闭弹窗即返回原列表；全程不使用侧边抽屉。历史未回执单列，各项比率均可核对分子和分母。</p>
+    <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况，并通过「三层披露与召回系数动态调参」面板实时调整 L0 置顶上限以及各 L1/MCP 通道的向量/词匹配阈值、冷却与单会话上限（保存即生效，客户端随心跳同步）。点击任一漏斗阶段、脚注、KPI 卡片或核验来源，即可进入全宽页内阶段明细表，明细表顶栏直接嵌入五阶段可视化漏斗卡片、脚注芯片与核验来源芯片，单击即可切换，无需返回总览；还可按客户端、通道筛选及搜索明细，返回时恢复总览。阶段明细或总览可打开居中宽屏双栏的单次召回五步全链路弹窗，对照经验、回执和有权读取的对话摘录，校准后关闭弹窗即返回原列表；全程不使用侧边抽屉。历史未回执单列，各项比率均可核对分子和分母。</p>
     <h3>可信反馈怎样影响主动推荐</h3>
     <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
       <div class="diagram-node"><strong>核对结果</strong><small>归档证据、Agent 显式回报与本人人工校准计入可信票（同会话最多一票）；AI 语义复核仅供参考，不自动触发休眠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

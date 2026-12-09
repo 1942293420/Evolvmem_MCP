@@ -576,6 +576,47 @@
       if (s.apiMode === "live") E.api.loadRecallAnalytics({beforeId: act === "recall-more" ? ds.before : null});
       return true;
     }
+    if (act === "recall-tuning-save" || act === "recall-tuning-reset") {
+      if (!E.api || typeof E.api.saveRecallTuning !== "function") return false;
+      if (act === "recall-tuning-reset") {
+        s.recallTuningOpen = true;
+        E.api.saveRecallTuning({ scope_type: "global", reset: true }, "召回系数已恢复默认");
+        return false;
+      }
+      const doc = root.document;
+      const num = (id, fallback) => {
+        const el = doc.getElementById("rt-" + id);
+        const v = el ? Number(el.value) : NaN;
+        return Number.isFinite(v) ? v : fallback;
+      };
+      const payload = {
+        l0_pinned_enabled: !!doc.getElementById("rt-l0_pinned_enabled")?.checked,
+        l0_pinned_limit: Math.round(num("l0_pinned_limit", 5)),
+        l0_pinned_max_chars: Math.round(num("l0_pinned_max_chars", 500)),
+        context_trigger_enabled: !!doc.getElementById("rt-context_trigger_enabled")?.checked,
+        context_categories: Array.from(doc.querySelectorAll(".rt-context-cat:checked")).map(el => el.value),
+        context_min_similarity: num("context_min_similarity", 0.60),
+        context_min_keyword_score: num("context_min_keyword_score", 0.45),
+        context_min_keyword_matches: Math.round(num("context_min_keyword_matches", 2)),
+        context_relative_floor: num("context_relative_floor", 0.48),
+        context_relative_margin: num("context_relative_margin", 0.03),
+        context_limit: Math.round(num("context_limit", 2)),
+        context_cooldown_seconds: Math.round(num("context_cooldown_seconds", 120)),
+        context_max_per_session: Math.round(num("context_max_per_session", 6)),
+        prompt_min_similarity: num("prompt_min_similarity", 0.65),
+        prompt_min_keyword_score: num("prompt_min_keyword_score", 0.55),
+        prompt_min_keyword_matches: Math.round(num("prompt_min_keyword_matches", 3)),
+        prompt_relative_floor: num("prompt_relative_floor", 0.52),
+        prompt_relative_margin: num("prompt_relative_margin", 0.03),
+        prompt_limit: Math.round(num("prompt_limit", 2)),
+        mcp_min_similarity: num("mcp_min_similarity", 0.60),
+        mcp_min_keyword_score: num("mcp_min_keyword_score", 0.45),
+        mcp_limit: Math.round(num("mcp_limit", 3)),
+      };
+      s.recallTuningOpen = true;
+      E.api.saveRecallTuning({ scope_type: "global", tuning: payload }, "召回系数已保存并立即生效");
+      return false;
+    }
     if (act === "select-agent") { s.selectedAgentName = ds.name; return true; }
     if (act === "obs-mode") { s.obsViewMode = ds.val === "distribution" ? "distribution" : "constellation"; pendingRenderOpts = { keepHead: true }; return true; }
     if (act === "star-cat") { s.starCatFilter = ds.val || "all"; pendingRenderOpts = { keepHead: true }; return true; }
@@ -1650,6 +1691,11 @@
         if (ring) ring.setAttribute("opacity", hit ? "0.8" : "0");
       });
     }
+    doc.addEventListener("toggle", function (ev) {
+      if (ev.target && ev.target.id === "ra-tuning-panel") {
+        E.state.recallTuningOpen = !!ev.target.open;
+      }
+    }, true);
     doc.addEventListener("mouseover", function (ev) {
       const star = ev.target && ev.target.closest ? ev.target.closest("[data-star-hover]") : null;
       if (star) syncStarDockPreview(star);

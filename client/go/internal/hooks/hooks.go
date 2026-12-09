@@ -192,6 +192,30 @@ func formatL0NavigationBlock(resp map[string]any) string {
 					lines = append(lines, fmt.Sprintf("经验目录：共 %d 条", total))
 				}
 			}
+			if pinnedRaw, ok := cat["pinned_rules"].([]any); ok && len(pinnedRaw) > 0 {
+				var pinnedLines []string
+				for _, item := range pinnedRaw {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					rule, _ := m["rule"].(string)
+					rule = strings.TrimSpace(rule)
+					if rule == "" {
+						continue
+					}
+					rcat, _ := m["category"].(string)
+					rcat = strings.TrimSpace(rcat)
+					if rcat != "" {
+						pinnedLines = append(pinnedLines, fmt.Sprintf("- [%s] %s", rcat, rule))
+					} else {
+						pinnedLines = append(pinnedLines, "- "+rule)
+					}
+				}
+				if len(pinnedLines) > 0 {
+					lines = append(lines, "常驻铁律（置顶）：\n"+strings.Join(pinnedLines, "\n"))
+				}
+			}
 		}
 	}
 	lines = append(lines, "按需调用：遇具体界面布局、排错、脚本环境或业务口径先调 experience_recall(query=场景痛点) 或 manual_experience_search(category=...)；看到 L1 线索调 experience_get(ids, session_id) 展开详情；续接任务调 continuity_resume；闲聊/确认无需调用。")

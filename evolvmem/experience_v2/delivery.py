@@ -11,7 +11,7 @@ import uuid
 
 from .pg_experience_store import open_experience_conn
 
-HOOK_SURFACES = ("session-start", "prompt-submit", "instant-trigger")
+HOOK_SURFACES = ("session-start", "prompt-submit", "instant-trigger", "context-trigger")
 ACK_SPEC = {
     "name": "experience_delivery_confirm",
     "description": "Client receipt for complete experience entries emitted by a hook. Replays are idempotent.",

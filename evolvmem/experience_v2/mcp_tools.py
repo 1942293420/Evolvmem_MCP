@@ -9,6 +9,7 @@ import uuid
 from typing import Any, Sequence
 
 from evolvmem.experience_v2.delivery import HOOK_SURFACES
+from evolvmem.experience_v2.recall_tuning import VALID_CATEGORIES, normalize_recall_tuning
 from evolvmem.pitfall_hook import EVENT_KEY_RE, SIGNATURE_RE
 from evolvmem.experience_v2.changes_sync import (
     changes_since,
@@ -127,6 +128,11 @@ EXPERIENCE_RECALL_SPEC = {
                 "propertyNames": {"minLength": 1, "maxLength": 100},
                 "additionalProperties": {"type": "string", "maxLength": 1000}},
             "mode": {"type": "string", "enum": ["hook", "full"]},
+            "category": {
+                "type": "string",
+                "enum": list(VALID_CATEGORIES),
+                "description": "Optional domain category filter for targeted zero-token recall.",
+            },
             "surface": {"type": "string", "enum": list(HOOK_SURFACES), "description": "Hook delivery entry point; omit for direct MCP calls."},
             "event_key": {"type": "string", "pattern": "^[0-9a-f]{64}$",
                           "description": "Instant trigger only. Digest of the native tool call ID; query must be its normalized error fingerprint."},
@@ -164,6 +170,8 @@ def valid_experience_recall_args(args):
             or any(ord(c) < 32 and c not in "\n\r\t" for c in query)):
         return False
     if "project" in args and (not isinstance(args["project"], str) or len(args["project"]) > 300):
+        return False
+    if "category" in args and (not isinstance(args["category"], str) or args["category"] not in VALID_CATEGORIES):
         return False
     constraints = args.get("constraints", {})
     if (not isinstance(constraints, dict) or len(constraints) > 20
@@ -224,6 +232,8 @@ def valid_experience_get_args(args) -> bool:
     if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
         return False
     if "project" in args and (not isinstance(args["project"], str) or len(args["project"]) > 300):
+        return False
+    if "category" in args and (not isinstance(args["category"], str) or args["category"] not in VALID_CATEGORIES):
         return False
     if "delivery_ids" in args:
         dids = args["delivery_ids"]
@@ -469,6 +479,7 @@ def call_pg_experience_recall(
     settings: Any = None,
     deadline: float | None = None,
     authorized_owner_ids: list[str] | None = None,
+    tuning: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not valid_experience_recall_args(args):
         return {'error': 'invalid_arguments'}
@@ -494,10 +505,11 @@ def call_pg_experience_recall(
             return recall_pg_experiences(
                 conn, owner_id=owner_id, query=args.get('query'),
                 project=str(args.get('project') or ''), constraints=args.get('constraints'),
+                category=args.get('category'),
                 mode=str(args.get('mode') or 'full'), channel=args.get('surface', 'prompt-submit') if args.get('mode') == 'hook' else channel, session_id=session_id,
                 agent_client=attribution.client if attribution is not None else '',
                 model=attribution.model if attribution is not None else '',
-                deadline=until, authorized_owner_ids=authorized_owner_ids,
+                deadline=until, authorized_owner_ids=authorized_owner_ids, tuning=tuning,
             )
     except TimeoutError:
         return {'error': 'request_timeout'}
@@ -514,12 +526,21 @@ def call_pg_experience_catalog(
     settings: Any = None,
     deadline: float | None = None,
     authorized_owner_ids: list[str] | None = None,
+    tuning: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     until = min(started + 0.8, deadline) if deadline is not None else started + 0.8
     owners = [owner_id] if authorized_owner_ids is None else authorized_owner_ids
+    eff = normalize_recall_tuning(tuning)
     with open_experience_deadline(settings, role='reader', deadline=until) as conn:
-        return experience_catalog_summary(conn, owner_ids=owners, project=project)
+        return experience_catalog_summary(
+            conn,
+            owner_ids=owners,
+            project=project,
+            pinned_enabled=bool(eff['l0_pinned_enabled']),
+            pinned_limit=int(eff['l0_pinned_limit']),
+            pinned_max_chars=int(eff['l0_pinned_max_chars']),
+        )
 
 
 def call_pg_experience_get(

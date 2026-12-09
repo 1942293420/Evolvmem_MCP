@@ -9,7 +9,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"evolvmem/agent/internal/collector"
 	"evolvmem/agent/internal/config"
 )
 
@@ -324,5 +326,197 @@ func TestRemoveAntigravityPlugin(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(agyRoot, "plugins", "evolvmem")); !os.IsNotExist(serr) {
 		t.Fatalf("expected evolvmem plugin directory deleted")
+	}
+}
+
+func TestFormatL0NavigationBlockIncludesPinnedRules(t *testing.T) {
+	out := formatL0NavigationBlock(map[string]any{
+		"block": "当前断点：ws-1",
+		"experience_catalog": map[string]any{
+			"total":       5,
+			"by_category": map[string]any{"前端经验": 5},
+			"pinned_rules": []any{
+				map[string]any{"id": "exp-1", "category": "前端经验", "rule": "高密度列表禁用侧边抽屉"},
+				map[string]any{"id": "exp-2", "category": "系统环境经验", "rule": "上线严禁覆盖远端 .env"},
+			},
+		},
+	})
+	if !strings.Contains(out, "常驻铁律（置顶）：") ||
+		!strings.Contains(out, "- [前端经验] 高密度列表禁用侧边抽屉") ||
+		!strings.Contains(out, "- [系统环境经验] 上线严禁覆盖远端 .env") {
+		t.Fatalf("expected pinned rules in L0 block, got: %q", out)
+	}
+}
+
+func TestDetectContextTriggerClassification(t *testing.T) {
+	cat, q, ok := detectContextTrigger(&AntigravityEvent{
+		ToolCall: AntigravityToolCall{
+			Name: "edit_file",
+			Args: map[string]any{
+				"Path":        `d:\repo\evolvmem\web_static\v2\js\render-recall-analytics.js`,
+				"Replacement": "function renderGrid() { /* ra-tuning-panel */ }",
+			},
+		},
+		LastUserInput: "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>",
+	}, "")
+	if !ok || cat != "前端经验" || !strings.Contains(q, "render-recall-analytics.js") {
+		t.Fatalf("expected 前端经验 trigger, got ok=%v cat=%q q=%q", ok, cat, q)
+	}
+
+	cat2, _, ok2 := detectContextTrigger(&AntigravityEvent{
+		ToolCall: AntigravityToolCall{
+			Name: "run_command",
+			Args: map[string]any{"CommandLine": "systemctl --user restart evolvmem-web"},
+		},
+	}, "")
+	if !ok2 || cat2 != "系统环境经验" {
+		t.Fatalf("expected 系统环境经验 trigger, got ok=%v cat=%q", ok2, cat2)
+	}
+
+	cat3, _, ok3 := detectContextTrigger(&AntigravityEvent{
+		ToolCall: AntigravityToolCall{
+			Name: "read_file",
+			Args: map[string]any{"Path": `d:\repo\evolvmem\migrations\025_add_idx.sql`},
+		},
+	}, "")
+	if !ok3 || cat3 != "数据经验" {
+		t.Fatalf("expected 数据经验 trigger, got ok=%v cat=%q", ok3, cat3)
+	}
+
+	if _, _, ok4 := detectContextTrigger(&AntigravityEvent{
+		ToolCall: AntigravityToolCall{
+			Name: "read_file",
+			Args: map[string]any{"Path": `d:\repo\evolvmem\README.md`},
+		},
+	}, ""); ok4 {
+		t.Fatalf("expected README.md not to trigger context recall")
+	}
+}
+
+func TestAntigravityContextTriggerCooldownAndPreInvocation(t *testing.T) {
+	clientHome := t.TempDir()
+	wsDir := t.TempDir()
+
+	var contextCalls int
+	var contextCategory string
+	var confirmedSurfaces []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		var res map[string]any
+		switch rpc.Params.Name {
+		case "experience_recall":
+			surf, _ := rpc.Params.Arguments["surface"].(string)
+			if surf == "context-trigger" {
+				contextCalls++
+				contextCategory, _ = rpc.Params.Arguments["category"].(string)
+				res = map[string]any{
+					"authenticated_user": "user-1",
+					"results": []any{
+						map[string]any{
+							"id":                  "exp-fe-1",
+							"delivery_id":         "del-ctx-1",
+							"category":            "前端经验",
+							"reusable_experience": "表格数值列使用 tabular-nums 对齐",
+						},
+					},
+				}
+			} else {
+				res = map[string]any{"authenticated_user": "user-1", "results": []any{}}
+			}
+		case "experience_delivery_confirm":
+			confirmedSurfaces = append(confirmedSurfaces, rpc.Params.Arguments["surface"].(string))
+			res = map[string]any{"authenticated_user": "user-1", "ok": true}
+		default:
+			res = map[string]any{"authenticated_user": "user-1"}
+		}
+		txt, _ := json.Marshal(res)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": string(txt)}}},
+		})
+	}))
+	defer srv.Close()
+
+	t.Setenv("EVOLVMEM_TEST_TOKEN", "tok-1")
+	cfg := &config.Config{
+		Version:      1,
+		URL:          srv.URL,
+		ExpectedUser: "user-1",
+		DeviceID:     "dev-1",
+		TokenEnvVar:  "EVOLVMEM_TEST_TOKEN",
+		Projects:     map[string]string{wsDir: "evolvmem"},
+	}
+	if err := config.WriteJSONAtomic(config.ConfigPath(clientHome), cfg); err != nil {
+		t.Fatal(err)
+	}
+	pol := &config.ServerPolicy{
+		Version:    1,
+		Collectors: []string{"antigravity"},
+		Features: map[string]any{
+			"experience_recall_enabled": true,
+			"recall_tuning": map[string]any{
+				"context_trigger_enabled":  true,
+				"context_cooldown_seconds": 120,
+				"context_max_per_session":  1,
+				"context_categories":       []any{"前端经验"},
+			},
+		},
+	}
+	if err := config.SaveServerPolicy(clientHome, pol); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-seed LastPromptSHA so PreInvocation skips prompt-submit and tests pure mid-turn context-trigger delivery.
+	meta := collector.LoadAgyMeta(clientHome, "cid-ctx")
+	meta.LastPromptSHA = "already-seen"
+	if err := collector.SaveAgyMeta(clientHome, meta); err != nil {
+		t.Fatal(err)
+	}
+
+	// First CSS edit triggers context-trigger
+	RunAntigravity("post-tool-use", clientHome, &AntigravityEvent{
+		ConversationID: "cid-ctx",
+		WorkspacePaths: []string{wsDir},
+		ToolCall: AntigravityToolCall{
+			Name: "edit_file",
+			Args: map[string]any{"Path": `web_static/v2/styles/tokens.css`, "Replacement": ".btn { padding: 8px; }"},
+		},
+	})
+	if contextCalls != 1 || contextCategory != "前端经验" {
+		t.Fatalf("expected 1 context-trigger call for 前端经验, got calls=%d cat=%q", contextCalls, contextCategory)
+	}
+
+	// Second CSS edit within cooldown & maxPerSession=1 must be debounced
+	RunAntigravity("post-tool-use", clientHome, &AntigravityEvent{
+		ConversationID: "cid-ctx",
+		WorkspacePaths: []string{wsDir},
+		ToolCall: AntigravityToolCall{
+			Name: "edit_file",
+			Args: map[string]any{"Path": `web_static/v2/styles/other.css`, "Replacement": ".card { margin: 4px; }"},
+		},
+	})
+	if contextCalls != 1 {
+		t.Fatalf("expected cooldown/cap to block second context-trigger, got calls=%d", contextCalls)
+	}
+
+	// PreInvocation emits the queued context-trigger L1 clue and confirms delivery
+	preOut := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
+		ConversationID: "cid-ctx",
+		WorkspacePaths: []string{wsDir},
+	})
+	assertAgyUserMarkdown(t, preOut, "操作上下文触发（前端经验）召回 1 条线索")
+	assertAgyUserMarkdown(t, preOut, "exp-fe-1 | deliv:del-ctx-1")
+	if len(confirmedSurfaces) != 1 || confirmedSurfaces[0] != "context-trigger" {
+		t.Fatalf("expected context-trigger delivery confirm, got %v", confirmedSurfaces)
+	}
+	// Verify cooldown timestamp persisted cleanly
+	afterMeta := collector.LoadAgyMeta(clientHome, "cid-ctx")
+	if _, ok := afterMeta.ContextRecallLastUTC["前端经验"]; !ok || afterMeta.ContextRecallTotal != 1 || afterMeta.PendingContextRecall != "" {
+		t.Fatalf("unexpected post-delivery meta: %#v (time=%v)", afterMeta, time.Now())
 	}
 }

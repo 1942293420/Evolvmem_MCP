@@ -7,6 +7,9 @@ from typing import Any
 
 from evolvmem.client_fleet import (
     ClientFleetError,
+    _list_policies_raw,
+    _safe_json_list,
+    _safe_json_obj,
     get_effective_policy,
     get_fleet_snapshot,
     set_device_override,
@@ -14,6 +17,10 @@ from evolvmem.client_fleet import (
 )
 from evolvmem.client_release import ClientReleaseError, list_releases_snapshot, resolve_release_dir, update_channel
 from evolvmem.experience_v2.control.pg_console_store import PgConsoleStore, PgControlConfig
+from evolvmem.experience_v2.recall_tuning import (
+    invalidate_recall_tuning_cache,
+    normalize_recall_tuning,
+)
 from evolvmem.web_v2.api_team_access import resolve_team_paths
 from evolvmem.web_v2.common import V2ApiError, resolve_actor_and_library
 
@@ -78,15 +85,51 @@ def get_client_fleet(console: Any, session: Any, *, env: dict[str, Any] | None =
     return {"ok": True, **snap}
 
 
+def _resolve_store_optional(console: Any) -> PgConsoleStore | None:
+    store = getattr(console, "_pg_store", None) or getattr(console, "control_store", None)
+    if store is not None:
+        return store
+    cfg_path = str(os.environ.get("EVOLVMEM_CONSOLE_PG_CONFIG") or "").strip()
+    if not cfg_path:
+        return None
+    try:
+        return PgConsoleStore(PgControlConfig.from_file(cfg_path))
+    except Exception:
+        return None
+
+
+def _exact_scope_policy_row(store: Any, scope_type: str, scope_id: str) -> dict[str, Any] | None:
+    rows = _list_policies_raw(store)
+    for row in rows:
+        if str(row.get("scope_type") or "").strip().lower() == scope_type and str(row.get("scope_id") or "").strip() == scope_id:
+            return {
+                "excluded_session_ids": _safe_json_list(row.get("excluded_session_ids")),
+                "excluded_workspaces": _safe_json_list(row.get("excluded_workspaces")),
+                "excluded_projects": _safe_json_list(row.get("excluded_projects")),
+                "collectors": _safe_json_list(row.get("collectors")) or ["codex"],
+                "features": _safe_json_obj(row.get("features")),
+                "policy_version": int(row.get("policy_version") or 1),
+            }
+    return None
+
+
 def post_client_fleet_policy(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     actor, store = _require_admin_store(console, session)
-    scope_type = str(params.get("scope_type") or "")
-    scope_id = "*" if scope_type.strip().lower() == "global" else str(params.get("scope_id") or "")
+    scope_type = str(params.get("scope_type") or "").strip().lower()
+    scope_id = "*" if scope_type == "global" else str(params.get("scope_id") or "").strip()
     features = dict(params.get("features") or {}) if isinstance(params.get("features"), dict) else {}
+    existing_row = _exact_scope_policy_row(store, scope_type, scope_id)
+    if "recall_tuning" not in features:
+        old_tuning = (existing_row or {}).get("features", {}).get("recall_tuning")
+        if old_tuning is None and scope_type == "global":
+            eff = get_effective_policy(store, user_id="", device_id="")
+            old_tuning = (eff.get("features") or {}).get("recall_tuning")
+        if isinstance(old_tuning, dict):
+            features["recall_tuning"] = old_tuning
     if "feishu_alert_webhook_url" in features:
         new_hook = str(features.get("feishu_alert_webhook_url") or "").strip()
         if not new_hook or new_hook.endswith("...") or new_hook == "***":
-            existing = get_effective_policy(
+            existing = existing_row or get_effective_policy(
                 store,
                 user_id=scope_id if scope_type == "user" else "",
                 device_id=scope_id if scope_type == "device" else "",
@@ -110,7 +153,100 @@ def post_client_fleet_policy(console: Any, session: Any, params: dict[str, Any])
         )
     except ClientFleetError as exc:
         raise V2ApiError(str(exc), 400) from None
+    invalidate_recall_tuning_cache()
     return {"ok": True, "policy": _mask_policy_secrets(saved)}
+
+
+def get_recall_tuning(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
+    actor, _oid, _is_own, _lib, _me = resolve_actor_and_library(console, session, None)
+    scope_type = str((params or {}).get("scope_type") or "global").strip().lower()
+    if scope_type not in ("global", "user", "device"):
+        raise V2ApiError("invalid_scope_type", 400)
+    scope_id = "*" if scope_type == "global" else str((params or {}).get("scope_id") or "").strip()
+    if scope_type != "global" and not scope_id:
+        raise V2ApiError("invalid_scope_id", 400)
+
+    store = _resolve_store_optional(console)
+    if store is not None:
+        pol = get_effective_policy(
+            store,
+            user_id=scope_id if scope_type == "user" else "",
+            device_id=scope_id if scope_type == "device" else "",
+        )
+        tuning = normalize_recall_tuning((pol.get("features") or {}).get("recall_tuning"))
+        policy_version = int(pol.get("policy_version") or 1)
+    else:
+        tuning = normalize_recall_tuning(None)
+        policy_version = 1
+    return {
+        "ok": True,
+        "scope_type": scope_type,
+        "scope_id": scope_id,
+        "tuning": tuning,
+        "defaults": normalize_recall_tuning(None),
+        "policy_version": policy_version,
+        "can_edit": bool(actor.get("is_admin")),
+    }
+
+
+def post_recall_tuning(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
+    actor, store = _require_admin_store(console, session)
+    scope_type = str((params or {}).get("scope_type") or "global").strip().lower()
+    if scope_type not in ("global", "user", "device"):
+        raise V2ApiError("invalid_scope_type", 400)
+    scope_id = "*" if scope_type == "global" else str((params or {}).get("scope_id") or "").strip()
+    if scope_type != "global" and not scope_id:
+        raise V2ApiError("invalid_scope_id", 400)
+
+    reset = bool((params or {}).get("reset"))
+    raw_tuning = None if reset else (params or {}).get("tuning")
+    if not reset and not isinstance(raw_tuning, dict):
+        raise V2ApiError("invalid_recall_tuning", 400)
+    new_tuning = normalize_recall_tuning(raw_tuning)
+
+    existing_row = _exact_scope_policy_row(store, scope_type, scope_id)
+    if existing_row is None and scope_type == "global":
+        eff = get_effective_policy(store, user_id="", device_id="")
+        existing_row = {
+            "excluded_session_ids": list(eff.get("excluded_session_ids") or []),
+            "excluded_workspaces": list(eff.get("excluded_workspaces") or []),
+            "excluded_projects": list(eff.get("excluded_projects") or []),
+            "collectors": list(eff.get("collectors") or ["codex"]),
+            "features": dict(eff.get("features") or {}),
+        }
+    base = existing_row or {
+        "excluded_session_ids": [],
+        "excluded_workspaces": [],
+        "excluded_projects": [],
+        "collectors": ["codex"],
+        "features": {},
+    }
+    features = dict(base.get("features") or {})
+    features["recall_tuning"] = new_tuning
+    try:
+        saved = upsert_policy(
+            store,
+            scope_type=scope_type,
+            scope_id=scope_id,
+            excluded_session_ids=base.get("excluded_session_ids"),
+            excluded_workspaces=base.get("excluded_workspaces"),
+            excluded_projects=base.get("excluded_projects"),
+            collectors=base.get("collectors"),
+            features=features,
+            actor_id=str(actor.get("id") or ""),
+        )
+    except ClientFleetError as exc:
+        raise V2ApiError(str(exc), 400) from None
+    invalidate_recall_tuning_cache()
+    return {
+        "ok": True,
+        "scope_type": scope_type,
+        "scope_id": scope_id,
+        "tuning": new_tuning,
+        "defaults": normalize_recall_tuning(None),
+        "policy_version": int(saved.get("policy_version") or 1),
+        "can_edit": True,
+    }
 
 
 def post_client_fleet_device(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
