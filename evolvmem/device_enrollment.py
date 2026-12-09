@@ -152,7 +152,7 @@ def start_enrollment(
     platform: Any = "",
     client_version: Any = "",
     peer_ip: Any = "",
-    verify_origin: str = "http://192.168.1.135",
+    verify_origin: str = "http://192.168.1.135:9377",
     now: float | None = None,
 ) -> dict[str, Any]:
     did = str(device_id or "").strip()
@@ -163,7 +163,7 @@ def start_enrollment(
     plat = _sanitize_text(platform, 32, "unknown")
     ver = _sanitize_text(client_version, 64, "unknown")
     ip = _sanitize_text(peer_ip, 64, "")
-    origin = str(verify_origin or "http://192.168.1.135").strip().rstrip("/")
+    origin = str(verify_origin or "http://192.168.1.135:9377").strip().rstrip("/")
 
     with _store_lock(store_path):
         doc = _read_store(store_path)

@@ -339,7 +339,7 @@ def make_http_server(runtime, host=None, port=None, *, library_host=None, deadli
             store_path = device_enrollment.default_store_path()
             try:
                 if action == 'start':
-                    verify_origin = os.environ.get('EVOLVMEM_ENROLL_VERIFY_ORIGIN', 'http://192.168.1.135')
+                    verify_origin = os.environ.get('EVOLVMEM_ENROLL_VERIFY_ORIGIN', 'http://192.168.1.135:9377')
                     res = device_enrollment.start_enrollment(
                         store_path,
                         device_id=body.get('device_id'),

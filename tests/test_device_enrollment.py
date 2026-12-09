@@ -127,3 +127,18 @@ def test_deny_and_expiry_and_normalization_and_capacity(tmp_path: Path, monkeypa
     with pytest.raises(de.EnrollmentError) as e_cap:
         de.start_enrollment(store2, device_id="win-cap-over", now=t0)
     assert e_cap.value.status == 503
+
+
+def test_list_releases_snapshot_sorts_numerically(tmp_path: Path) -> None:
+    from evolvmem.client_release import list_releases_snapshot
+
+    rel_dir = tmp_path / "releases"
+    for ver in ("2.0.6-agent.20261203", "2.0.15-agent.20261209", "2.0.14-agent.20261209", "2.0.3-agent.20261129"):
+        (rel_dir / "releases" / ver).mkdir(parents=True)
+    snap = list_releases_snapshot({"EVOLVMEM_CLIENT_RELEASES_DIR": str(rel_dir)})
+    assert [v["version"] for v in snap["versions"]] == [
+        "2.0.15-agent.20261209",
+        "2.0.14-agent.20261209",
+        "2.0.6-agent.20261203",
+        "2.0.3-agent.20261129",
+    ]

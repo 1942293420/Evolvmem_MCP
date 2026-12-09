@@ -389,6 +389,14 @@ def list_releases_snapshot(env: dict[str, Any] | None = None) -> dict[str, Any]:
             except (FileNotFoundError, ClientReleaseError, ValueError, OSError):
                 item["signature_ok"] = False
             versions.append(item)
+    versions.sort(
+        key=lambda item: (
+            tuple(int(n) for n in re.findall(r"\d+", str(item.get("version") or ""))),
+            str(item.get("created_utc") or ""),
+            str(item.get("version") or ""),
+        ),
+        reverse=True,
+    )
     return {
         "configured_dir": str(rel_dir),
         "available": True,

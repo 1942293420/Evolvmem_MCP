@@ -21,7 +21,7 @@ class _DummyLibraryHost:
 @pytest.fixture
 def enroll_lan_server(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("EVOLVMEM_ENROLL_STORE", str(tmp_path / "enroll.json"))
-    monkeypatch.setenv("EVOLVMEM_ENROLL_VERIFY_ORIGIN", "http://192.168.1.135")
+    monkeypatch.delenv("EVOLVMEM_ENROLL_VERIFY_ORIGIN", raising=False)
     srv = make_http_server(None, host="127.0.0.1", port=0, library_host=_DummyLibraryHost(), allow_legacy=False)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -53,7 +53,7 @@ def test_lan_enroll_start_poll_and_security_gates(enroll_lan_server) -> None:
     )
     assert st == 200
     assert started["user_code"]
-    assert started["verification_uri"] == f"http://192.168.1.135/v2/?enroll={started['user_code']}"
+    assert started["verification_uri"] == f"http://192.168.1.135:9377/v2/?enroll={started['user_code']}"
 
     st_p, polled = _post(
         enroll_lan_server,
