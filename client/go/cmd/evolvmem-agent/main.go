@@ -228,6 +228,14 @@ func copyFileVerified(src, dst string) error {
 		return err
 	}
 	sum := sha256.Sum256(raw)
+	if stale, gerr := filepath.Glob(dst + ".old.*"); gerr == nil {
+		for _, p := range stale {
+			_ = os.Remove(p)
+		}
+	}
+	if existingRaw, rerr := os.ReadFile(dst); rerr == nil && sha256.Sum256(existingRaw) == sum {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -240,9 +248,22 @@ func copyFileVerified(src, dst string) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("copy_verify_failed:%s", filepath.Base(dst))
 	}
+	var old string
+	if _, serr := os.Stat(dst); serr == nil {
+		old = fmt.Sprintf("%s.old.%d", dst, time.Now().UnixNano())
+		if rerr := os.Rename(dst, old); rerr != nil {
+			old = ""
+		}
+	}
 	if err := os.Rename(tmp, dst); err != nil {
+		if old != "" {
+			_ = os.Rename(old, dst)
+		}
 		_ = os.Remove(tmp)
 		return err
+	}
+	if old != "" {
+		_ = os.Remove(old)
 	}
 	return nil
 }

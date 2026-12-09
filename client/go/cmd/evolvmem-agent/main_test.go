@@ -164,3 +164,37 @@ func TestRunUninstallCLI(t *testing.T) {
 		t.Fatalf("expected purged clientHome removed")
 	}
 }
+
+func TestCopyFileVerified_SkipsIdenticalAndReplacesChanged(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.exe")
+	dst := filepath.Join(dir, "dst.exe")
+
+	if err := os.WriteFile(src, []byte("payload-v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFileVerified(src, dst); err != nil {
+		t.Fatalf("initial copy failed: %v", err)
+	}
+
+	// Second call with identical content must succeed as no-op without modifying dst.
+	if err := copyFileVerified(src, dst); err != nil {
+		t.Fatalf("identical copy failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "payload-v1" {
+		t.Fatalf("unexpected dst content: %q err=%v", string(got), err)
+	}
+
+	// Changed content replaces dst cleanly.
+	if err := os.WriteFile(src, []byte("payload-v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFileVerified(src, dst); err != nil {
+		t.Fatalf("updated copy failed: %v", err)
+	}
+	got2, err := os.ReadFile(dst)
+	if err != nil || string(got2) != "payload-v2" {
+		t.Fatalf("unexpected updated dst content: %q err=%v", string(got2), err)
+	}
+}
