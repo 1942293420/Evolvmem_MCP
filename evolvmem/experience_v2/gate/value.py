@@ -19,15 +19,15 @@ L2_PREDICT_SYSTEM_PROMPT = (
 )
 
 L2_JUDGE_SYSTEM_PROMPT = (
-    '你是客观盲测评审员，执行「参考解法自身完备性审查 + 对比参考答案与模型盲测答案的一致性判定」。\n'
-    '- consistent 为 true（拦截不入库）仅限三类情况：\n'
-    '  0) 参考解法自身不完备（reason_code="weak_evidence"）：仅审查参考解法，严禁把盲测答案空泛当成参考不完备！'
-    '当且仅当参考解法无具体规则/口径，只写“逐项排查/待确认/尚未实施”等空话，或仅有现象汇报时才判 true；'
-    '对业务/数据/preference/decision 类，只要参考明确给出内部口径、映射优先级、分摊/保留边界或用户固定偏好即为完备，禁按修Bug标准误判 weak_evidence；\n'
-    '  1) 盲测未依赖问题现象剧透，却独立猜中参考的核心私有机制（忽略sha256等兜底，reason_code="common_knowledge"）；\n'
-    '  2) 仅属通用编程/系统常识或Agent调工具语法手滑（reason_code="common_knowledge"）。\n'
-    '- consistent 为 false（放行入库）：盲测只给泛化建议、未猜中参考里的具体内部口径/阈值/店铺/技能边界，或仅复述问题现象剧透词，或与用户确认口径冲突。\n'
-    '仅输出严格单个 JSON 对象：{"consistent": true或false, "reason_code": "common_knowledge或weak_evidence", "confidence": 0.0~1.0, "detail": "<=120字判定说明"}。'
+    '你是严格盲测评审员，执行「正向污染审查 + 去路径化对比参考答案与模型盲测答案的一致性判定」。\n'
+    '- verdict 填 "reject"（拦截不入库）仅限四类：\n'
+    '  0) weak_evidence：参考自身不完备（含“根因未暴露/无法确认/逐项排查/尚未实施”、含“某class/某字段/指定接口”空壳占位词、或仅目录树/一次性磁盘快照）；'
+    '业务/数据/preference/decision 给出明确内部口径/映射优先级/边界即为完备，禁按修Bug标准误判；\n'
+    '  1) one_off_bug：调工具语法手滑（引号/heredoc/python -c/BOM/三元语法错、路径参数拼错、行号写反、非git跑git、Linux脚本跑Windows），夹带本机路径/文件名也必须 reject；\n'
+    '  2) common_knowledge：通用编程/运维常识（如NotADirectoryError、active但403），或AI客户端机制（output.txt、background task、Plan mode、InitializeDefaultDrives）；\n'
+    '  3) common_knowledge：去路径化后盲测未靠剧透即独立猜中参考的核心具体机制（忽略本机路径/行号/sha256）。\n'
+    '- verdict 填 "pass"（放行入库）：具备具体实证根因、内部口径或特定工具/CLI/运行时私有行为（如特定字符截断上限+参数投影、SIGTERM跳过钩子、stdout/stderr分离、跨窗口原型泄漏），且盲测未命中该具体机制或与口径冲突。\n'
+    '仅输出单个 JSON：{"verdict":"reject或pass","reason_code":"common_knowledge|weak_evidence|one_off_bug|task_log","confidence":0.0~1.0,"detail":"<=120字"}。'
 )
 
 
@@ -78,13 +78,19 @@ def _parse_judge_json(raw_text: str) -> tuple[bool, float, str]:
                     obj = parsed
             except ValueError:
                 pass
-    raw_c = obj.get('consistent', False)
-    if isinstance(raw_c, bool):
-        consistent = raw_c
-    elif isinstance(raw_c, str):
-        consistent = raw_c.strip().lower() in ('true', '1', 'yes')
+    raw_v = str(obj.get('verdict') or '').strip().lower()
+    if raw_v in ('reject', 'block', 'drop'):
+        consistent = True
+    elif raw_v in ('pass', 'keep', 'accept'):
+        consistent = False
     else:
-        consistent = bool(raw_c)
+        raw_c = obj.get('consistent', False)
+        if isinstance(raw_c, bool):
+            consistent = raw_c
+        elif isinstance(raw_c, str):
+            consistent = raw_c.strip().lower() in ('true', '1', 'yes')
+        else:
+            consistent = bool(raw_c)
     try:
         conf = max(0.0, min(1.0, float(obj.get('confidence', 0.5))))
     except (TypeError, ValueError):
@@ -129,7 +135,8 @@ def _run_single_tier(
     budget: BudgetConfig | None,
     category: str = '',
     kind: str = '',
-) -> tuple[str, bool, float, str, int]:
+    reusable_experience: str = '',
+) -> tuple[str, bool, float, str, int, str]:
     pred_res = metered_llm(
         track=track,
         stage=f'{stage_prefix}_predict',
@@ -148,8 +155,9 @@ def _run_single_tier(
         transport=transport,
     )
     meta_prefix = f'分类/类型: {category or "未指定"}/{kind or "未指定"}\n' if (category or kind) else ''
+    reus_line = f'\n参考可复用规则: {reusable_experience.strip()}' if reusable_experience and reusable_experience.strip() else ''
     judge_user = _clip_tokens(
-        f'{meta_prefix}{blind_prompt}\n参考解法: {solution.strip()}\n模型盲测答案: {pred_res.text.strip()}',
+        f'{meta_prefix}{blind_prompt}\n参考解法: {solution.strip()}{reus_line}\n模型盲测答案: {pred_res.text.strip()}',
         780,
     )
     judge_res = metered_llm(
@@ -171,9 +179,7 @@ def _run_single_tier(
     )
     consistent, conf, detail = _parse_judge_json(judge_res.text)
     reason = _parse_judge_reason(judge_res.text)
-    if consistent and reason == 'weak_evidence' and not detail.startswith('[incomplete]'):
-        detail = f'[incomplete] {detail}'[:200]
-    return pred_res.text.strip(), consistent, conf, detail, (pred_res.total_tokens + judge_res.total_tokens)
+    return pred_res.text.strip(), consistent, conf, detail, (pred_res.total_tokens + judge_res.total_tokens), reason
 
 
 def assess_value_cascade(
@@ -194,13 +200,14 @@ def assess_value_cascade(
     budget: BudgetConfig | None = None,
     category: str = '',
     kind: str = '',
+    reusable_experience: str = '',
 ) -> L2ValueOutcome:
     """Cascade counterfactual value test: L2a (flash) -> L2b (strong model only on L2a miss)."""
     if estimate_tokens(L2_PREDICT_SYSTEM_PROMPT) > STATIC_PROMPT_MAX_TOKENS or estimate_tokens(L2_JUDGE_SYSTEM_PROMPT) > STATIC_PROMPT_MAX_TOKENS:
         raise ValueError('static_prompt_exceeds_600_tokens')
 
     blind_prompt = _build_blind_problem_prompt(problem, scope)
-    flash_pred, flash_hit, flash_conf, flash_detail, flash_toks = _run_single_tier(
+    flash_pred, flash_hit, flash_conf, flash_detail, flash_toks, flash_reason = _run_single_tier(
         conn,
         stage_prefix='l2a',
         model=flash_model,
@@ -215,17 +222,22 @@ def assess_value_cascade(
         budget=budget,
         category=category,
         kind=kind,
+        reusable_experience=reusable_experience,
     )
     if flash_hit:
-        f_reason = 'weak_evidence' if flash_detail.startswith('[incomplete]') else 'common_knowledge'
-        f_clean_det = flash_detail[len('[incomplete] '):] if flash_detail.startswith('[incomplete] ') else flash_detail
+        f_reason = flash_reason or 'common_knowledge'
+        default_det = {
+            'weak_evidence': '缺少完整根因与已验证解法',
+            'one_off_bug': '属于工具手滑或单次操作失误',
+            'task_log': '属于一次性任务过程记录',
+        }.get(f_reason, 'flash 盲测直接命中，判为通用常识')
         dec_l2a = {
             'layer': 'L2a',
             'verdict': 'reject',
             'reason_code': f_reason,
             'confidence': flash_conf,
             'judge_model': flash_model,
-            'detail': (f_clean_det or ('缺少完整根因与已验证解法' if f_reason == 'weak_evidence' else 'flash 盲测直接命中，判为通用常识'))[:200],
+            'detail': (flash_detail or default_det)[:200],
             'meta': {'blind_prompt': blind_prompt, 'model_prediction': flash_pred, 'tokens_used': flash_toks},
         }
         return L2ValueOutcome(
@@ -251,7 +263,7 @@ def assess_value_cascade(
         'detail': (flash_detail or 'flash 盲测未命中，移交强模型复核')[:200],
         'meta': {'blind_prompt': blind_prompt, 'model_prediction': flash_pred, 'tokens_used': flash_toks},
     }
-    strong_pred, strong_hit, strong_conf, strong_detail, strong_toks = _run_single_tier(
+    strong_pred, strong_hit, strong_conf, strong_detail, strong_toks, strong_reason = _run_single_tier(
         conn,
         stage_prefix='l2b',
         model=strong_model,
@@ -266,17 +278,22 @@ def assess_value_cascade(
         budget=budget,
         category=category,
         kind=kind,
+        reusable_experience=reusable_experience,
     )
     if strong_hit:
-        s_reason = 'weak_evidence' if strong_detail.startswith('[incomplete]') else 'common_knowledge'
-        s_clean_det = strong_detail[len('[incomplete] '):] if strong_detail.startswith('[incomplete] ') else strong_detail
+        s_reason = strong_reason or 'common_knowledge'
+        default_det = {
+            'weak_evidence': '缺少完整根因与已验证解法',
+            'one_off_bug': '属于工具手滑或单次操作失误',
+            'task_log': '属于一次性任务过程记录',
+        }.get(s_reason, '强模型盲测命中，模型本身可推导出解法')
         dec_l2b = {
             'layer': 'L2b',
             'verdict': 'reject',
             'reason_code': s_reason,
             'confidence': strong_conf,
             'judge_model': strong_model,
-            'detail': (s_clean_det or ('缺少完整根因与已验证解法' if s_reason == 'weak_evidence' else '强模型盲测命中，模型本身可推导出解法'))[:200],
+            'detail': (strong_detail or default_det)[:200],
             'meta': {'blind_prompt': blind_prompt, 'model_prediction': strong_pred, 'flash_prediction': flash_pred, 'tokens_used': strong_toks},
         }
         return L2ValueOutcome(
@@ -331,7 +348,7 @@ def run_l2_value_gate(
     """Run L2a->L2b value gate on an existing proposal and record proposal_decisions."""
     row = conn.execute(
         """
-        SELECT owner_id, category, COALESCE(kind, ''), problem, solution, scope, session_id, source_track
+        SELECT owner_id, category, COALESCE(kind, ''), problem, solution, reusable_experience, scope, session_id, source_track
         FROM experience_proposals
         WHERE uid = %s
         FOR UPDATE
@@ -341,7 +358,7 @@ def run_l2_value_gate(
     if row is None:
         raise ValueError(f'proposal_not_found: {proposal_uid}')
 
-    owner_id, category, kind, problem, solution, scope_raw, session_id, track = row
+    owner_id, category, kind, problem, solution, reusable, scope_raw, session_id, track = row
     scope = json.loads(scope_raw) if isinstance(scope_raw, str) else (scope_raw or {})
     outcome = assess_value_cascade(
         conn,
@@ -360,6 +377,7 @@ def run_l2_value_gate(
         budget=budget,
         category=category or '',
         kind=kind or '',
+        reusable_experience=reusable or '',
     )
 
     last_decision_id = ''

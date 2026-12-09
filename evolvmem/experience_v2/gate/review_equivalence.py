@@ -86,7 +86,8 @@ def certify(conn, uid, owner, fields, nearby, *, track, session, proposer, model
         try:
             result=metered_llm(conn=conn,owner_id=owner,proposal_uid=uid,track=track,session_id=session,
                 stage='review_equivalence',model=model,messages=[{'role':'system','content':PROMPT},
-                {'role':'user','content':data}],max_output_tokens=300,budget=budget,transport=transport)
+                {'role':'user','content':data}],max_output_tokens=1536 if 'reasoner' in str(model or '').casefold() else 300,
+                budget=budget,transport=transport)
             raw=result.text.strip()
             fenced=re.fullmatch(r'```(?:json)?\s*([\s\S]*?)\s*```',raw,re.I)
             obj=json.loads(fenced[1] if fenced else raw)

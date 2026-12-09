@@ -97,6 +97,18 @@ class _LazyEmbedder:
 DEFAULT_JUDGE_MODEL = 'deepseek-chat'
 
 
+def configured_pipeline_models() -> tuple[str, str, str]:
+    """Resolve (flash_model, strong_model, judge_model) ensuring judge != proposer."""
+    from evolvmem.experience_v2.control.agent_identity import normalize_model_name
+
+    flash = (os.environ.get('EVOLVMEM_EXP_FLASH_MODEL') or '').strip() or 'deepseek-chat'
+    strong = (os.environ.get('EVOLVMEM_EXP_STRONG_MODEL') or '').strip() or 'deepseek-chat'
+    judge = (os.environ.get('EVOLVMEM_EXP_JUDGE_MODEL') or '').strip() or 'deepseek-reasoner'
+    if normalize_model_name(judge) == normalize_model_name(flash):
+        judge = 'deepseek-reasoner' if normalize_model_name(flash) != 'deepseek-reasoner' else 'deepseek-chat'
+    return flash, strong, judge
+
+
 def select_endpoint(endpoints, model: str, fallbacks: tuple[str, ...]) -> LlmEndpoint | None:
     pool = [ep for ep in endpoints.values() if ep is not None]
     prefix = model.split('-', 1)[0].casefold()
@@ -553,12 +565,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 default_data_dir=data_dir,
                 fallback_owner_resolver=resolve_owner_id,
             )
+        flash_model, strong_model, judge_model = configured_pipeline_models()
         if len(targets) == 1:
             target = targets[0]
             reader = _open_target_history_reader(target, default_data_dir=data_dir, cand_env=cand_env, policy=policy)
             result = run_live_pipeline_tick(
                 conn, history_reader=reader, since=since_dt.isoformat(), owner_id=target.owner_id, policy=policy,
-                limit=args.limit, data_dir=target.data_dir or data_dir, ticket_secret=settings.ticket_secret,
+                limit=args.limit, flash_model=flash_model, strong_model=strong_model, judge_model=judge_model,
+                data_dir=target.data_dir or data_dir, ticket_secret=settings.ticket_secret,
                 completed_habit_scan=habit_scans.get(target.owner_id),
                 deadline=deadline, full_rescan=args.full_rescan,
             )
@@ -573,7 +587,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reader = _open_target_history_reader(target, default_data_dir=data_dir, cand_env=cand_env, policy=policy)
                 results[target.owner_id] = run_live_pipeline_tick(
                     conn, history_reader=reader, since=since_dt.isoformat(), owner_id=target.owner_id, policy=policy,
-                    limit=args.limit, data_dir=target.data_dir or data_dir, ticket_secret=settings.ticket_secret,
+                    limit=args.limit, flash_model=flash_model, strong_model=strong_model, judge_model=judge_model,
+                    data_dir=target.data_dir or data_dir, ticket_secret=settings.ticket_secret,
                     completed_habit_scan=habit_scans.get(target.owner_id),
                     deadline=deadline, full_rescan=args.full_rescan,
                 )

@@ -32,12 +32,16 @@ def _auto_admit_min_confidence() -> float:
     return min(1.0, max(0.0, v))
 
 L3_SYSTEM_PROMPT = (
-    '你是经验关系对账裁判。对比新提议与候选已有经验，给出唯一关系分类，严禁物理覆盖旧经验。\n'
-    '可选 relation：duplicate（同一事实，合并证据）、refines（新条目细化旧条目触发条件）、'
-    'scope_split（适用环境/系统分化，双方并存）、outdated（环境或版本演进导致旧条过时）、'
-    'refuted（旧条目根本前提错误，须额外生成误区条目）、contested（存在真实未决分歧，保留双方）、'
-    'none（与全部候选均无实质关联，作为独立新经验保留，target_note_id 留空）。\n'
-    '仅输出严格单个 JSON 对象：{"relation":"...","target_note_id":"...",'
+    '你是严格经验关系对账裁判。对比新提议与候选已有经验，给出唯一关系分类，严禁物理覆盖旧经验。\n'
+    '可选 relation：\n'
+    '- duplicate：同一底层机制/报错/操作约束（即使换了项目名、路径、文件名或不同措辞，只要未新增实质例外条件或不同结论，一律判 duplicate 合并证据，严禁判 refines/none 重复新建！）；\n'
+    '- refines：在旧条同一机制上明确补充了新的实质前提、参数或边界；\n'
+    '- scope_split：适用环境/系统/项目分化，双方并存；\n'
+    '- outdated：环境或版本演进导致旧条过时；\n'
+    '- refuted：旧条根本前提错误，须额外生成误区条目；\n'
+    '- contested：新旧对同一场景给出相反做法且未划清作用域，保留双方待核；\n'
+    '- none：与全部候选均无实质关联，作为独立新经验保留，target_note_id 留空。\n'
+    '仅输出严格单个 JSON：{"relation":"...","target_note_id":"...",'
     '"confidence":0.0~1.0,"reason":"<=120字",'
     '"incumbent_scope":{},"challenger_scope":{},'
     '"misbelief_problem":"<=40字","misbelief_solution":"<=90字",'
@@ -71,7 +75,7 @@ def _parse_l3_json(raw_text: str) -> dict[str, Any]:
     return {}
 
 
-def _fetch_candidates(conn, *, owner_id: str, category: str, embedding: Any, limit: int = 5) -> list[dict[str, Any]]:
+def _fetch_candidates(conn, *, owner_id: str, category: str, embedding: Any, limit: int = 8) -> list[dict[str, Any]]:
     if embedding is not None:
         rows = conn.execute(
             """
@@ -169,7 +173,7 @@ def assess_l3_shadow(
         model=judge_model,
         messages=[{'role': 'system', 'content': L3_SYSTEM_PROMPT}, {'role': 'user', 'content': user_prompt}],
         session_id=session_id,
-        max_output_tokens=600,
+        max_output_tokens=2048 if 'reasoner' in str(judge_model or '').casefold() else 600,
         conn=conn,
         owner_id=owner_id,
         proposal_uid=proposal_uid,
@@ -455,6 +459,8 @@ def run_l3_reconcile_gate(
                 hold = 'protected'
             elif any(r['needs_check'] for r in refs):
                 hold = 'needs_check'
+            elif rel == 'refines' and not user_confirmed:
+                hold = 'refines_requires_review'
             elif float(judgment['confidence']) < _auto_admit_min_confidence():
                 hold = 'low_confidence'
             if hold:

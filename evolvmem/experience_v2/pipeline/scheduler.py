@@ -338,6 +338,9 @@ class PipelineScheduler:
                     owner_id=self.owner_id,
                     is_shadow=True,
                     budget=self.budget,
+                    category=p.get('category', ''),
+                    kind=p.get('kind', ''),
+                    reusable_experience=p.get('reusable_experience', ''),
                 )
                 toks += l2.tokens_used
                 layer, verdict, reason = l2.layer, l2.verdict, (l2.reason_code or '')

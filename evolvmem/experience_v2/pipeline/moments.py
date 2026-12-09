@@ -10,7 +10,37 @@ from evolvmem.experience_v2.llm_meter import estimate_tokens
 from evolvmem.experience_v2.pipeline.events import ParsedSessionEvents, strip_code_blocks
 
 _ROUTINE_CMD_RE = re.compile(
-    r"(?:^\s*(?:git\s+(?:status|diff|log|branch)|ls\b|pwd\b|echo\b)|tab\.getScreenshot|cua\.getState|tools\.clock__|tools\.write_stdin)",
+    r"(?:^\s*(?:git\s+(?:status|diff|log|branch)|ls\b|pwd\b|echo\b|Get-ChildItem\b|Select-String\b|dir\b)|"
+    r"tab\.getScreenshot|cua\.getState|tools\.clock__|tools\.write_stdin|manage_task\b)",
+    re.IGNORECASE,
+)
+
+# Client/shell boilerplate lines that drown real tracebacks when tool results are clipped.
+_HARNESS_BOILERPLATE_LINE_RE = re.compile(
+    r"(?:InitializeDefaultDrives\s+operation\s+on\s+the\s+FileSystem\s+provider\s+failed|"
+    r"The\s+tool's\s+output\s+was\s+truncated\s+due\s+to\s+being\s+too\s+long|"
+    r"You\s+can\s+find\s+the\s+full\s+output\s+in\s+a\s+file\s+at\s+file:///|"
+    r"Here\s+is\s+a\s+preview\s+with\s+the\s+middle\s+of\s+the\s+output\s+truncated|"
+    r"Tool\s+is\s+running\s+as\s+a\s+background\s+task\s+with\s+task\s+id|"
+    r"\.system_generated[/\\]steps[/\\]\d+[/\\]output\.txt)",
+    re.IGNORECASE,
+)
+
+# Tool-invocation typos and client-harness noise that are NOT engineering pitfalls when no code edit fixed them.
+_PURE_HARNESS_NOISE_RE = re.compile(
+    r"(?:InitializeDefaultDrives\s+operation\s+on\s+the\s+FileSystem\s+provider\s+failed|"
+    r"invalid\s+line\s+range|StartLine\s*>\s*EndLine|"
+    r"task\s+is\s+not\s+running\s*\(status:\s*DONE\)|"
+    r"exec\s+cell\s+\d+\s+not\s+found|"
+    r"Tool\s+is\s+running\s+as\s+a\s+background\s+task|"
+    r"approval\s+request\s+failed|pre-tool\s+hook)",
+    re.IGNORECASE,
+)
+
+_TYPO_FUMBLE_OUTPUT_RE = re.compile(
+    r"(?:ParameterBindingException|ParserError|Unexpected\s+token|"
+    r"fatal:\s*not\s+a\s+git\s+repository|Cannot\s+find\s+path|"
+    r"file\s+does\s+not\s+exist|No\s+such\s+file\s+or\s+directory)",
     re.IGNORECASE,
 )
 
@@ -43,6 +73,46 @@ def _clip_line(text: str, limit: int = 260) -> str:
     return clean if len(clean) <= limit else clean[: limit - 3] + "..."
 
 
+def _strip_harness_boilerplate(text: str) -> str:
+    kept = [ln for ln in str(text or "").splitlines() if not _HARNESS_BOILERPLATE_LINE_RE.search(ln)]
+    return "\n".join(kept).strip()
+
+
+def _clip_tool_result(text: str, limit: int = 640) -> str:
+    """Strip client boilerplate and preserve head + tail so tracebacks at the end are never lost."""
+    cleaned = _strip_harness_boilerplate(text)
+    single = " ".join(cleaned.split())
+    if not single:
+        single = " ".join(str(text or "").split())
+    if len(single) <= limit:
+        return single
+    head_len = min(200, limit // 3)
+    tail_len = max(120, limit - head_len - 13)
+    return f"{single[:head_len]} ...[tail]... {single[-tail_len:]}"
+
+
+def _is_harness_fumble_outcome(outcome: Any, *, has_code_edit: bool = False) -> bool:
+    """Return True if a tool error is pure client-harness boilerplate or an unedited CLI syntax/path typo."""
+    raw = str(getattr(outcome, "output_excerpt", "") or "")
+    sig = str(getattr(outcome, "error_signature", "") or "")
+    cmd = str(getattr(outcome, "command_or_target", "") or "")
+    blob = f"{sig}\n{raw}"
+    # If boilerplate stripping removes everything meaningful, it was pure provider/harness noise.
+    if _PURE_HARNESS_NOISE_RE.search(blob):
+        stripped = _strip_harness_boilerplate(raw)
+        if not stripped or not any(ch.isalnum() for ch in stripped):
+            return True
+        if re.search(r"invalid\s+line\s+range|task\s+is\s+not\s+running|exec\s+cell\s+\d+\s+not\s+found|approval\s+request\s+failed|pre-tool\s+hook", blob, re.IGNORECASE):
+            return True
+    if not has_code_edit and _TYPO_FUMBLE_OUTPUT_RE.search(blob):
+        # Routine directory/git/read typo without any file edit is a classic agent tool_fumble.
+        if _ROUTINE_CMD_RE.search(cmd) or re.search(r"\b(?:read_file|write_file|edit_file|git\s+status|Select-String|Get-ChildItem)\b", cmd, re.IGNORECASE):
+            return True
+        if re.search(r"ParameterBindingException|ParserError|Unexpected\s+token|fatal:\s*not\s+a\s+git\s+repository", blob, re.IGNORECASE):
+            return True
+    return False
+
+
 def _build_window_snippet(
     parsed: ParsedSessionEvents,
     start_idx: int,
@@ -66,7 +136,7 @@ def _build_window_snippet(
             lines.append(f"[{idx}] call {ev.get('tool')}: {_clip_line(str(target), 180)}")
         elif k == "tool_result":
             rc = ev.get("exit_code")
-            lines.append(f"[{idx}] result exit={rc}: {_clip_line(str(ev.get('text') or ''), 240)}")
+            lines.append(f"[{idx}] result exit={rc}: {_clip_tool_result(str(ev.get('text') or ''), 640)}")
 
     text = "\n".join(lines)
     while estimate_tokens(text) > max_snippet_tokens and len(lines) > 2:
@@ -141,6 +211,8 @@ def detect_key_moments(parsed: ParsedSessionEvents, max_snippet_tokens: int = 30
             continue
         near = (ok.event_index - err.event_index) <= 15
         edited = any(err.event_index < fe.event_index < ok.event_index for fe in parsed.file_edits)
+        if _is_harness_fumble_outcome(err, has_code_edit=edited):
+            continue
         if near or edited:
             add(
                 "fail_to_success",
@@ -183,7 +255,7 @@ def detect_key_moments(parsed: ParsedSessionEvents, max_snippet_tokens: int = 30
 
     if not has_f2s:
         for o in outcomes:
-            if o.is_error and o.error_signature:
+            if o.is_error and o.error_signature and not _is_harness_fumble_outcome(o, has_code_edit=False):
                 add("external_surprise", f"External failure: {o.error_signature}", o.event_index, o.event_index, 0.78)
                 break
 

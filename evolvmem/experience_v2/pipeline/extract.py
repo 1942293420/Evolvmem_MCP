@@ -19,19 +19,18 @@ _FENCE_RE = re.compile(r'^\s*```(?:json)?\s*|\s*```\s*\Z', re.IGNORECASE)
 _WS_RE = re.compile(r'\s+')
 
 EXTRACT_SYSTEM_PROMPT = (
-    '你是经验提炼器。逐句阅读片段，先回答：删掉交办和完成回执，下次遇到同一场景还能从原文学到什么？\n'
-    '【值得记】内部口径、编码归属、分摊规则、系统状态与切换条件、检索或核对规程、用户纠偏与偏好。'
-    '写明固定对应或约定沿用时，保留具体值与范围，skip_reason 填空字符串。\n'
-    '【不值得记】：\n'
-    '- tool_fumble：调工具/脚本手滑（apply_patch行不匹配、超长os error 206、引号SyntaxError、JSON.parse报错、路径不一致、GUI坐标点击）；\n'
-    '- task_log：仅派活/回执/单次统计可跳过（若含固定口径则提炼口径）；\n'
-    '- common_knowledge：通用编程/系统常识；\n'
-    '- one_off_bug：已修局部行号笔误。\n'
-    '【防剧透铁律】：problem只写「场景+表象或待定问题」（<=100字），严禁写入“用户要求改为…”、最终结论、路由目标、表名/阈值或解法，确保勿剧透！\n'
+    '你是经验提炼器。先问：删掉交办和回执，下次同场景还能从原文学到什么？\n'
+    '【值得记】内部口径、编码归属、分摊规则、系统状态与切换条件、核对规程、用户纠偏与偏好；保留具体值与范围，skip_reason 填空。\n'
+    '【不值得记（一律跳过）】：\n'
+    '- tool_fumble：调工具手滑（apply_patch行不匹配、os error 206、引号/heredoc/python -c/BOM/三元语法错、路径参数拼错、StartLine写反、非git跑git、Linux脚本跑Windows）；\n'
+    '- harness_noise：客户端自身机制（output.txt截断落盘、background task、manage_task DONE、Plan mode、PowerShell InitializeDefaultDrives噪音）；\n'
+    '- hollow_or_unknown：根因被截断/“无法确认”、仅剩“某class/某字段/两个指定接口”空壳占位词，或目录树/某天磁盘快照；\n'
+    '- task_log：仅派活/回执/单次统计（含固定口径则只提炼口径）；common_knowledge：通用编程/系统常识；one_off_bug：已修局部笔误。\n'
+    '【防剧透与完整句】：problem只写「场景+表象」(<=100字，勿剧透根因结论解法)；reusable_experience写完整闭环规则(<=110字)，禁残句或仅写“适用前提：…”。\n'
     '仅输出单个JSON，保留填完整，跳过填skip_reason（类型:原因）其余留空：\n'
     f'{{"skip_reason":"","category":"{"|".join(CATEGORIES)}",'
-    '"problem":"<=100字场景表象(勿剧透根因结论解法)","solution":"<=200字真实根因与具体做法",'
-    '"reusable_experience":"<=100字带适用前提的规则","kind":"env_fact|pitfall|procedure|preference|decision",'
+    '"problem":"<=100字场景表象(勿剧透根因结论解法)","solution":"<=220字真实根因与具体做法",'
+    '"reusable_experience":"<=110字完整闭环规则","kind":"env_fact|pitfall|procedure|preference|decision",'
     '"misbelief":"<=140字当时误以为何，无则留空","scope":{}}。scope只写有依据条件，报错签名由程序核实。'
 )
 
@@ -62,19 +61,37 @@ class HistoryReaderEvidenceVerifier:
         return True, 'ok'
 
 
-def _clean_line(text: Any, limit: int) -> str:
+def _has_balanced_delimiters(text: str) -> bool:
+    for left, right in (('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')):
+        if text.count(left) != text.count(right):
+            return False
+    return True
+
+
+def _clean_line(text: Any, limit: int, *, preserve_truncation_marker: bool = False) -> str:
     single = _WS_RE.sub(' ', str(text or '')).strip()
     if len(single) <= limit:
         return single
     cut = single[:limit]
-    floor = max(1, int(limit * 0.65))
-    for sep in ('。', '；', '，', ';', ',', ' '):
+    floor = max(1, int(limit * 0.55))
+    # Only snap silently to a real sentence boundary with balanced delimiters so
+    # we never smuggle dangling fragments past L0 truncation checks.
+    for sep in ('。', '！', '？', '；', ';'):
         pos = cut.rfind(sep)
         if pos >= floor:
+            cand = cut[: pos + 1].rstrip()
+            if _has_balanced_delimiters(cand):
+                return cand
+    if preserve_truncation_marker:
+        body = cut[: max(1, limit - 1)].rstrip(' ，,;；。. ')
+        return f'{body}…'
+    for sep in ('，', ',', ' '):
+        pos = cut.rfind(sep)
+        if pos >= max(1, int(limit * 0.65)):
             return cut[:pos].rstrip(' ，,;；。. ')
     if cut[-1].isascii() and cut[-1].isalnum() and len(single) > limit and single[limit].isascii() and single[limit].isalnum():
         trimmed = re.sub(r'[A-Za-z0-9_]+$', '', cut).rstrip(' ，,;；.-_')
-        if len(trimmed) >= floor:
+        if len(trimmed) >= max(1, int(limit * 0.65)):
             return trimmed
     return cut.rstrip(' ，,;；。. ')
 
@@ -193,8 +210,8 @@ def extract_moment(
 
     skip_reason = _clean_line(obj.get('skip_reason'), 160)
     problem = _clean_line(obj.get('problem'), L0_LIMITS['problem'])
-    solution = _clean_line(obj.get('solution'), L0_LIMITS['solution'])
-    reusable = _clean_line(obj.get('reusable_experience'), L0_LIMITS['reusable_experience'])
+    solution = _clean_line(obj.get('solution'), L0_LIMITS['solution'], preserve_truncation_marker=True)
+    reusable = _clean_line(obj.get('reusable_experience'), L0_LIMITS['reusable_experience'], preserve_truncation_marker=True)
     if skip_reason or not (problem and solution and reusable):
         return ExtractionResult(
             moment_id=moment.moment_id,
@@ -207,7 +224,14 @@ def extract_moment(
 
     category = str(obj.get('category') or '').strip()
     if category not in CATEGORIES:
-        category = '系统环境经验'
+        return ExtractionResult(
+            moment_id=moment.moment_id,
+            skipped=True,
+            skip_reason=f'invalid_category:{category[:32]}',
+            payload={},
+            tokens_used=llm_res.total_tokens,
+            call_id=llm_res.call_id,
+        )
     kind = str(obj.get('kind') or '').strip()
     if kind not in VALID_EXTRACT_KINDS:
         kind = 'pitfall'

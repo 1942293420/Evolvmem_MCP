@@ -65,12 +65,51 @@ _SECRET_RES = (
 _PTR_RE = re.compile(r'^(archive|session|context|event):([A-Za-z0-9._:-]{1,128})\Z')
 _WS_NORM_RE = re.compile(r'\s+')
 _TRUNCATED_TAIL_RE = re.compile(r'(?:…|\.{3,})\s*$')
+_DANGLING_TAIL_RE = re.compile(
+    r'(?:(?<![参添增叠累])(?:与|和|及|或|加|的|将|把|以及|并且|配合|包括)\s*$|'
+    r'\s--?[A-Za-z][A-Za-z0-9_-]*\s*$|'
+    r'[\\,，、：:（(\[]\s*$)'
+)
+_PREMISE_ONLY_RE = re.compile(r'^适用前提[:：][^。；，,;:：]+$')
 _SPECULATIVE_HEAD_RE = re.compile(r'^(?:推测|猜测|初步推测|初步判断)[:：]')
 _INCOMPLETE_BODY_RE = re.compile(
     r'(?:正式优化尚未实施|优化尚未实施|尚未实施优化|未验证优化效果|本轮只做核查|仅做核查|'
     r'本轮未改代码|未改代码|现有日志还不能精确区分|正在补修并复测|尚未安装或试跑|'
-    r'仅完成文档和源码评估|待进一步排查|暂未修复|本次未改动线上页面)'
+    r'仅完成文档和源码评估|待进一步排查|暂未修复|本次未改动线上页面|'
+    r'根因未在片段中(?:暴露|体现|明确|给出)|原因未在片段中|'
+    r'真实根因(?:未知|无法确认|未暴露|未体现)|'
+    r'(?:Traceback|报错|输出)被截断[，,、）)]*(?:无法确认|无法定位|看不到完整报错)|'
+    r'属(?:于)?工具调用手滑)'
 )
+_HOLLOW_PLACEHOLDER_RE = re.compile(
+    r'(?:(?:禁用|使用|修改|替换|保持|调用|去掉|新增)某\s*(?:class|控件|字段|接口|方法|组件|表|参数)|'
+    r'(?:同时)?调用两个指定接口|通过指定机制完成|用指定替代写法|'
+    r'若某字段存在.{0,12}以其值作为对应字段)'
+)
+_HARNESS_NOISE_RE = re.compile(
+    r'(?:\.system_generated[/\\]steps[/\\]|'
+    r'Tool\s+is\s+running\s+as\s+a\s+background\s+task|'
+    r'task\s+is\s+not\s+running\s*\(status:\s*DONE\)|'
+    r'InitializeDefaultDrives|'
+    r'exec\s+cell\s+\d+\s+not\s+found|'
+    r'StartLine\s*<=\s*EndLine|invalid\s+line\s+range|'
+    r'Plan\s+mode.*(?:禁止\s*write_file|write_file.*拒绝|pre-tool\s+hook))',
+    re.IGNORECASE,
+)
+
+
+def _has_broken_truncation(text: str, *, is_reusable: bool = False) -> bool:
+    s = str(text or '').strip()
+    if not s:
+        return False
+    if _TRUNCATED_TAIL_RE.search(s) or _DANGLING_TAIL_RE.search(s):
+        return True
+    for left, right in (('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')):
+        if s.count(left) > s.count(right):
+            return True
+    if is_reusable and _PREMISE_ONLY_RE.fullmatch(s):
+        return True
+    return False
 
 
 class EvidenceVerifier(Protocol):
@@ -230,15 +269,21 @@ def evaluate_l0_fields(
     if len(norm_p) >= 4 and (norm_p == norm_r or norm_p == norm_s):
         return 'reject', 'weak_evidence', '可复用原则或解法仅机械复读问题标题，缺少独立结论与答案'
 
-    if _TRUNCATED_TAIL_RE.search(solution) or _TRUNCATED_TAIL_RE.search(reusable):
-        return 'reject', 'weak_evidence', '解法或可复用原则被机械截断成残句，缺少完整闭环结论'
+    if _has_broken_truncation(solution) or _has_broken_truncation(reusable, is_reusable=True):
+        return 'reject', 'weak_evidence', '解法或可复用原则被截断成残句或缺少规则正文，缺少完整闭环结论'
 
     if (
         _SPECULATIVE_HEAD_RE.search(solution)
         or _SPECULATIVE_HEAD_RE.search(reusable)
         or any(_INCOMPLETE_BODY_RE.search(t) for t in (problem, solution, reusable))
     ):
-        return 'reject', 'weak_evidence', '仅含未验证推测或半程核查记录，缺少最终根因与已验证解法'
+        return 'reject', 'weak_evidence', '仅含未验证推测、工具手滑自述或半程核查记录，缺少最终根因与已验证解法'
+
+    if any(_HOLLOW_PLACEHOLDER_RE.search(t) for t in (problem, solution, reusable)):
+        return 'reject', 'weak_evidence', '含“某class/指定接口/某字段”等脱敏空壳占位词，缺少具体可执行对象'
+
+    if any(_HARNESS_NOISE_RE.search(t) for t in (problem, solution, reusable)):
+        return 'reject', 'one_off_bug', '属于 AI 客户端运行机制噪音或单次工具调用手滑，不入经验库'
 
     evidence = proposal.get('evidence') or []
     if require_evidence:

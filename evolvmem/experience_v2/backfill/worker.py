@@ -26,6 +26,7 @@ from evolvmem.experience_v2.pipeline.live_worker import (
     _LazyEmbedder,
     _resolve_transports,
     _try_parse_utc,
+    configured_pipeline_models,
     parse_utc_timestamp,
     resolve_owner_id,
 )
@@ -285,6 +286,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             default_data_dir=data_dir,
             fallback_owner_resolver=resolve_owner_id,
         )
+        flash_model, strong_model, judge_model = configured_pipeline_models()
         if len(targets) == 1:
             target = targets[0]
             reader = _open_target_history_reader(target, default_data_dir=data_dir, cand_env=cand_env, policy=policy)
@@ -298,6 +300,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 project=args.project,
                 max_sessions=args.max_sessions,
                 enforce_night_window=enforce_night_window,
+                flash_model=flash_model,
+                strong_model=strong_model,
+                judge_model=judge_model,
                 data_dir=target.data_dir or data_dir,
                 ticket_secret=settings.ticket_secret,
             )
@@ -319,6 +324,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     project=args.project,
                     max_sessions=args.max_sessions,
                     enforce_night_window=enforce_night_window,
+                    flash_model=flash_model,
+                    strong_model=strong_model,
+                    judge_model=judge_model,
                     data_dir=target.data_dir or data_dir,
                     ticket_secret=settings.ticket_secret,
                 )
