@@ -5,6 +5,7 @@ import argparse
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import inspect
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from evolvmem.experience_v2.llm_meter import (
 )
 from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings, open_experience_conn
 from evolvmem.experience_v2.pipeline.history_reader import HistoryReader, HistorySessionSummary, SqliteHistoryReader, open_history_reader
+from evolvmem.experience_v2.pipeline.multi_owner import OwnerHistoryTarget, discover_enabled_owners
 from evolvmem.experience_v2.pipeline.scheduler import DEFAULT_PIPELINE_VERSION, PipelineScheduler, evaluate_circuit_breaker
 from evolvmem.experience_v2.pipeline.worker_transaction import DeadlockDetected, run_source_transaction
 from evolvmem.experience_v2.pipeline import live_sources
@@ -447,6 +449,35 @@ def run_live_pipeline_tick(
     return summary
 
 
+def _open_target_history_reader(
+    target: OwnerHistoryTarget,
+    *,
+    default_data_dir: Path,
+    cand_env: str,
+    policy: ProductPolicy,
+) -> HistoryReader:
+    target_dir = target.data_dir or default_data_dir
+    if cand_env:
+        cand_path = Path(cand_env).expanduser()
+    else:
+        cand_path = target_dir / 'candidate.db'
+    kwargs: dict[str, Any] = {
+        'candidate_db': cand_path if cand_path.is_file() else None,
+        'library': 'personal',
+        'policy': policy,
+    }
+    try:
+        params = inspect.signature(open_history_reader).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_var_kw or 'owner_id' in params:
+        kwargs['owner_id'] = target.owner_id
+    if accepts_var_kw or 'pg_dbname' in params:
+        kwargs['pg_dbname'] = target.pg_dbname
+    return open_history_reader(target_dir, **kwargs)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for scheduled Stage 3 live pipeline ticks."""
     parser = argparse.ArgumentParser(description='Stage 3 live pipeline periodic tick worker')
@@ -454,6 +485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--limit', type=int, default=30, help='Maximum active sessions to process per tick')
     parser.add_argument('--habits-only', action='store_true', help='Check repeated user corrections without running model extraction')
     parser.add_argument('--full-rescan', action='store_true', help='Ignore scan watermark and scan all sessions since --since')
+    parser.add_argument('--owner-id', default=None, help='Optional single owner_id; defaults to all enabled owners')
     parser.add_argument('--data-dir', default='~/.claude/evolvmem', help='EvolvMem data directory')
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -466,36 +498,100 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     data_dir = Path(args.data_dir).expanduser()
     cand_env = (os.environ.get('EVOLVMEM_HISTORY_CANDIDATE_DB') or '').strip()
-    candidate_db = Path(cand_env).expanduser() if cand_env else (data_dir / 'candidate.db')
-    reader = open_history_reader(
-        data_dir, candidate_db=candidate_db if candidate_db.is_file() else None,
-        library='personal', policy=policy,
-    )
     settings = load_pg_experience_settings()
+    targets: list[OwnerHistoryTarget] = []
+    habit_scans: dict[str, dict[str, Any]] = {}
     # Commit each checked chat before the existing extraction job. A later
     # transport failure or systemd timeout cannot discard habit observations.
     try:
         with open_experience_conn(settings, role='coordinator') as habit_db:
-            owner = resolve_owner_id(habit_db, os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID'))
             habit_db.commit()
             habit_db.autocommit = True
-            habit_since_dt, _ = _effective_scan_since(habit_db, owner, since_dt, full_rescan=args.full_rescan)
-            habit_scan = personal_habits.scan_recent(habit_db, owner, reader, habit_since_dt.isoformat(), args.limit)
+            targets = discover_enabled_owners(
+                habit_db,
+                explicit_owner_id=args.owner_id,
+                default_data_dir=data_dir,
+                fallback_owner_resolver=resolve_owner_id,
+            )
+            for target in targets:
+                try:
+                    reader = _open_target_history_reader(target, default_data_dir=data_dir, cand_env=cand_env, policy=policy)
+                    habit_since_dt, _ = _effective_scan_since(habit_db, target.owner_id, since_dt, full_rescan=args.full_rescan)
+                    habit_scans[target.owner_id] = personal_habits.scan_recent(
+                        habit_db, target.owner_id, reader, habit_since_dt.isoformat(), args.limit,
+                    )
+                except Exception:
+                    logging.exception('Personal habit scan unavailable for owner %s', target.owner_id)
+                    habit_scans[target.owner_id] = {'scanned': 0, 'errors': 1}
     except Exception:
         logging.exception('Personal habit scan unavailable')
-        habit_scan = {'scanned': 0, 'errors': 1}
-    print(json.dumps({'habit_scan': habit_scan, 'llm_calls': 0}), file=sys.stdout if args.habits_only else sys.stderr, flush=True)
-    if args.habits_only:
-        return 1 if habit_scan['errors'] else 0
+        fallback_owner = resolve_owner_id(None, args.owner_id or os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID')) if args.owner_id else (os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID') or '')
+        if fallback_owner:
+            habit_scans[fallback_owner] = {'scanned': 0, 'errors': 1}
+
+    if len(targets) <= 1:
+        sole_scan = next(iter(habit_scans.values()), {'scanned': 0, 'errors': 1})
+        print(json.dumps({'habit_scan': sole_scan, 'llm_calls': 0}), file=sys.stdout if args.habits_only else sys.stderr, flush=True)
+        if args.habits_only:
+            return 1 if sole_scan.get('errors') else 0
+    else:
+        print(
+            json.dumps({'mode': 'multi_owner', 'owners_total': len(targets), 'habit_scans': habit_scans, 'llm_calls': 0}, ensure_ascii=False),
+            file=sys.stdout if args.habits_only else sys.stderr,
+            flush=True,
+        )
+        if args.habits_only:
+            return 1 if any(s.get('errors') for s in habit_scans.values()) else 0
+
     with open_experience_conn(settings, role='coordinator') as conn:
         conn.commit()
         conn.autocommit = True
-        result = run_live_pipeline_tick(
-            conn, history_reader=reader, since=since_dt.isoformat(), policy=policy,
-            limit=args.limit, data_dir=data_dir, ticket_secret=settings.ticket_secret, completed_habit_scan=habit_scan,
-            deadline=deadline, full_rescan=args.full_rescan,
-        )
-    print(json.dumps(result, ensure_ascii=False))
+        if not targets:
+            targets = discover_enabled_owners(
+                conn,
+                explicit_owner_id=args.owner_id,
+                default_data_dir=data_dir,
+                fallback_owner_resolver=resolve_owner_id,
+            )
+        if len(targets) == 1:
+            target = targets[0]
+            reader = _open_target_history_reader(target, default_data_dir=data_dir, cand_env=cand_env, policy=policy)
+            result = run_live_pipeline_tick(
+                conn, history_reader=reader, since=since_dt.isoformat(), owner_id=target.owner_id, policy=policy,
+                limit=args.limit, data_dir=target.data_dir or data_dir, ticket_secret=settings.ticket_secret,
+                completed_habit_scan=habit_scans.get(target.owner_id),
+                deadline=deadline, full_rescan=args.full_rescan,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        results: dict[str, dict[str, Any]] = {}
+        for target in targets:
+            if deadline - time.monotonic() < 20:
+                break
+            try:
+                reader = _open_target_history_reader(target, default_data_dir=data_dir, cand_env=cand_env, policy=policy)
+                results[target.owner_id] = run_live_pipeline_tick(
+                    conn, history_reader=reader, since=since_dt.isoformat(), owner_id=target.owner_id, policy=policy,
+                    limit=args.limit, data_dir=target.data_dir or data_dir, ticket_secret=settings.ticket_secret,
+                    completed_habit_scan=habit_scans.get(target.owner_id),
+                    deadline=deadline, full_rescan=args.full_rescan,
+                )
+            except Exception as exc:
+                logging.exception('Live pipeline failed for owner %s', target.owner_id)
+                results[target.owner_id] = {'status': 'error', 'error': f'{type(exc).__name__}: {exc}'}
+
+        aggregated = {
+            'mode': 'multi_owner',
+            'owners_total': len(targets),
+            'owners_processed': len(results),
+            'processed': sum(int(r.get('processed') or 0) for r in results.values()),
+            'proposals': sum(int(r.get('proposals') or 0) for r in results.values()),
+            'llm_calls': sum(int(r.get('llm_calls') or 0) for r in results.values()),
+            'tokens_spent': sum(int(r.get('tokens_spent') or 0) for r in results.values()),
+            'results': results,
+        }
+        print(json.dumps(aggregated, ensure_ascii=False))
     return 0
 
 

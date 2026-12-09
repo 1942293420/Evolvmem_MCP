@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -19,6 +21,7 @@ from evolvmem.experience_v2.backfill.runner import BackfillRunner, DEFAULT_BACKF
 from evolvmem.experience_v2.llm_meter import BudgetConfig
 from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings, open_experience_conn
 from evolvmem.experience_v2.pipeline.history_reader import HistoryReader, open_history_reader
+from evolvmem.experience_v2.pipeline.multi_owner import OwnerHistoryTarget, discover_enabled_owners
 from evolvmem.experience_v2.pipeline.live_worker import (
     _LazyEmbedder,
     _resolve_transports,
@@ -194,6 +197,31 @@ def run_backfill_worker_tick(
             owned_embedder.close()
 
 
+def _open_target_history_reader(
+    target: OwnerHistoryTarget,
+    *,
+    default_data_dir: Path,
+    cand_env: str,
+    policy: ProductPolicy,
+) -> HistoryReader:
+    target_dir = target.data_dir or default_data_dir
+    cand_path = Path(cand_env).expanduser() if cand_env else (target_dir / 'candidate.db')
+    kwargs: dict[str, Any] = {
+        'candidate_db': cand_path if cand_path.is_file() else None,
+        'policy': policy,
+    }
+    try:
+        params = inspect.signature(open_history_reader).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_var_kw or 'owner_id' in params:
+        kwargs['owner_id'] = target.owner_id
+    if accepts_var_kw or 'pg_dbname' in params:
+        kwargs['pg_dbname'] = target.pg_dbname
+    return open_history_reader(target_dir, **kwargs)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for scheduled Stage 4 nighttime historical backfill ticks."""
     parser = argparse.ArgumentParser(description='EvolvMem nighttime historical backfill worker')
@@ -202,49 +230,119 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--data-dir', default='~/.claude/evolvmem', help='EvolvMem data directory')
     parser.add_argument('--month', default=None, help='Optional fixed YYYY-MM month scope')
     parser.add_argument('--project', default=None, help='Optional fixed project scope')
+    parser.add_argument('--owner-id', default=None, help='Optional single owner_id; defaults to all enabled owners')
+    parser.add_argument('--no-night-window', action='store_true', help='Bypass nighttime window check for manual backfill runs')
     parser.add_argument('--list-dead-letter', action='store_true', help='List dead-lettered failed sessions as JSON and exit')
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    data_dir = Path(args.data_dir).expanduser()
     if args.list_dead_letter:
         settings = load_pg_experience_settings()
         with open_experience_conn(settings, role='reader') as conn:
-            owner = resolve_owner_id(conn, os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID'))
-            items = BackfillQueue(owner_id=owner).list_dead_letter_jobs(
+            targets = discover_enabled_owners(
                 conn,
-                scope_kind=('project' if args.project else 'month' if args.month else None),
-                scope_value=(args.project or args.month),
+                explicit_owner_id=args.owner_id,
+                default_data_dir=data_dir,
+                fallback_owner_resolver=resolve_owner_id,
             )
-        print(json.dumps({'dead_letter_count': len(items), 'items': items}, ensure_ascii=False, indent=2))
+            scope_kind = 'project' if args.project else 'month' if args.month else None
+            scope_value = args.project or args.month
+            if len(targets) == 1:
+                items = BackfillQueue(owner_id=targets[0].owner_id).list_dead_letter_jobs(
+                    conn, scope_kind=scope_kind, scope_value=scope_value,
+                )
+                print(json.dumps({'dead_letter_count': len(items), 'items': items}, ensure_ascii=False, indent=2))
+                return 0
+            all_items: list[dict[str, Any]] = []
+            by_owner: dict[str, int] = {}
+            for target in targets:
+                owner_items = BackfillQueue(owner_id=target.owner_id).list_dead_letter_jobs(
+                    conn, scope_kind=scope_kind, scope_value=scope_value,
+                )
+                by_owner[target.owner_id] = len(owner_items)
+                for item in owner_items:
+                    all_items.append({'owner_id': target.owner_id, **item})
+        print(json.dumps({'dead_letter_count': len(all_items), 'by_owner': by_owner, 'items': all_items}, ensure_ascii=False, indent=2))
         return 0
     if not args.before:
         parser.error('--before is required unless --list-dead-letter is passed')
 
+    enforce_night_window = not args.no_night_window
     policy = load_policy()
     gate = BackfillQueue.check_run_gate(
-        policy=policy, now=datetime.now(timezone.utc), shadow_mode=False, enforce_night_window=True,
+        policy=policy, now=datetime.now(timezone.utc), shadow_mode=False, enforce_night_window=enforce_night_window,
     )
     if not gate['allowed']:
         print(json.dumps({'status': gate['status'], 'processed': 0, 'tokens_spent': 0, 'llm_calls': 0}, ensure_ascii=False))
         return 0
 
-    data_dir = Path(args.data_dir).expanduser()
     cand_env = (os.environ.get('EVOLVMEM_HISTORY_CANDIDATE_DB') or '').strip()
-    reader = open_history_reader(data_dir, candidate_db=Path(cand_env).expanduser() if cand_env else None, policy=policy)
     settings = load_pg_experience_settings()
     with open_experience_conn(settings, role='coordinator') as conn:
-        result = run_backfill_worker_tick(
+        targets = discover_enabled_owners(
             conn,
-            history_reader=reader,
-            before=args.before,
-            policy=policy,
-            month=args.month,
-            project=args.project,
-            max_sessions=args.max_sessions,
-            data_dir=data_dir,
-            ticket_secret=settings.ticket_secret,
+            explicit_owner_id=args.owner_id,
+            default_data_dir=data_dir,
+            fallback_owner_resolver=resolve_owner_id,
         )
-        conn.commit()
-    print(json.dumps(result, ensure_ascii=False))
+        if len(targets) == 1:
+            target = targets[0]
+            reader = _open_target_history_reader(target, default_data_dir=data_dir, cand_env=cand_env, policy=policy)
+            result = run_backfill_worker_tick(
+                conn,
+                history_reader=reader,
+                before=args.before,
+                owner_id=target.owner_id,
+                policy=policy,
+                month=args.month,
+                project=args.project,
+                max_sessions=args.max_sessions,
+                enforce_night_window=enforce_night_window,
+                data_dir=target.data_dir or data_dir,
+                ticket_secret=settings.ticket_secret,
+            )
+            conn.commit()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+
+        results: dict[str, dict[str, Any]] = {}
+        for target in targets:
+            try:
+                reader = _open_target_history_reader(target, default_data_dir=data_dir, cand_env=cand_env, policy=policy)
+                res = run_backfill_worker_tick(
+                    conn,
+                    history_reader=reader,
+                    before=args.before,
+                    owner_id=target.owner_id,
+                    policy=policy,
+                    month=args.month,
+                    project=args.project,
+                    max_sessions=args.max_sessions,
+                    enforce_night_window=enforce_night_window,
+                    data_dir=target.data_dir or data_dir,
+                    ticket_secret=settings.ticket_secret,
+                )
+                conn.commit()
+                results[target.owner_id] = res
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                logging.exception('Backfill worker failed for owner %s', target.owner_id)
+                results[target.owner_id] = {'status': 'error', 'error': f'{type(exc).__name__}: {exc}'}
+
+        aggregated = {
+            'mode': 'multi_owner',
+            'owners_total': len(targets),
+            'owners_processed': len(results),
+            'processed': sum(int(r.get('processed') or 0) for r in results.values()),
+            'proposals': sum(int(r.get('proposals') or 0) for r in results.values()),
+            'llm_calls': sum(int(r.get('llm_calls') or 0) for r in results.values()),
+            'tokens_spent': sum(int(r.get('tokens_spent') or 0) for r in results.values()),
+            'results': results,
+        }
+        print(json.dumps(aggregated, ensure_ascii=False))
     return 0
 
 

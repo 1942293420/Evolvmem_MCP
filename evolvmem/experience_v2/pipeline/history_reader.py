@@ -515,6 +515,8 @@ def open_history_reader(
     library: str = 'personal',
     policy: Any = None,
     pg_config: Any = None,
+    owner_id: str | None = None,
+    pg_dbname: str | None = None,
 ) -> HistoryReader:
     """Construct a HistoryReader, routing to PG when history_pg_enabled is True."""
     from evolvmem.product_policy import load_policy
@@ -528,8 +530,8 @@ def open_history_reader(
         dd = Path(data_dir).expanduser()
         cfg_obj = pg_config if pg_config is not None else load_pg_history_config()
         if library == 'personal':
-            dbname = str(os.environ.get('EVOLVMEM_HISTORY_PG_DB') or '').strip() or None
-            owner_uid = str(os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID') or '').strip()
+            dbname = (pg_dbname or '').strip() or str(os.environ.get('EVOLVMEM_HISTORY_PG_DB') or '').strip() or None
+            owner_uid = (owner_id or '').strip() or str(os.environ.get('EVOLVMEM_CONSOLE_OWNER_ID') or '').strip()
             if dbname:
                 return PgHistoryReader(cfg_obj, dbname=dbname, user_id=owner_uid, library=library, data_dir=dd)
             if owner_uid:

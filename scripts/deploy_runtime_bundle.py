@@ -304,6 +304,12 @@ def activate_bundle(
         ):
             rel_dir = Path.home() / ".local/share/evolvmem-client-releases"
             env_lines.append(f"Environment=EVOLVMEM_CLIENT_RELEASES_DIR={rel_dir}")
+        if svc in ("evolvmem-experience-pipeline", "evolvmem-experience-backfill") and not any(
+            line.startswith("Environment=EVOLVMEM_CONSOLE_PG_CONFIG=") for line in env_lines
+        ):
+            ctrl_cfg = Path.home() / ".config/evolvmem-pg/control.json"
+            if ctrl_cfg.is_file():
+                env_lines.append(f"Environment=EVOLVMEM_CONSOLE_PG_CONFIG={ctrl_cfg}")
         if svc == "evolvmem-lan-mcp":
             tls_crt = Path.home() / ".config/evolvmem-lan-tls/evolvmem-lan-server.crt"
             tls_key = Path.home() / ".config/evolvmem-lan-tls/evolvmem-lan-server.key"

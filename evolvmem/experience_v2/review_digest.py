@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import json
+import logging
 import os
 from typing import Any, Sequence
 
@@ -11,6 +12,7 @@ from evolvmem.client_fleet import get_effective_policy
 from evolvmem.experience_v2.control.pg_console_store import PgConsoleStore, PgControlConfig
 from evolvmem.experience_v2.pg_experience_store import load_pg_experience_settings, open_experience_conn
 from evolvmem.experience_v2.pipeline.live_worker import resolve_owner_id
+from evolvmem.experience_v2.pipeline.multi_owner import discover_enabled_owners
 from evolvmem.feishu_dm import (
     DEFAULT_FEISHU_AUTH_PATH,
     _load_feishu_app_credentials,
@@ -151,37 +153,115 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Send daily Feishu DM summary for EvolvMem review inbox.")
     ap.add_argument("--dry-run", action="store_true", help="Print the digest text without sending")
     ap.add_argument("--force", action="store_true", help="Send even when total == 0")
+    ap.add_argument("--owner-id", default=None, help="Optional single owner_id; defaults to all enabled owners")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     settings = load_pg_experience_settings()
     with open_experience_conn(settings, role="coordinator") as conn:
-        owner = resolve_owner_id(conn, os.environ.get("EVOLVMEM_CONSOLE_OWNER_ID"))
-        data = collect(conn, owner)
+        targets = discover_enabled_owners(
+            conn,
+            explicit_owner_id=args.owner_id,
+            fallback_owner_resolver=resolve_owner_id,
+        )
+        collected = [(target, collect(conn, target.owner_id)) for target in targets]
 
     origin = (os.environ.get("EVOLVMEM_COMPANY_SSO_PUBLIC_ORIGIN") or "").strip().rstrip("/")
     link = f"{origin}/#review-inbox" if origin else None
     today = datetime.now().strftime("%Y-%m-%d")
+    primary_owner = (os.environ.get("EVOLVMEM_CONSOLE_OWNER_ID") or "").strip()
 
-    if data["total"] == 0 and not args.force:
-        print(json.dumps({"sent": False, "reason": "empty", "owner_id": owner, "total": 0}, ensure_ascii=False))
+    if len(collected) == 1:
+        target, data = collected[0]
+        owner = target.owner_id
+        if data["total"] == 0 and not args.force:
+            print(json.dumps({"sent": False, "reason": "empty", "owner_id": owner, "total": 0}, ensure_ascii=False))
+            return 0
+        text = build_text(data, link=link, today=today)
+        if args.dry_run:
+            print(text)
+            return 0
+        default_open_id, app_id, app_secret = _resolve_dm_target()
+        allow_fallback = (not primary_owner and not args.owner_id) or (primary_owner and owner == primary_owner)
+        recipient_open_id = (target.open_id or "").strip() or (default_open_id if allow_fallback else "")
+        if not recipient_open_id or not app_id or not app_secret:
+            raise RuntimeError("missing_feishu_dm_target_or_credentials")
+        _send_feishu_dm(recipient_open_id, text, app_id=app_id, app_secret=app_secret)
+        print(json.dumps({
+            "ok": True,
+            "sent": True,
+            "owner_id": owner,
+            "total": data["total"],
+            "new_24h": data["new_24h"],
+        }, ensure_ascii=False))
         return 0
 
-    text = build_text(data, link=link, today=today)
     if args.dry_run:
-        print(text)
+        printed = False
+        for target, data in collected:
+            if data["total"] == 0 and not args.force:
+                continue
+            printed = True
+            print(f"[{target.owner_id}]")
+            print(build_text(data, link=link, today=today))
+        if not printed:
+            print(json.dumps({"sent": False, "reason": "empty", "owners_total": len(collected)}, ensure_ascii=False))
         return 0
 
-    open_id, app_id, app_secret = _resolve_dm_target()
-    if not open_id or not app_id or not app_secret:
+    to_send = [(target, data) for target, data in collected if data["total"] > 0 or args.force]
+    results: list[dict[str, Any]] = []
+    if not to_send:
+        for target, data in collected:
+            results.append({"owner_id": target.owner_id, "sent": False, "reason": "empty", "total": 0})
+        print(json.dumps({
+            "ok": True,
+            "mode": "multi_owner",
+            "owners_total": len(collected),
+            "sent_count": 0,
+            "results": results,
+        }, ensure_ascii=False))
+        return 0
+
+    default_open_id, app_id, app_secret = _resolve_dm_target()
+    if not app_id or not app_secret:
         raise RuntimeError("missing_feishu_dm_target_or_credentials")
 
-    _send_feishu_dm(open_id, text, app_id=app_id, app_secret=app_secret)
+    sent_count = 0
+    for target, data in collected:
+        owner = target.owner_id
+        if data["total"] == 0 and not args.force:
+            results.append({"owner_id": owner, "sent": False, "reason": "empty", "total": 0})
+            continue
+        allow_fallback = bool(primary_owner and owner == primary_owner)
+        recipient_open_id = (target.open_id or "").strip() or (default_open_id if allow_fallback else "")
+        if not recipient_open_id:
+            results.append({"owner_id": owner, "sent": False, "reason": "missing_open_id", "total": data["total"]})
+            continue
+        text = build_text(data, link=link, today=today)
+        try:
+            _send_feishu_dm(recipient_open_id, text, app_id=app_id, app_secret=app_secret)
+            sent_count += 1
+            results.append({
+                "owner_id": owner,
+                "sent": True,
+                "total": data["total"],
+                "new_24h": data["new_24h"],
+            })
+        except Exception as exc:
+            logging.exception("Review digest send failed for owner %s", owner)
+            results.append({
+                "owner_id": owner,
+                "sent": False,
+                "reason": "send_failed",
+                "error": f"{type(exc).__name__}: {exc}",
+                "total": data["total"],
+            })
+
     print(json.dumps({
         "ok": True,
-        "sent": True,
-        "owner_id": owner,
-        "total": data["total"],
-        "new_24h": data["new_24h"],
+        "mode": "multi_owner",
+        "owners_total": len(collected),
+        "sent_count": sent_count,
+        "results": results,
     }, ensure_ascii=False))
     return 0
 

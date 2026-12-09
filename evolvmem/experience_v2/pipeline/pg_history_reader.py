@@ -153,7 +153,12 @@ class PgHistoryReader:
         self._dbname = dbname or self._cfg.resolve_user_history_db(user_id)
         self._library = library
         owners = [uid for uid, db in self._cfg.user_history_dbs.items() if db == self._dbname and uid != "public"]
-        self._history_owner = owners[0] if len(owners) == 1 and (not user_id or user_id == owners[0]) else ""
+        if owners:
+            self._history_owner = owners[0] if len(owners) == 1 and (not user_id or user_id == owners[0]) else ""
+        elif user_id and user_id != "public":
+            self._history_owner = user_id
+        else:
+            self._history_owner = ""
         self._data_dir = data_directory(data_dir)
 
     def _resolve_blob_path(self, cas_sha, payload_path, source_sha=''):
