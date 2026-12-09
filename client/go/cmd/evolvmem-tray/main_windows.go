@@ -332,6 +332,8 @@ func main() {
 
 	runtime.LockOSThread()
 	initDPIAwareness()
+	initGdiplus()
+	defer shutdownGdiplus()
 	mName, _ := syscall.UTF16PtrFromString(`Local\EvolvMemTrayMutex`)
 	mHandle, _, err := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(mName)))
 	if err == syscall.ERROR_ALREADY_EXISTS {
