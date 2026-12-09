@@ -25,7 +25,7 @@
     </div>
     <h3>经验怎样计入曝光</h3><div class="diagram-flow" role="img" aria-label="L0 常驻置顶铁律，L1 零 token 混合线索严格门控，L2 按需展开并核对交付回执">
       <div class="diagram-node"><strong>L0 导航与常驻铁律</strong><small>会话启动注入连接坐标、断点指针、分类计数，以及受条数与字符上限保护的置顶核心铁律（不产生无效曝光）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>L1 极简线索与门控</strong><small>提问（<code>prompt-submit</code>）、读/改领域文件（<code>context-trigger</code>）或报错（<code>instant-trigger</code>）时按动态阈值、同领域冷却与跨平台隔离做零 token 混合检索，仅注入极简 ID 与一句话线索卡（自动排除 L0 常驻条目）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>L1 极简线索与门控</strong><small>首轮按提问（<code>prompt-submit</code>），后续每次 AI 新思考前在 <code>PreInvocation</code> 实时读取最新思考与工具上下文（<code>context-trigger</code>）做跨启用领域的零 token 混合检索；报错即时避坑（<code>instant-trigger</code>），自动排除 L0 常驻与本会话已送达条目</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>L2 按需展开与回执</strong><small>AI 调 experience_get 或主动检索获取完整口径，按交付回执确认并纳入漏斗</small></div></div>
     <h3>经验送出后，怎样判断有没有用</h3>
     <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
@@ -33,7 +33,7 @@
       <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及独立计量的轻量 AI 语义复核（仅对未知片段给带行号参考结论）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
     <h3>从客户端召回到实际效果</h3>
-    <p>Antigravity 在会话启动时仅注入 L0 导航、分类目录与受上限保护的置顶铁律；在提问、读/改前端/部署/数据文件（<code>PostToolUse</code> 上下文触发）和报错时运行本机钩子（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），仅对高相关命中注入 L1 极简线索，由 AI 通过 <code>experience_get</code> 按需展开 L2 完整解法或主动调用 <code>experience_recall</code>，并在回复首行显式提示本次召回或补充情况。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息；所有「按需展开 (L2)」「提问线索 (L1)」「操作上下文触发 (L1)」「AI 主动查询」「报错即时避坑」交付均纳入召回实效统计。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
+    <p>Antigravity 在会话启动时仅注入 L0 导航、分类目录与受上限保护的置顶铁律；首轮提问触发 <code>prompt-submit</code>，之后 AI 每次新的思考前（<code>PreInvocation</code>）均自动从最新思考与工具调用提取上下文触发零 token 混合检索（<code>context-trigger</code>），报错时补充 <code>instant-trigger</code> 避坑提醒（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），仅对高相关命中注入 L1 极简线索，由 AI 通过 <code>experience_get</code> 按需展开 L2 完整解法或主动调用 <code>experience_recall</code>，并在回复首行显式提示本次召回或补充情况。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息；所有「按需展开 (L2)」「提问线索 (L1)」「思考/上下文触发 (L1)」「AI 主动查询」「报错即时避坑」交付均纳入召回实效统计。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
     <div class="diagram-flow" role="img" aria-label="召回实效的五个阶段">
       <div class="diagram-node"><strong>检索命中</strong><small>记录触发通道、顺位和匹配分数</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>确认送达 AI</strong><small>核对交付回执与时间</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

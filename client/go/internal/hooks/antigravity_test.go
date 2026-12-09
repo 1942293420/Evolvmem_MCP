@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"evolvmem/agent/internal/collector"
 	"evolvmem/agent/internal/config"
 )
 
@@ -348,58 +347,53 @@ func TestFormatL0NavigationBlockIncludesPinnedRules(t *testing.T) {
 	}
 }
 
-func TestDetectContextTriggerClassification(t *testing.T) {
-	cat, q, ok := detectContextTrigger(&AntigravityEvent{
-		ToolCall: AntigravityToolCall{
-			Name: "edit_file",
-			Args: map[string]any{
-				"Path":        `d:\repo\evolvmem\web_static\v2\js\render-recall-analytics.js`,
-				"Replacement": "function renderGrid() { /* ra-tuning-panel */ }",
-			},
-		},
-		LastUserInput: "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>",
-	}, "")
-	if !ok || cat != "前端经验" || !strings.Contains(q, "render-recall-analytics.js") {
-		t.Fatalf("expected 前端经验 trigger, got ok=%v cat=%q q=%q", ok, cat, q)
+func TestExtractLatestThoughtQuery_TranscriptParsing(t *testing.T) {
+	txPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+	lines := []string{
+		`{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n旧轮次问题\n</USER_REQUEST>"}`,
+		`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"old_turn_thinking_should_not_appear"}`,
+		`{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>"}`,
+		`{"step_index":4,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"SECRET_SYSTEM_INJECTION_NEVER_REFEED"}`,
+		`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"先检查 render-recall-analytics.js 的按钮布局，准备修改 CSS 样式","tool_calls":[{"name":"edit_file","args":{"Path":"d:\\repo\\evolvmem\\web_static\\v2\\js\\render-recall-analytics.js","Replacement":"exportBtn"}}]}`,
+		`{"step_index":6,"source":"MODEL","type":"GENERIC","content":"OK"}`,
+		`{"step_index":7,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"MORE_SYSTEM_NOISE"}`,
+	}
+	if err := os.WriteFile(txPath, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q1, sha1, ok := extractLatestThoughtQuery(txPath, "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>")
+	if !ok || q1 == "" || sha1 == "" {
+		t.Fatalf("expected valid thought query, got ok=%v q=%q sha=%q", ok, q1, sha1)
+	}
+	if !strings.Contains(q1, "render-recall-analytics.js") || !strings.Contains(q1, "CSS 样式") {
+		t.Fatalf("expected thinking and tool path in query, got %q", q1)
+	}
+	if strings.Contains(q1, "SECRET_SYSTEM_INJECTION") || strings.Contains(q1, "MORE_SYSTEM_NOISE") || strings.Contains(q1, "old_turn_thinking") {
+		t.Fatalf("query leaked system message or prior turn: %q", q1)
 	}
 
-	cat2, _, ok2 := detectContextTrigger(&AntigravityEvent{
-		ToolCall: AntigravityToolCall{
-			Name: "run_command",
-			Args: map[string]any{"CommandLine": "systemctl --user restart evolvmem-web"},
-		},
-	}, "")
-	if !ok2 || cat2 != "系统环境经验" {
-		t.Fatalf("expected 系统环境经验 trigger, got ok=%v cat=%q", ok2, cat2)
+	// Append a new PLANNER_RESPONSE -> produces a distinct query and stepSHA
+	more := strings.Join(append(lines,
+		`{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"现在修改数据库查询和迁移脚本","tool_calls":[{"name":"read_file","args":{"Path":"migrations/025_add_idx.sql"}}]}`,
+	), "\n") + "\n"
+	if err := os.WriteFile(txPath, []byte(more), 0o644); err != nil {
+		t.Fatal(err)
 	}
-
-	cat3, _, ok3 := detectContextTrigger(&AntigravityEvent{
-		ToolCall: AntigravityToolCall{
-			Name: "read_file",
-			Args: map[string]any{"Path": `d:\repo\evolvmem\migrations\025_add_idx.sql`},
-		},
-	}, "")
-	if !ok3 || cat3 != "数据经验" {
-		t.Fatalf("expected 数据经验 trigger, got ok=%v cat=%q", ok3, cat3)
-	}
-
-	if _, _, ok4 := detectContextTrigger(&AntigravityEvent{
-		ToolCall: AntigravityToolCall{
-			Name: "read_file",
-			Args: map[string]any{"Path": `d:\repo\evolvmem\README.md`},
-		},
-	}, ""); ok4 {
-		t.Fatalf("expected README.md not to trigger context recall")
+	q2, sha2, ok2 := extractLatestThoughtQuery(txPath, "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>")
+	if !ok2 || sha2 == sha1 || !strings.Contains(q2, "025_add_idx.sql") {
+		t.Fatalf("expected new stepSHA and new query, got ok=%v sha2=%q q2=%q", ok2, sha2, q2)
 	}
 }
 
-func TestAntigravityContextTriggerCooldownAndPreInvocation(t *testing.T) {
+func TestAntigravityPreInvocation_RecallsOnEveryNewThoughtAndRespectsLimits(t *testing.T) {
 	clientHome := t.TempDir()
 	wsDir := t.TempDir()
+	txPath := filepath.Join(t.TempDir(), "transcript.jsonl")
 
-	var contextCalls int
-	var contextCategory string
-	var confirmedSurfaces []string
+	var surfaces []string
+	var queries []string
+	var categoriesSeen []string
+	var confirmed []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var rpc struct {
 			Params struct {
@@ -410,27 +404,28 @@ func TestAntigravityContextTriggerCooldownAndPreInvocation(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&rpc)
 		var res map[string]any
 		switch rpc.Params.Name {
+		case "context_project_recall":
+			res = map[string]any{"authenticated_user": "user-1", "block": ""}
 		case "experience_recall":
 			surf, _ := rpc.Params.Arguments["surface"].(string)
-			if surf == "context-trigger" {
-				contextCalls++
-				contextCategory, _ = rpc.Params.Arguments["category"].(string)
-				res = map[string]any{
-					"authenticated_user": "user-1",
-					"results": []any{
-						map[string]any{
-							"id":                  "exp-fe-1",
-							"delivery_id":         "del-ctx-1",
-							"category":            "前端经验",
-							"reusable_experience": "表格数值列使用 tabular-nums 对齐",
-						},
+			q, _ := rpc.Params.Arguments["query"].(string)
+			cat, _ := rpc.Params.Arguments["category"].(string)
+			surfaces = append(surfaces, surf)
+			queries = append(queries, q)
+			categoriesSeen = append(categoriesSeen, cat)
+			res = map[string]any{
+				"authenticated_user": "user-1",
+				"results": []any{
+					map[string]any{
+						"id":                  "exp-thought-" + surf,
+						"delivery_id":         "del-thought-1",
+						"category":            "前端经验",
+						"reusable_experience": "修改样式前先核对视觉令牌和表格对齐规则",
 					},
-				}
-			} else {
-				res = map[string]any{"authenticated_user": "user-1", "results": []any{}}
+				},
 			}
 		case "experience_delivery_confirm":
-			confirmedSurfaces = append(confirmedSurfaces, rpc.Params.Arguments["surface"].(string))
+			confirmed = append(confirmed, rpc.Params.Arguments["surface"].(string))
 			res = map[string]any{"authenticated_user": "user-1", "ok": true}
 		default:
 			res = map[string]any{"authenticated_user": "user-1"}
@@ -455,68 +450,109 @@ func TestAntigravityContextTriggerCooldownAndPreInvocation(t *testing.T) {
 	if err := config.WriteJSONAtomic(config.ConfigPath(clientHome), cfg); err != nil {
 		t.Fatal(err)
 	}
-	pol := &config.ServerPolicy{
+	// Default policy (no recall_tuning override): CooldownSeconds=0, MaxPerSession=0 (unlimited)
+	if err := config.SaveServerPolicy(clientHome, &config.ServerPolicy{
+		Version:    1,
+		Collectors: []string{"antigravity"},
+		Features:   map[string]any{"experience_recall_enabled": true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	userMsg := `{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>"}`
+	if err := os.WriteFile(txPath, []byte(userMsg+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Invocation 0 -> prompt-submit
+	pre0 := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
+		ConversationID: "cid-thought",
+		WorkspacePaths: []string{wsDir},
+		TranscriptPath: txPath,
+		InvocationNum:  0,
+		LastUserInput:  "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>",
+	})
+	assertAgyUserMarkdown(t, pre0, "本轮召回 1 条相关线索")
+
+	// 2. Model step 1 thinks about CSS layout -> Invocation 1 triggers context-trigger (cross-category: empty category)
+	step1 := userMsg + "\n" + `{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"调整前端页面按钮布局和 CSS 网格","tool_calls":[{"name":"edit_file","args":{"Path":"web_static/v2/styles/tokens.css"}}]}` + "\n"
+	if err := os.WriteFile(txPath, []byte(step1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pre1 := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
+		ConversationID: "cid-thought",
+		WorkspacePaths: []string{wsDir},
+		TranscriptPath: txPath,
+		InvocationNum:  1,
+		LastUserInput:  "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>",
+	})
+	assertAgyUserMarkdown(t, pre1, "思考触发召回 1 条线索")
+
+	// 3. Duplicate PreInvocation on same step does NOT re-call
+	pre1Dup := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
+		ConversationID: "cid-thought",
+		WorkspacePaths: []string{wsDir},
+		TranscriptPath: txPath,
+		InvocationNum:  1,
+		LastUserInput:  "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>",
+	})
+	if len(pre1Dup) != 0 {
+		t.Fatalf("expected duplicate step not to re-inject, got %#v", pre1Dup)
+	}
+
+	// 4. Model step 2 thinks about systemd deployment -> Invocation 2 triggers context-trigger again immediately (cooldown=0, max=0)
+	step2 := step1 + `{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"重启服务端 systemd 守护进程并核对日志","tool_calls":[{"name":"run_command","args":{"CommandLine":"systemctl --user restart evolvmem-web"}}]}` + "\n"
+	if err := os.WriteFile(txPath, []byte(step2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pre2 := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
+		ConversationID: "cid-thought",
+		WorkspacePaths: []string{wsDir},
+		TranscriptPath: txPath,
+		InvocationNum:  2,
+		LastUserInput:  "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>",
+	})
+	assertAgyUserMarkdown(t, pre2, "思考触发召回 1 条线索")
+
+	if len(surfaces) != 3 || surfaces[0] != "" || surfaces[1] != "context-trigger" || surfaces[2] != "context-trigger" {
+		t.Fatalf("expected [prompt-submit(''), context-trigger, context-trigger], got surfaces=%v queries=%v", surfaces, queries)
+	}
+	if categoriesSeen[1] != "" || categoriesSeen[2] != "" {
+		t.Fatalf("expected cross-category query without hardcoded category, got %v", categoriesSeen)
+	}
+	if len(confirmed) != 3 || confirmed[0] != "prompt-submit" || confirmed[1] != "context-trigger" || confirmed[2] != "context-trigger" {
+		t.Fatalf("expected delivery confirms for all 3 recalls, got %v", confirmed)
+	}
+
+	// 5. Enforce max_per_session cap when configured (>0)
+	if err := config.SaveServerPolicy(clientHome, &config.ServerPolicy{
 		Version:    1,
 		Collectors: []string{"antigravity"},
 		Features: map[string]any{
 			"experience_recall_enabled": true,
 			"recall_tuning": map[string]any{
 				"context_trigger_enabled":  true,
-				"context_cooldown_seconds": 120,
-				"context_max_per_session":  1,
-				"context_categories":       []any{"前端经验"},
+				"context_cooldown_seconds": 0,
+				"context_max_per_session":  2,
+				"context_categories":       []any{"前端经验", "系统环境经验"},
 			},
 		},
-	}
-	if err := config.SaveServerPolicy(clientHome, pol); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-	// Pre-seed LastPromptSHA so PreInvocation skips prompt-submit and tests pure mid-turn context-trigger delivery.
-	meta := collector.LoadAgyMeta(clientHome, "cid-ctx")
-	meta.LastPromptSHA = "already-seen"
-	if err := collector.SaveAgyMeta(clientHome, meta); err != nil {
+	step3 := step2 + `{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","thinking":"继续第三步测试","tool_calls":[]}` + "\n"
+	if err := os.WriteFile(txPath, []byte(step3), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	// First CSS edit triggers context-trigger
-	RunAntigravity("post-tool-use", clientHome, &AntigravityEvent{
-		ConversationID: "cid-ctx",
+	pre3 := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
+		ConversationID: "cid-thought",
 		WorkspacePaths: []string{wsDir},
-		ToolCall: AntigravityToolCall{
-			Name: "edit_file",
-			Args: map[string]any{"Path": `web_static/v2/styles/tokens.css`, "Replacement": ".btn { padding: 8px; }"},
-		},
+		TranscriptPath: txPath,
+		InvocationNum:  3,
+		LastUserInput:  "<USER_REQUEST>\n加一个导出按钮\n</USER_REQUEST>",
 	})
-	if contextCalls != 1 || contextCategory != "前端经验" {
-		t.Fatalf("expected 1 context-trigger call for 前端经验, got calls=%d cat=%q", contextCalls, contextCategory)
+	if len(pre3) != 0 || len(surfaces) != 3 {
+		t.Fatalf("expected max_per_session=2 to cap 3rd context-trigger, got pre3=%#v surfaces=%v", pre3, surfaces)
 	}
-
-	// Second CSS edit within cooldown & maxPerSession=1 must be debounced
-	RunAntigravity("post-tool-use", clientHome, &AntigravityEvent{
-		ConversationID: "cid-ctx",
-		WorkspacePaths: []string{wsDir},
-		ToolCall: AntigravityToolCall{
-			Name: "edit_file",
-			Args: map[string]any{"Path": `web_static/v2/styles/other.css`, "Replacement": ".card { margin: 4px; }"},
-		},
-	})
-	if contextCalls != 1 {
-		t.Fatalf("expected cooldown/cap to block second context-trigger, got calls=%d", contextCalls)
-	}
-
-	// PreInvocation emits the queued context-trigger L1 clue and confirms delivery
-	preOut := RunAntigravity("pre-invocation", clientHome, &AntigravityEvent{
-		ConversationID: "cid-ctx",
-		WorkspacePaths: []string{wsDir},
-	})
-	assertAgyUserMarkdown(t, preOut, "操作上下文触发（前端经验）召回 1 条线索")
-	assertAgyUserMarkdown(t, preOut, "exp-fe-1 | deliv:del-ctx-1")
-	if len(confirmedSurfaces) != 1 || confirmedSurfaces[0] != "context-trigger" {
-		t.Fatalf("expected context-trigger delivery confirm, got %v", confirmedSurfaces)
-	}
-	// Verify cooldown timestamp persisted cleanly
-	afterMeta := collector.LoadAgyMeta(clientHome, "cid-ctx")
-	if _, ok := afterMeta.ContextRecallLastUTC["前端经验"]; !ok || afterMeta.ContextRecallTotal != 1 || afterMeta.PendingContextRecall != "" {
-		t.Fatalf("unexpected post-delivery meta: %#v (time=%v)", afterMeta, time.Now())
-	}
+	_ = time.Now()
 }

@@ -17,7 +17,7 @@ if sys.platform == 'win32' and 'fcntl' not in sys.modules:
     _fake_fcntl.flock = lambda *a, **kw: None
     sys.modules['fcntl'] = _fake_fcntl
 
-from evolvmem.experience_v2 import changes_sync
+from evolvmem.experience_v2 import changes_sync, hybrid_search
 from evolvmem.experience_v2.mcp_tools import valid_experience_recall_args
 from evolvmem.experience_v2.recall_tuning import (
     DEFAULT_RECALL_TUNING,
@@ -49,6 +49,9 @@ def test_normalize_recall_tuning_bounds_and_channel_params() -> None:
     assert norm['context_min_keyword_matches'] == DEFAULT_RECALL_TUNING['context_min_keyword_matches']
     assert norm['context_cooldown_seconds'] == DEFAULT_RECALL_TUNING['context_cooldown_seconds']
     assert norm['context_categories'] == ['前端经验', '数据经验']
+    assert DEFAULT_RECALL_TUNING['context_cooldown_seconds'] == 0
+    assert DEFAULT_RECALL_TUNING['context_max_per_session'] == 0
+    assert DEFAULT_RECALL_TUNING['context_min_similarity'] == 0.62
 
     ctx_params = channel_search_params(norm, mode='hook', channel='context-trigger')
     assert ctx_params['limit'] == DEFAULT_RECALL_TUNING['context_limit']
@@ -234,6 +237,27 @@ def test_recall_pg_experiences_context_trigger_policy_and_excludes(monkeypatch) 
     assert captured['relative_margin'] == 0.04
     assert set(captured['exclude_ids']) == {'exp-delivered-1', 'exp-pinned-1'}
     assert on_res['diagnostics']['tuning']['channel'] == 'context-trigger'
+
+    # 3. Cross-category thought recall (category=None) forwards context_categories to hybrid_search
+    captured.clear()
+    changes_sync.recall_pg_experiences(
+        conn, owner_id='jiangli', query='调整页面布局和样式', category=None,
+        mode='hook', channel='context-trigger', session_id='sess-xyz',
+        tuning={'context_trigger_enabled': True, 'context_categories': ['前端经验', '系统环境经验']},
+    )
+    assert captured['category'] is None
+    assert captured['categories'] == ['前端经验', '系统环境经验']
+
+    # 4. hybrid_search._where handles categories filter properly
+    sql_cats, p_cats = hybrid_search._where(
+        ['jiangli'], '', {}, 'active', None, None, None, categories=['前端经验', '业务经验'],
+    )
+    assert 'n.category = ANY(%s::text[])' in sql_cats
+    assert ['前端经验', '业务经验'] in p_cats
+    sql_empty, _ = hybrid_search._where(
+        ['jiangli'], '', {}, 'active', None, None, None, categories=[],
+    )
+    assert 'FALSE' in sql_empty
 
 
 def test_web_recall_tuning_api_and_client_fleet_preserve(monkeypatch) -> None:

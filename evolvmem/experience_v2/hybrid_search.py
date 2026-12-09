@@ -128,7 +128,8 @@ def _like(value):
 
 
 def _where(owner_ids, project, constraints, status, category, origin, kind,
-           *, query: str = "", exclude_ids=None, enforce_domain_isolation: bool = True):
+           *, query: str = "", exclude_ids=None, enforce_domain_isolation: bool = True,
+           categories=None):
     clauses = ["n.owner_id = ANY(%s::text[])", "jsonb_typeof(n.scope)='object'",
                "n.scope @> %s::jsonb",
                "(n.valid_from IS NULL OR n.valid_from <= CURRENT_TIMESTAMP)",
@@ -167,6 +168,15 @@ def _where(owner_ids, project, constraints, status, category, origin, kind,
                 raise ValueError("invalid_recall_filter")
             clauses.append(f"n.{field}=%s")
             params.append(value)
+    if categories is not None:
+        if not isinstance(categories, (list, tuple)) or any(not isinstance(c, str) or len(c) > 100 for c in categories):
+            raise ValueError("invalid_recall_filter")
+        cat_list = list(dict.fromkeys(c.strip() for c in categories if c.strip()))
+        if not cat_list:
+            clauses.append("FALSE")
+        else:
+            clauses.append("n.category = ANY(%s::text[])")
+            params.append(cat_list)
     return " AND ".join(clauses), params
 
 
@@ -333,7 +343,8 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                   exclude_ids: list[str] | tuple[str, ...] | set[str] | None = None,
                   enforce_domain_isolation: bool = True,
                   relative_floor: float | None = None,
-                  relative_margin: float = 0.03) -> dict:
+                  relative_margin: float = 0.03,
+                  categories: list[str] | tuple[str, ...] | None = None) -> dict:
     """Search all eligible notes and query variants in SQL, then fuse bounded relevant candidates."""
     constraints = {} if constraints is None else constraints
     _validate(owner_ids, query, query_vector, contract_id, constraints, status, limit,
@@ -342,7 +353,8 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
               relative_floor=relative_floor, relative_margin=relative_margin)
     where, params = _where(owner_ids, project, constraints, status, category, origin, kind,
                            query=query, exclude_ids=exclude_ids,
-                           enforce_domain_isolation=enforce_domain_isolation)
+                           enforce_domain_isolation=enforce_domain_isolation,
+                           categories=categories)
     terms = _terms(query)
     has_variants = bool(_execute(conn, "SELECT to_regclass('experience_query_variants') IS NOT NULL", [], deadline).fetchone()[0])
     diagnostics = {"mode": "hybrid" if query_vector is not None else "keywords_only",

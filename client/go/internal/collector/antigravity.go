@@ -32,6 +32,7 @@ type AgyMeta struct {
 	TranscriptPath        string            `json:"transcript_path,omitempty"`
 	ModelName             string            `json:"model_name,omitempty"`
 	LastPromptSHA         string            `json:"last_prompt_sha,omitempty"`
+	LastStepSHA           string            `json:"last_step_sha,omitempty"`
 	PendingPitfallContext string            `json:"pending_pitfall_context,omitempty"`
 	PendingContextRecall  string            `json:"pending_context_recall,omitempty"`
 	ContextRecallTotal    int               `json:"context_recall_total,omitempty"`

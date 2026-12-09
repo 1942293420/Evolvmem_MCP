@@ -212,10 +212,6 @@ func formatAgyRecallUserMarkdownWithContext(surface, proj string, expResp map[st
 		return fmt.Sprintf("✦ **EvolvMem 本轮召回 %d 条相关线索**%s", len(mainResults), summary)
 	}
 	if len(ctxResults) > 0 {
-		catTag := strings.TrimSpace(contextCategory)
-		if catTag == "" {
-			catTag = "操作上下文"
-		}
 		summary := ""
 		if len(ctxTitles) > 0 {
 			summary = "：" + strings.Join(ctxTitles, " · ")
@@ -223,7 +219,7 @@ func formatAgyRecallUserMarkdownWithContext(surface, proj string, expResp map[st
 		if hasPitfall {
 			summary += " · ⚠ 含报错避坑提醒"
 		}
-		return fmt.Sprintf("✦ **EvolvMem 操作上下文触发（%s）召回 %d 条线索**%s", agyEscapeMarkdown.Replace(catTag), len(ctxResults), summary)
+		return fmt.Sprintf("✦ **EvolvMem 思考触发召回 %d 条线索**%s", len(ctxResults), summary)
 	}
 	if hasPitfall {
 		return "✦ **EvolvMem 报错即时避坑提醒已注入**"
@@ -405,10 +401,12 @@ func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config
 	}
 
 	prompt := CleanAntigravityPrompt(ev.LastUserInput)
+	isNewTurn := false
 	if prompt != "" {
 		sum := sha256.Sum256([]byte(prompt))
 		promptSHA := hex.EncodeToString(sum[:])
 		if promptSHA != meta.LastPromptSHA {
+			isNewTurn = true
 			meta.LastPromptSHA = promptSHA
 			dirty = true
 			if prResp, err := client.CallTool(ctx, "context_project_recall", map[string]any{"query": prompt, "max_chars": 600}, "", 0); err == nil {
@@ -425,6 +423,46 @@ func handleAgyPreInvocation(ctx context.Context, clientHome string, _cfg *config
 						injected = expResp
 						parts = append(parts, blk)
 						confirmDeliveryAsync(ctx, client, ev.ConversationID, "prompt-submit", expResp)
+					}
+				}
+			}
+		}
+	}
+
+	if !isNewTurn && (ev.InvocationNum > 0 || strings.TrimSpace(ev.TranscriptPath) != "") {
+		tuning := recallTuningFromPolicy(pol)
+		if config.FeatureBool(pol, "experience_recall_enabled", true) && tuning.Enabled && len(tuning.Categories) > 0 {
+			if thoughtQuery, stepSHA, ok := extractLatestThoughtQuery(ev.TranscriptPath, ev.LastUserInput); ok && stepSHA != meta.LastStepSHA {
+				withinCap := tuning.MaxPerSession == 0 || meta.ContextRecallTotal < tuning.MaxPerSession
+				withinCooldown := true
+				if tuning.CooldownSeconds > 0 && meta.ContextRecallLastUTC != nil {
+					if lastRaw := strings.TrimSpace(meta.ContextRecallLastUTC["_thought"]); lastRaw != "" {
+						if lastAt, perr := time.Parse(time.RFC3339Nano, lastRaw); perr == nil && time.Since(lastAt) < time.Duration(tuning.CooldownSeconds)*time.Second {
+							withinCooldown = false
+						}
+					}
+				}
+				if withinCap && withinCooldown {
+					meta.LastStepSHA = stepSHA
+					if meta.ContextRecallLastUTC == nil {
+						meta.ContextRecallLastUTC = map[string]string{}
+					}
+					meta.ContextRecallLastUTC["_thought"] = time.Now().UTC().Format(time.RFC3339Nano)
+					dirty = true
+					if ctxResp, err := client.CallTool(ctx, "experience_recall", map[string]any{
+						"query":      thoughtQuery,
+						"project":    proj,
+						"mode":       "hook",
+						"surface":    "context-trigger",
+						"session_id": ev.ConversationID,
+						"timeout_ms": 650,
+					}, "", 650); err == nil {
+						if blk := formatExperienceBlock(ctxResp); blk != "" {
+							meta.ContextRecallTotal++
+							contextResp = ctxResp
+							parts = append(parts, blk)
+							confirmDeliveryAsync(ctx, client, ev.ConversationID, "context-trigger", ctxResp)
+						}
 					}
 				}
 			}
@@ -451,8 +489,8 @@ type agyContextTuning struct {
 func recallTuningFromPolicy(pol *config.ServerPolicy) agyContextTuning {
 	out := agyContextTuning{
 		Enabled:         true,
-		CooldownSeconds: 120,
-		MaxPerSession:   6,
+		CooldownSeconds: 0,
+		MaxPerSession:   0,
 		Categories: map[string]bool{
 			"前端经验":   true,
 			"系统环境经验": true,
@@ -504,102 +542,190 @@ func firstArgString(args map[string]any, keys ...string) string {
 	return ""
 }
 
-func detectContextTrigger(ev *AntigravityEvent, _cwd string) (string, string, bool) {
-	if ev == nil {
-		return "", "", false
+func truncRunes(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if max <= 0 || s == "" {
+		return ""
 	}
-	tool := strings.ToLower(strings.TrimSpace(ev.ToolCall.Name))
-	switch tool {
-	case "read_file", "view_file", "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "run_command":
-	default:
-		return "", "", false
+	r := []rune(s)
+	if len(r) > max {
+		return string(r[:max])
 	}
-	args := ev.ToolCall.Args
-	filePath := firstArgString(args, "Path", "path", "AbsolutePath", "absolute_path", "TargetFile", "target_file", "FilePath", "file_path")
-	cmdLine := firstArgString(args, "CommandLine", "command_line", "Command", "command")
-	pNorm := strings.ReplaceAll(strings.TrimSpace(filePath), `\`, "/")
-	pLow := strings.ToLower(pNorm)
-	pMatch := "/" + strings.TrimLeft(pLow, "/")
-	baseLow := strings.ToLower(filepath.Base(pNorm))
-	extLow := strings.ToLower(filepath.Ext(pNorm))
-	cmdLow := strings.ToLower(cmdLine)
+	return s
+}
 
-	category := ""
-	if pLow != "" {
-		switch extLow {
-		case ".css", ".scss", ".sass", ".less", ".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte":
-			category = "前端经验"
-		case ".js", ".mjs", ".cjs", ".ts":
-			for _, seg := range []string{"/web_static/", "/web/", "/frontend/", "/client/web/", "/components/", "/styles/", "/pages/", "/views/", "/assets/js/", "/ui/"} {
-				if strings.Contains(pMatch, seg) {
-					category = "前端经验"
-					break
+func summarizeToolCallsForQuery(calls []struct {
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
+}) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	var chunks []string
+	for i, tc := range calls {
+		if i >= 3 {
+			break
+		}
+		name := strings.TrimSpace(tc.Name)
+		if name == "" {
+			continue
+		}
+		var bits []string
+		bits = append(bits, name)
+		if fp := firstArgString(tc.Args, "Path", "path", "AbsolutePath", "absolute_path", "TargetFile", "target_file", "FilePath", "file_path"); fp != "" {
+			pNorm := strings.ReplaceAll(fp, `\`, "/")
+			segs := strings.Split(strings.Trim(pNorm, "/"), "/")
+			if len(segs) >= 2 {
+				bits = append(bits, segs[len(segs)-2]+"/"+segs[len(segs)-1])
+			} else if len(segs) == 1 && segs[0] != "" {
+				bits = append(bits, segs[0])
+			}
+		}
+		if cmd := firstArgString(tc.Args, "CommandLine", "command_line", "Command", "command", "query", "Query", "Pattern"); cmd != "" {
+			bits = append(bits, truncRunes(cmd, 60))
+		}
+		if snip := firstArgString(tc.Args, "Target", "Replacement", "Content", "TargetContent", "ReplacementContent", "CodeContent"); snip != "" {
+			if toks := agyContextTokenRe.FindAllString(truncRunes(snip, 120), 6); len(toks) > 0 {
+				bits = append(bits, strings.Join(toks, " "))
+			}
+		}
+		chunks = append(chunks, strings.Join(bits, " "))
+	}
+	return truncRunes(strings.Join(chunks, "; "), 160)
+}
+
+func extractLatestThoughtQuery(transcriptPath, lastUserInput string) (string, string, bool) {
+	tp := strings.TrimSpace(transcriptPath)
+	if tp == "" {
+		return "", "", false
+	}
+	f, err := os.Open(tp)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() <= 0 {
+		return "", "", false
+	}
+	const tailMax = int64(65536)
+	seeked := false
+	if st.Size() > tailMax {
+		if _, err := f.Seek(st.Size()-tailMax, io.SeekStart); err == nil {
+			seeked = true
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, tailMax+1024))
+	if err != nil || len(raw) == 0 {
+		return "", "", false
+	}
+	text := string(raw)
+	if seeked {
+		if nl := strings.IndexByte(text, '\n'); nl >= 0 {
+			text = text[nl+1:]
+		} else {
+			return "", "", false
+		}
+	}
+	lines := strings.Split(text, "\n")
+
+	type txStep struct {
+		StepIndex int    `json:"step_index"`
+		Source    string `json:"source"`
+		Type      string `json:"type"`
+		Thinking  string `json:"thinking"`
+		Content   string `json:"content"`
+		ToolCalls []struct {
+			Name string         `json:"name"`
+			Args map[string]any `json:"args"`
+		} `json:"tool_calls"`
+	}
+
+	gotPlanner := false
+	gotGeneric := false
+	latestIdx := 0
+	var thinkingPart, toolPart, genericPart string
+
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		var step txStep
+		if json.Unmarshal([]byte(line), &step) != nil {
+			continue
+		}
+		typ := strings.ToUpper(strings.TrimSpace(step.Type))
+		src := strings.ToUpper(strings.TrimSpace(step.Source))
+		if typ == "USER_INPUT" || src == "USER_EXPLICIT" {
+			break
+		}
+		if typ == "SYSTEM_MESSAGE" || src == "SYSTEM_SDK" {
+			continue
+		}
+		if step.StepIndex > latestIdx {
+			latestIdx = step.StepIndex
+		}
+		if typ == "PLANNER_RESPONSE" && !gotPlanner {
+			gotPlanner = true
+			if th := truncRunes(step.Thinking, 220); th != "" {
+				thinkingPart = th
+			}
+			if tc := summarizeToolCallsForQuery(step.ToolCalls); tc != "" {
+				toolPart = tc
+			}
+			if thinkingPart == "" && toolPart == "" {
+				thinkingPart = truncRunes(step.Content, 160)
+			}
+		} else if typ == "GENERIC" && !gotGeneric {
+			c := strings.TrimSpace(step.Content)
+			if c != "" && !strings.EqualFold(c, "ok") {
+				if strings.HasPrefix(c, "Created At:") {
+					if idx := strings.Index(c, "\n\n"); idx >= 0 {
+						c = strings.TrimSpace(c[idx+2:])
+					} else if idx := strings.Index(c, "Command output:"); idx >= 0 {
+						c = strings.TrimSpace(c[idx:])
+					}
+				}
+				if g := truncRunes(c, 120); g != "" && !strings.EqualFold(g, "ok") {
+					genericPart = g
+					gotGeneric = true
 				}
 			}
 		}
-		if category == "" {
-			if baseLow == "dockerfile" || baseLow == "docker-compose.yml" || baseLow == "docker-compose.yaml" || baseLow == "nginx.conf" ||
-				extLow == ".service" || extLow == ".timer" || extLow == ".sh" || extLow == ".ps1" || extLow == ".bat" ||
-				strings.Contains(pMatch, "deploy_runtime_bundle") || strings.Contains(pMatch, "/systemd/") || strings.Contains(pMatch, "/nginx/") || strings.Contains(pMatch, "/scripts/deploy") {
-				category = "系统环境经验"
-			} else if extLow == ".sql" || strings.Contains(pMatch, "/migrations/") || strings.Contains(pMatch, "/etl/") || strings.Contains(pMatch, "/analytics/") || strings.Contains(pMatch, "/metrics/") || strings.Contains(pMatch, "/warehouse/") {
-				category = "数据经验"
-			}
+		if gotPlanner && gotGeneric {
+			break
 		}
 	}
-	if category == "" && tool == "run_command" && cmdLow != "" {
-		for _, kw := range []string{"systemctl ", "docker ", "docker-compose", "nginx", "ssh ", "scp ", "journalctl", "deploy_runtime_bundle", "apt ", "yum ", "ufw "} {
-			if strings.Contains(cmdLow, kw) {
-				category = "系统环境经验"
-				break
-			}
-		}
-	}
-	if category == "" {
+	if !gotPlanner && !gotGeneric {
 		return "", "", false
 	}
 
 	var parts []string
-	parts = append(parts, category)
-	if pNorm != "" {
-		segs := strings.Split(strings.Trim(pNorm, "/"), "/")
-		if len(segs) >= 2 {
-			parts = append(parts, segs[len(segs)-2]+"/"+segs[len(segs)-1])
-		} else if len(segs) == 1 && segs[0] != "" {
-			parts = append(parts, segs[0])
+	if thinkingPart != "" {
+		parts = append(parts, thinkingPart)
+	}
+	if toolPart != "" {
+		parts = append(parts, toolPart)
+	}
+	if genericPart != "" {
+		parts = append(parts, genericPart)
+	}
+	combined := strings.TrimSpace(strings.Join(parts, " | "))
+	if combined == "" {
+		return "", "", false
+	}
+	if len([]rune(combined)) < 100 {
+		if prompt := truncRunes(CleanAntigravityPrompt(lastUserInput), 80); prompt != "" {
+			combined = combined + " | " + prompt
 		}
 	}
-	if cmdLine != "" {
-		cr := []rune(strings.Join(strings.Fields(cmdLine), " "))
-		if len(cr) > 80 {
-			cr = cr[:80]
-		}
-		parts = append(parts, string(cr))
+	combined = truncRunes(combined, 500)
+	if combined == "" {
+		return "", "", false
 	}
-	snippet := firstArgString(args, "Target", "Replacement", "Content", "TargetContent", "ReplacementContent", "CodeContent")
-	if snippet != "" {
-		sr := []rune(snippet)
-		if len(sr) > 160 {
-			sr = sr[:160]
-		}
-		toks := agyContextTokenRe.FindAllString(string(sr), 10)
-		if len(toks) > 0 {
-			parts = append(parts, strings.Join(toks, " "))
-		}
-	}
-	if prompt := CleanAntigravityPrompt(ev.LastUserInput); prompt != "" {
-		pr := []rune(strings.Join(strings.Fields(prompt), " "))
-		if len(pr) > 80 {
-			pr = pr[:80]
-		}
-		parts = append(parts, string(pr))
-	}
-	q := strings.Join(parts, " ")
-	qr := []rune(q)
-	if len(qr) > 280 {
-		q = string(qr[:280])
-	}
-	return category, strings.TrimSpace(q), strings.TrimSpace(q) != ""
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s", latestIdx, combined)))
+	return combined, hex.EncodeToString(sum[:]), true
 }
 
 func handleAgyPostToolUse(ctx context.Context, clientHome string, cfg *config.Config, pol *config.ServerPolicy, client *mcp.Client, ev *AntigravityEvent, cwd string, proj string) map[string]any {
@@ -608,64 +734,6 @@ func handleAgyPostToolUse(ctx context.Context, clientHome string, cfg *config.Co
 	}
 	rawErr := strings.TrimSpace(ev.Error)
 	if rawErr == "" {
-		tuning := recallTuningFromPolicy(pol)
-		if !tuning.Enabled {
-			return map[string]any{}
-		}
-		cat, query, ok := detectContextTrigger(ev, cwd)
-		if !ok || !tuning.Categories[cat] {
-			return map[string]any{}
-		}
-		var meta *collector.AgyMeta
-		if ev.ConversationID != "" {
-			meta = collector.LoadAgyMeta(clientHome, ev.ConversationID)
-			if tuning.MaxPerSession >= 0 && meta.ContextRecallTotal >= tuning.MaxPerSession {
-				return map[string]any{}
-			}
-			if tuning.CooldownSeconds > 0 && meta.ContextRecallLastUTC != nil {
-				if lastRaw := strings.TrimSpace(meta.ContextRecallLastUTC[cat]); lastRaw != "" {
-					if lastAt, perr := time.Parse(time.RFC3339Nano, lastRaw); perr == nil && time.Since(lastAt) < time.Duration(tuning.CooldownSeconds)*time.Second {
-						return map[string]any{}
-					}
-				}
-			}
-		}
-		args := map[string]any{
-			"query":      query,
-			"category":   cat,
-			"mode":       "hook",
-			"surface":    "context-trigger",
-			"session_id": ev.ConversationID,
-			"project":    proj,
-			"timeout_ms": 700,
-			"constraints": map[string]any{
-				"os":     runtime.GOOS,
-				"tool":   strings.ToLower(strings.TrimSpace(ev.ToolCall.Name)),
-				"client": "antigravity",
-			},
-		}
-		resp, err := client.CallTool(ctx, "experience_recall", args, "", 700)
-		if ev.ConversationID != "" && meta != nil {
-			if meta.ContextRecallLastUTC == nil {
-				meta.ContextRecallLastUTC = map[string]string{}
-			}
-			meta.ContextRecallLastUTC[cat] = time.Now().UTC().Format(time.RFC3339Nano)
-		}
-		if err != nil || formatExperienceBlock(resp) == "" {
-			if ev.ConversationID != "" && meta != nil {
-				_ = collector.SaveAgyMeta(clientHome, meta)
-			}
-			return map[string]any{}
-		}
-		if ev.ConversationID != "" && meta != nil {
-			queued, qerr := json.Marshal(map[string]any{"category": cat, "results": resp["results"]})
-			if qerr != nil {
-				return map[string]any{}
-			}
-			meta.ContextRecallTotal++
-			meta.PendingContextRecall = string(queued)
-			_ = collector.SaveAgyMeta(clientHome, meta)
-		}
 		return map[string]any{}
 	}
 	sig := ErrorSignature(rawErr)
@@ -776,7 +844,7 @@ const agyPluginRulesMD = AgentsManagedContent + `
 
 ## Antigravity EvolvMem Session Rules (3-Layer Progressive Disclosure)
 - **L0 (SessionStart)**: Read ` + "`[EvolvMem connection metadata]`" + ` and ` + "`[EvolvMem L0 导航]`" + ` (including any ` + "`常驻铁律（置顶）`" + ` rules, which apply unconditionally); use exact ` + "`device_id`" + `, ` + "`workspace_path`" + `, ` + "`project`" + `, and ` + "`session_id`" + ` values for ` + "`continuity_begin`" + `, ` + "`continuity_checkpoint`" + `, and ` + "`continuity_resume`" + `.
-- **L1 (Clues & Recall)**: Check compact ` + "`[EvolvMem L1 线索]`" + ` injected on your turn (from prompt matching or ` + "`context-trigger`" + ` when reading/editing domain files), or proactively call ` + "`experience_recall`" + ` / ` + "`manual_experience_search`" + ` before UI layout work, debugging, environment setup, or business-rule checks (skip trivial confirmations/chitchat).
+- **L1 (Clues & Recall)**: Check compact ` + "`[EvolvMem L1 线索]`" + ` injected before every new thought (from prompt matching or ` + "`context-trigger`" + ` reading your latest thought & tool context), or proactively call ` + "`experience_recall`" + ` / ` + "`manual_experience_search`" + ` when needed (skip trivial confirmations/chitchat).
 - **L2 (On-Demand Expand & Feedback)**: When an L1 clue looks relevant, call ` + "`experience_get(ids, session_id)`" + ` to load full steps and register the expansion in Recall Analytics. Report outcomes via ` + "`experience_feedback_report`" + ` with ` + "`delivery_id`" + ` (and ` + "`item_uid`" + `).
 - Whenever EvolvMem injects recalled experiences or L1 clues in this turn (or via ` + "`experience_recall`" + ` / ` + "`experience_get`" + `), begin your visible reply to the user with a single concise blockquote line (e.g. ` + "`> ✦ EvolvMem 已召回 N 条经验：「...」`" + `) before your main response so recall is visibly transparent in chat.
 `

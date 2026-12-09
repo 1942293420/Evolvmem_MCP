@@ -3,15 +3,15 @@
   "use strict";
   const E = root.EvolvMemV2, esc = E.esc;
   const clients = { antigravity: "Antigravity (反重力)", codex: "Codex", dsh: "DSH", unknown: "未记录" };
-  const channels = { "session-start": "会话启动", "prompt-submit": "提问线索 (L1)", "context-trigger": "操作上下文触发 (L1)", "instant-trigger": "报错即时避坑", mcp: "AI 主动查询", mcp_expand: "按需展开 (L2)" };
+  const channels = { "session-start": "会话启动", "prompt-submit": "提问线索 (L1)", "context-trigger": "思考/上下文触发 (L1)", "instant-trigger": "报错即时避坑", mcp: "AI 主动查询", mcp_expand: "按需展开 (L2)" };
   const DEFAULT_TUNING = {
     l0_pinned_enabled: true, l0_pinned_limit: 5, l0_pinned_max_chars: 500,
     prompt_limit: 2, prompt_min_similarity: 0.65, prompt_min_keyword_score: 0.55,
     prompt_min_keyword_matches: 3, prompt_relative_floor: 0.52, prompt_relative_margin: 0.03,
-    context_trigger_enabled: true, context_limit: 2, context_min_similarity: 0.60,
+    context_trigger_enabled: true, context_limit: 2, context_min_similarity: 0.62,
     context_min_keyword_score: 0.45, context_min_keyword_matches: 2,
     context_relative_floor: 0.48, context_relative_margin: 0.03,
-    context_cooldown_seconds: 120, context_max_per_session: 6,
+    context_cooldown_seconds: 0, context_max_per_session: 0,
     context_categories: ["前端经验", "系统环境经验", "数据经验", "业务经验"],
     mcp_limit: 3, mcp_min_similarity: 0.60, mcp_min_keyword_score: 0.45, mcp_min_keyword_matches: 2
   };
@@ -187,21 +187,22 @@
     const canEdit = s.apiMode !== "live" ? !!E.canWrite() : !!info.can_edit;
     const disabled = !canEdit || !!s.recallTuningSaving;
     const cats = Array.isArray(t.context_categories) ? t.context_categories : DEFAULT_TUNING.context_categories;
-    const summaryText = 'L0常驻≤' + n(t.l0_pinned_limit) + '条 · 上下文触发:' + (t.context_trigger_enabled ? '开' : '关') +
-      '(冷却' + n(t.context_cooldown_seconds) + 's/上限' + n(t.context_max_per_session) + '次) · 提问' +
-      Number(t.prompt_min_similarity).toFixed(2) + ' / 上下文' + Number(t.context_min_similarity).toFixed(2);
+    const maxCapLabel = n(t.context_max_per_session) === 0 ? '不限' : n(t.context_max_per_session) + '次';
+    const summaryText = 'L0常驻≤' + n(t.l0_pinned_limit) + '条 · 每次思考触发:' + (t.context_trigger_enabled ? '开' : '关') +
+      '(冷却' + n(t.context_cooldown_seconds) + 's/上限' + maxCapLabel + ') · 提问' +
+      Number(t.prompt_min_similarity).toFixed(2) + ' / 思考' + Number(t.context_min_similarity).toFixed(2);
     return '<details class="ra-panel ra-tuning-panel" id="ra-tuning-panel"' + (s.recallTuningOpen ? ' open' : '') + '>' +
       '<summary class="ra-tuning-summary"><span><strong>三层披露与召回系数动态调参</strong><small>' + esc(summaryText) + '</small></span>' +
       '<span class="badge">策略 v' + esc(info.policy_version || 1) + '</span></summary>' +
-      '<div class="ra-tuning-body"><p class="muted" style="font-size:12.5px;margin-bottom:10px">调整后即时写入全局策略：L0 仅常驻置顶铁律；L1 走零 token 混合检索；L2 按需展开。桌面客户端随心跳自动同步冷却与开关。</p>' +
+      '<div class="ra-tuning-body"><p class="muted" style="font-size:12.5px;margin-bottom:10px">调整后即时写入全局策略：L0 仅常驻置顶铁律；L1 含首次提问与每次新思考零 token 混合检索；L2 按需展开。桌面客户端随心跳自动同步冷却、上限与开关。</p>' +
       '<div class="ra-tuning-grid">' +
       '<section class="ra-tuning-group"><h3>L0 常驻铁律（置顶）</h3>' +
       '<label class="ra-tuning-chk"><input type="checkbox" id="rt-l0_pinned_enabled"' + (t.l0_pinned_enabled ? ' checked' : '') + (disabled ? ' disabled' : '') + '/> 开启 L0 置顶铁律常驻</label>' +
       tuningField("l0_pinned_limit", "常驻条数上限", t.l0_pinned_limit, 'type="number" min="0" max="20" step="1"', disabled) +
       tuningField("l0_pinned_max_chars", "常驻字符上限", t.l0_pinned_max_chars, 'type="number" min="0" max="2000" step="50"', disabled) +
       '</section>' +
-      '<section class="ra-tuning-group"><h3>L1 操作上下文触发 (context-trigger)</h3>' +
-      '<label class="ra-tuning-chk"><input type="checkbox" id="rt-context_trigger_enabled"' + (t.context_trigger_enabled ? ' checked' : '') + (disabled ? ' disabled' : '') + '/> 读/改领域文件后零 token 自动召回</label>' +
+      '<section class="ra-tuning-group"><h3>L1 每次思考/上下文触发 (context-trigger)</h3>' +
+      '<label class="ra-tuning-chk"><input type="checkbox" id="rt-context_trigger_enabled"' + (t.context_trigger_enabled ? ' checked' : '') + (disabled ? ' disabled' : '') + '/> 每次新思考自动零 token 召回</label>' +
       '<div class="ra-tuning-cats"><small>监听领域：</small>' + TUNING_CATEGORIES.map(c =>
         '<label><input type="checkbox" class="rt-context-cat" value="' + esc(c) + '"' + (cats.includes(c) ? ' checked' : '') + (disabled ? ' disabled' : '') + '/> ' + esc(c) + '</label>'
       ).join("") + '</div>' +
@@ -212,8 +213,8 @@
       tuningField("context_relative_floor", "Top1 保底分", t.context_relative_floor, 'type="number" min="0.20" max="0.95" step="0.01"', disabled) +
       tuningField("context_relative_margin", "领先差值", t.context_relative_margin, 'type="number" min="0.00" max="0.30" step="0.01"', disabled) +
       tuningField("context_limit", "单次条数", t.context_limit, 'type="number" min="1" max="10" step="1"', disabled) +
-      tuningField("context_cooldown_seconds", "同领域冷却(秒)", t.context_cooldown_seconds, 'type="number" min="0" max="3600" step="10"', disabled) +
-      tuningField("context_max_per_session", "单会话上限(次)", t.context_max_per_session, 'type="number" min="0" max="50" step="1"', disabled) +
+      tuningField("context_cooldown_seconds", "冷却间隔(秒)", t.context_cooldown_seconds, 'type="number" min="0" max="3600" step="10"', disabled) +
+      tuningField("context_max_per_session", "单会话上限(0不限)", t.context_max_per_session, 'type="number" min="0" max="200" step="1"', disabled) +
       '</div></section>' +
       '<section class="ra-tuning-group"><h3>L1 提问线索 &amp; AI 主动查询</h3><div class="ra-tuning-pair">' +
       tuningField("prompt_min_similarity", "提问向量门槛", t.prompt_min_similarity, 'type="number" min="0.20" max="0.95" step="0.01"', disabled) +

@@ -483,6 +483,7 @@ def recall_pg_experiences(
     eff_tuning = normalize_recall_tuning(tuning)
     if channel == 'context-trigger' and (
         not eff_tuning['context_trigger_enabled']
+        or not eff_tuning['context_categories']
         or (cat_filter is not None and cat_filter not in eff_tuning['context_categories'])
     ):
         return {
@@ -544,6 +545,9 @@ def recall_pg_experiences(
         embedding_error = code if re.fullmatch(r'[a-z][a-z0-9_]{2,63}', code) else 'embedding_unavailable'
         vector, contract = None, None
     encoded = time.monotonic()
+    extra_search_kw: dict[str, Any] = {}
+    if channel == 'context-trigger' and cat_filter is None:
+        extra_search_kw['categories'] = eff_tuning['context_categories']
     result = hybrid_search(
         conn, owner_ids=owners, query=query,
         query_vector=vector, contract_id=contract, project=project, constraints=observed,
@@ -552,6 +556,7 @@ def recall_pg_experiences(
         min_similarity=min_similarity, min_keyword_score=min_keyword_score,
         min_keyword_matches=min_keyword_matches, exclude_ids=exclude_ids or None,
         relative_floor=relative_floor, relative_margin=relative_margin,
+        **extra_search_kw,
     )
     merged_items: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
