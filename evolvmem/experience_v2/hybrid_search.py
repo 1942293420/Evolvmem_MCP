@@ -418,34 +418,41 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
     candidates = {}
     if terms:
         n_terms = max(1, len(terms))
-        q_like = _like(q_clean)
-        note_phrase = f"({_BLOB} ILIKE %s ESCAPE '\\')"
+        q_lower = q_clean.lower()
+        terms_lower = [t.lower() for t in terms]
+        note_phrase = "(%s <> '' AND strpos(nb.lb, %s) > 0)"
         note_gate = f"({note_phrase} OR kw.m >= %s)" if allow_phrase else "(kw.m >= %s)"
-        note_gate_params = [q_like, kw_need] if allow_phrase else [kw_need]
+        note_gate_params = [q_lower, q_lower, kw_need] if allow_phrase else [kw_need]
         lexical = _execute(conn,
-            f"SELECT n.id,n.owner_id,(CASE WHEN {note_phrase} THEN 1.0 ELSE kw.m::float / %s END) AS keyword_score "
-            "FROM experience_notes n "
-            f"CROSS JOIN LATERAL (SELECT count(*) AS m FROM unnest(%s::text[]) t(pattern) WHERE {_BLOB} ILIKE t.pattern ESCAPE '\\') kw "
-            f"WHERE {where} AND {note_gate} ORDER BY keyword_score DESC,n.id ASC LIMIT %s",
-            [q_like, n_terms, kw_patterns, *params, *note_gate_params, budget], deadline).fetchall()
+            f"WITH note_blobs AS MATERIALIZED (SELECT n.id,n.owner_id,lower({_BLOB}) AS lb FROM experience_notes n WHERE {where}) "
+            f"SELECT nb.id,nb.owner_id,(CASE WHEN {note_phrase} THEN 1.0 ELSE kw.m::float / %s END) AS keyword_score "
+            "FROM note_blobs nb "
+            "CROSS JOIN LATERAL (SELECT count(*) AS m FROM unnest(%s::text[]) t(tok) WHERE strpos(nb.lb, t.tok) > 0) kw "
+            f"WHERE {note_gate} ORDER BY keyword_score DESC,nb.id ASC LIMIT %s",
+            [*params, q_lower, q_lower, n_terms, terms_lower, *note_gate_params, budget], deadline).fetchall()
         candidates = {(owner, nid): {"keyword_score": float(s), "cosine": None,
                                     "match_types": ["keyword"]} for nid, owner, s in lexical}
         diagnostics["keyword_candidates"] = len(lexical)
     if has_variants and terms:
         n_terms = max(1, len(terms))
-        q_like = _like(q_clean)
-        v_phrase = "(v.query_text ILIKE %s ESCAPE '\\')"
+        q_lower = q_clean.lower()
+        terms_lower = [t.lower() for t in terms]
+        v_phrase = "(%s <> '' AND strpos(mv.lq, %s) > 0)"
         v_gate = f"({v_phrase} OR kw.m >= %s)" if allow_phrase else "(kw.m >= %s)"
-        v_gate_params = [q_like, kw_need] if allow_phrase else [kw_need]
+        v_gate_params = [q_lower, q_lower, kw_need] if allow_phrase else [kw_need]
         lex_var = _execute(conn,
-            f"WITH filtered_notes AS MATERIALIZED (SELECT n.id,n.owner_id,{_SHA} AS expected_sha FROM experience_notes n WHERE {where}) "
-            f"SELECT fn.id,fn.owner_id,MAX(CASE WHEN {v_phrase} THEN 1.0 ELSE kw.m::float / %s END) AS keyword_score "
-            "FROM filtered_notes fn "
-            "JOIN experience_query_variants v ON v.owner_id=fn.owner_id AND v.note_id=fn.id AND v.content_sha256=fn.expected_sha "
-            "CROSS JOIN LATERAL (SELECT count(*) AS m FROM unnest(%s::text[]) t(pattern) WHERE v.query_text ILIKE t.pattern ESCAPE '\\') kw "
+            f"WITH filtered_notes AS MATERIALIZED (SELECT n.id,n.owner_id,{_SHA} AS expected_sha FROM experience_notes n WHERE {where}), "
+            "matched_v AS MATERIALIZED ("
+            "  SELECT fn.id,fn.owner_id,lower(v.query_text) AS lq "
+            "  FROM filtered_notes fn "
+            "  JOIN experience_query_variants v ON v.owner_id=fn.owner_id AND v.note_id=fn.id AND v.content_sha256=fn.expected_sha"
+            ") "
+            f"SELECT mv.id,mv.owner_id,MAX(CASE WHEN {v_phrase} THEN 1.0 ELSE kw.m::float / %s END) AS keyword_score "
+            "FROM matched_v mv "
+            "CROSS JOIN LATERAL (SELECT count(*) AS m FROM unnest(%s::text[]) t(tok) WHERE strpos(mv.lq, t.tok) > 0) kw "
             f"WHERE {v_gate} "
-            "GROUP BY fn.id,fn.owner_id ORDER BY keyword_score DESC,fn.id ASC LIMIT %s",
-            [*params, q_like, n_terms, kw_patterns, *v_gate_params, budget], deadline).fetchall()
+            "GROUP BY mv.id,mv.owner_id ORDER BY keyword_score DESC,mv.id ASC LIMIT %s",
+            [*params, q_lower, q_lower, n_terms, terms_lower, *v_gate_params, budget], deadline).fetchall()
         diagnostics["variant_keyword_candidates"] = len(lex_var)
         for nid, owner, s in lex_var:
             item = candidates.setdefault((owner, nid), {"keyword_score": 0.0, "cosine": None, "match_types": []})
