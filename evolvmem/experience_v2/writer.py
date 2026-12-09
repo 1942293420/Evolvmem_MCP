@@ -266,6 +266,11 @@ class ExperienceWriter:
                         """,
                         (now, now, op.owner_id, target_id),
                     )
+                    if conn.execute("SELECT to_regclass('experience_query_variants') IS NOT NULL").fetchone()[0]:
+                        conn.execute(
+                            'DELETE FROM experience_query_variants WHERE owner_id = %s AND note_id = %s',
+                            (op.owner_id, target_id),
+                        )
                 elif op.action == 'merge_evidence':
                     merged_ev = list(before_note['evidence']) + list(op.evidence)
                     conn.execute(
@@ -346,6 +351,11 @@ class ExperienceWriter:
                             """,
                             (now, now, op.owner_id, target_id),
                         )
+                        if conn.execute("SELECT to_regclass('experience_query_variants') IS NOT NULL").fetchone()[0]:
+                            conn.execute(
+                                'DELETE FROM experience_query_variants WHERE owner_id = %s AND note_id = %s',
+                                (op.owner_id, target_id),
+                            )
                     else:
                         conn.execute(
                             f"""

@@ -240,24 +240,65 @@ def _cosine_expression(literal, vector_where, vector_params):
             "1-(n.retrieval_embedding <=> %s::public.vector) END"), [*vector_params, literal]
 
 
+def _min_matches_required(n_terms: int, min_keyword_score: float, min_keyword_matches: int) -> int:
+    """Collapse standard + long-query keyword gates into one exact integer match threshold."""
+    n = max(1, int(n_terms))
+    if n >= 5 and min_keyword_matches >= 3:
+        req_matches = min(min_keyword_matches, n)
+    else:
+        req_matches = min(min(2, min_keyword_matches) if min_keyword_matches < 2 else 2, n)
+    std_need = max(req_matches, math.ceil(float(min_keyword_score) * n - 1e-12))
+    if n >= 10:
+        long_req = max(5, min_keyword_matches + 3)
+        long_ratio = max(0.25, float(min_keyword_score) - 0.15)
+        long_need = max(long_req, math.ceil(long_ratio * n - 1e-12))
+        return min(std_need, long_need)
+    return std_need
+
+
+def _keyword_compact(query, terms, expr=_BLOB, *, min_keyword_score=0.35, min_keyword_matches=2):
+    """Equivalent to _keyword() using one match count threshold instead of 4x repeated unnest scans."""
+    patterns = [_like(term) for term in terms]
+    n_terms = max(1, len(terms))
+    need = _min_matches_required(n_terms, min_keyword_score, min_keyword_matches)
+    matched = f"(SELECT count(*) FROM unnest(%s::text[]) t(pattern) WHERE {expr} ILIKE t.pattern ESCAPE '\\')"
+    phrase = f"({expr} ILIKE %s ESCAPE '\\')"
+    score = f"(CASE WHEN {phrase} THEN 1.0 ELSE {matched}::float / %s END)"
+    score_params = [_like(query), patterns, n_terms]
+    allow_phrase = not (min_keyword_matches >= 3 and len(terms) < 2 and len(query.strip()) < 6)
+    phrase_clause = phrase if allow_phrase else "FALSE"
+    phrase_params = [_like(query)] if allow_phrase else []
+    quality = f"({phrase_clause} OR {matched} >= %s)"
+    quality_params = [*phrase_params, patterns, need]
+    return score, score_params, quality, quality_params, patterns, need, allow_phrase
+
+
 def _variant_sql_expressions(query, terms, literal, contract_id, has_variants,
-                             *, min_keyword_score=0.35, min_keyword_matches=2):
+                             *, min_keyword_score=0.35, min_keyword_matches=2,
+                             sha_expr=_SHA):
     if not has_variants:
         return "0.0::float", [], "FALSE", [], "NULL::float", []
     if terms:
-        v_score, v_sp, v_quality, v_qp = _keyword(
+        v_score, v_sp, v_quality, v_qp, v_patterns, v_need, v_allow_phrase = _keyword_compact(
             query.strip(), terms, expr="v.query_text",
             min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
         )
+        v_phrase = "(v.query_text ILIKE %s ESCAPE '\\')"
+        v_n = max(1, len(terms))
+        v_qual_cond = f"({v_phrase} OR kw.m >= %s)" if v_allow_phrase else "(kw.m >= %s)"
+        v_qual_head = [_like(query.strip()), v_need] if v_allow_phrase else [v_need]
         v_kw_sql = (
-            f"COALESCE((SELECT MAX(CASE WHEN {v_quality} THEN {v_score} ELSE 0.0 END) "
+            "COALESCE((SELECT MAX(CASE WHEN "
+            f"{v_qual_cond} THEN (CASE WHEN {v_phrase} THEN 1.0 ELSE kw.m::float / %s END) ELSE 0.0 END) "
             "FROM experience_query_variants v "
-            f"WHERE v.owner_id=n.owner_id AND v.note_id=n.id AND v.content_sha256={_SHA}), 0.0)"
+            "CROSS JOIN LATERAL (SELECT count(*) AS m FROM unnest(%s::text[]) t(pattern) "
+            "WHERE v.query_text ILIKE t.pattern ESCAPE '\\') kw "
+            f"WHERE v.owner_id=n.owner_id AND v.note_id=n.id AND v.content_sha256={sha_expr}), 0.0)"
         )
-        v_kw_params = [*v_qp, *v_sp]
+        v_kw_params = [*v_qual_head, _like(query.strip()), v_n, v_patterns]
         v_qual_sql = (
             "EXISTS (SELECT 1 FROM experience_query_variants v "
-            f"WHERE v.owner_id=n.owner_id AND v.note_id=n.id AND v.content_sha256={_SHA} AND {v_quality})"
+            f"WHERE v.owner_id=n.owner_id AND v.note_id=n.id AND v.content_sha256={sha_expr} AND {v_quality})"
         )
         v_qual_params = list(v_qp)
     else:
@@ -268,7 +309,7 @@ def _variant_sql_expressions(query, terms, literal, contract_id, has_variants,
             "(SELECT MAX(1-(v.embedding <=> %s::public.vector)) "
             "FROM experience_query_variants v "
             f"WHERE v.owner_id=n.owner_id AND v.note_id=n.id AND v.embedding IS NOT NULL "
-            f"AND v.embedding_contract=%s AND v.content_sha256={_SHA})"
+            f"AND v.embedding_contract=%s AND v.content_sha256={sha_expr})"
         )
         v_cos_params = [literal, contract_id]
     else:
@@ -364,31 +405,47 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
     if not terms and query_vector is None:
         _budget(conn, deadline)
         return {"items": [], "total": 0 if include_total else None, "diagnostics": diagnostics}
-    score, score_params, quality, quality_params = _keyword(
-        query.strip(), terms, min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
-    )
-    if not terms:
-        quality, quality_params = "FALSE", []
-    budget = min(6000, max(80, (offset + limit) * 4))
-    lexical = _execute(conn,
-        f"SELECT n.id,n.owner_id,{score} AS keyword_score FROM experience_notes n "
-        f"WHERE {where} AND {quality} ORDER BY keyword_score DESC,n.id ASC LIMIT %s",
-        [*score_params, *params, *quality_params, budget], deadline).fetchall()
-    candidates = {(owner, nid): {"keyword_score": float(s), "cosine": None,
-                                "match_types": ["keyword"]} for nid, owner, s in lexical}
-    diagnostics["keyword_candidates"] = len(lexical)
-    if has_variants and terms:
-        v_score, v_sp, v_qual, v_qp = _keyword(
-            query.strip(), terms, expr="v.query_text",
-            min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
+    q_clean = query.strip()
+    if terms:
+        score, score_params, quality, quality_params, kw_patterns, kw_need, allow_phrase = _keyword_compact(
+            q_clean, terms, min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
         )
+    else:
+        score, score_params = "0.0::float", []
+        quality, quality_params = "FALSE", []
+        kw_patterns, kw_need, allow_phrase = [], 1, False
+    budget = min(6000, max(80, (offset + limit) * 4))
+    candidates = {}
+    if terms:
+        n_terms = max(1, len(terms))
+        q_like = _like(q_clean)
+        note_phrase = f"({_BLOB} ILIKE %s ESCAPE '\\')"
+        note_gate = f"({note_phrase} OR kw.m >= %s)" if allow_phrase else "(kw.m >= %s)"
+        note_gate_params = [q_like, kw_need] if allow_phrase else [kw_need]
+        lexical = _execute(conn,
+            f"SELECT n.id,n.owner_id,(CASE WHEN {note_phrase} THEN 1.0 ELSE kw.m::float / %s END) AS keyword_score "
+            "FROM experience_notes n "
+            f"CROSS JOIN LATERAL (SELECT count(*) AS m FROM unnest(%s::text[]) t(pattern) WHERE {_BLOB} ILIKE t.pattern ESCAPE '\\') kw "
+            f"WHERE {where} AND {note_gate} ORDER BY keyword_score DESC,n.id ASC LIMIT %s",
+            [q_like, n_terms, kw_patterns, *params, *note_gate_params, budget], deadline).fetchall()
+        candidates = {(owner, nid): {"keyword_score": float(s), "cosine": None,
+                                    "match_types": ["keyword"]} for nid, owner, s in lexical}
+        diagnostics["keyword_candidates"] = len(lexical)
+    if has_variants and terms:
+        n_terms = max(1, len(terms))
+        q_like = _like(q_clean)
+        v_phrase = "(v.query_text ILIKE %s ESCAPE '\\')"
+        v_gate = f"({v_phrase} OR kw.m >= %s)" if allow_phrase else "(kw.m >= %s)"
+        v_gate_params = [q_like, kw_need] if allow_phrase else [kw_need]
         lex_var = _execute(conn,
-            f"SELECT n.id,n.owner_id,MAX({v_score}) AS keyword_score "
-            "FROM experience_query_variants v "
-            "JOIN experience_notes n ON n.id=v.note_id AND n.owner_id=v.owner_id "
-            f"WHERE {where} AND v.content_sha256={_SHA} AND {v_qual} "
-            "GROUP BY n.id,n.owner_id ORDER BY keyword_score DESC,n.id ASC LIMIT %s",
-            [*v_sp, *params, *v_qp, budget], deadline).fetchall()
+            f"WITH filtered_notes AS MATERIALIZED (SELECT n.id,n.owner_id,{_SHA} AS expected_sha FROM experience_notes n WHERE {where}) "
+            f"SELECT fn.id,fn.owner_id,MAX(CASE WHEN {v_phrase} THEN 1.0 ELSE kw.m::float / %s END) AS keyword_score "
+            "FROM filtered_notes fn "
+            "JOIN experience_query_variants v ON v.owner_id=fn.owner_id AND v.note_id=fn.id AND v.content_sha256=fn.expected_sha "
+            "CROSS JOIN LATERAL (SELECT count(*) AS m FROM unnest(%s::text[]) t(pattern) WHERE v.query_text ILIKE t.pattern ESCAPE '\\') kw "
+            f"WHERE {v_gate} "
+            "GROUP BY fn.id,fn.owner_id ORDER BY keyword_score DESC,fn.id ASC LIMIT %s",
+            [*params, q_like, n_terms, kw_patterns, *v_gate_params, budget], deadline).fetchall()
         diagnostics["variant_keyword_candidates"] = len(lex_var)
         for nid, owner, s in lex_var:
             item = candidates.setdefault((owner, nid), {"keyword_score": 0.0, "cosine": None, "match_types": []})
@@ -424,7 +481,15 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                     "ORDER BY v.embedding <=> %s::public.vector LIMIT %s",
                     [literal, *params, contract_id, literal, min(6000, budget * 4)], deadline).fetchall()
             conn.execute("SELECT set_config('enable_seqscan',%s,true),set_config('enable_sort',%s,true)", flags)
-        if not include_total and sum(c is not None and math.isfinite(c) and c >= min_similarity for _, _, c in nearest) < offset + limit:
+        # With hnsw.iterative_scan='strict_order', rows arrive in strictly non-increasing cosine order.
+        # If HNSW already crossed below min_similarity, an exact full scan cannot uncover any higher row.
+        nearest_cos = [float(c) for _, _, c in nearest if c is not None and math.isfinite(c)]
+        need_exact_note = (
+            not include_total
+            and sum(c >= min_similarity for c in nearest_cos) < offset + limit
+            and (not nearest_cos or min(nearest_cos) >= min_similarity)
+        )
+        if need_exact_note:
             exact = _execute(conn,
                 "SELECT n.id,n.owner_id,1-(n.retrieval_embedding <=> %s::public.vector) AS cosine "
                 f"FROM experience_notes n WHERE {where} AND {vector_where} "
@@ -433,15 +498,23 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                 [literal, *params, *vector_params, literal, min_similarity, literal, budget], deadline).fetchall()
             nearest = list({(o,i):(i,o,c) for i,o,c in [*nearest,*exact]}.values())
             diagnostics["vector_fallback"] = "filtered_exact_underfill"
-        if has_variants and not include_total and sum(c is not None and math.isfinite(c) and c >= min_similarity for _, _, c in nearest_var) < offset + limit:
+        var_cos = [float(c) for _, _, c in nearest_var if c is not None and math.isfinite(c)]
+        need_exact_var = (
+            has_variants
+            and not include_total
+            and sum(c >= min_similarity for c in var_cos) < offset + limit
+            and (not var_cos or min(var_cos) >= min_similarity)
+        )
+        if need_exact_var:
             exact_var = _execute(conn,
+                f"WITH filtered_notes AS MATERIALIZED (SELECT n.id,n.owner_id,{_SHA} AS expected_sha FROM experience_notes n WHERE {where}) "
                 "SELECT v.note_id,v.owner_id,1-(v.embedding <=> %s::public.vector) AS cosine "
-                "FROM experience_query_variants v "
-                "JOIN experience_notes n ON n.id=v.note_id AND n.owner_id=v.owner_id "
-                f"WHERE {where} AND v.embedding IS NOT NULL AND v.embedding_contract=%s AND v.content_sha256={_SHA} "
+                "FROM filtered_notes fn "
+                "JOIN experience_query_variants v ON v.owner_id=fn.owner_id AND v.note_id=fn.id AND v.content_sha256=fn.expected_sha "
+                "WHERE v.embedding IS NOT NULL AND v.embedding_contract=%s "
                 "AND (1-(v.embedding <=> %s::public.vector)) >= %s "
                 "ORDER BY (v.embedding <=> %s::public.vector)+0 LIMIT %s",
-                [literal, *params, contract_id, literal, min_similarity, literal, min(6000, budget * 4)], deadline).fetchall()
+                [*params, literal, contract_id, literal, min_similarity, literal, min(6000, budget * 4)], deadline).fetchall()
             nearest_var = [*nearest_var, *exact_var]
 
         best_var_cos: dict[tuple[str, str], float] = {}

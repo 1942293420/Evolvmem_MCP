@@ -51,7 +51,10 @@ def test_normalize_recall_tuning_bounds_and_channel_params() -> None:
     assert norm['context_categories'] == ['前端经验', '数据经验']
     assert DEFAULT_RECALL_TUNING['context_cooldown_seconds'] == 0
     assert DEFAULT_RECALL_TUNING['context_max_per_session'] == 0
-    assert DEFAULT_RECALL_TUNING['context_min_similarity'] == 0.62
+    assert DEFAULT_RECALL_TUNING['context_min_similarity'] == 0.68
+    assert DEFAULT_RECALL_TUNING['context_min_keyword_score'] == 0.58
+    assert DEFAULT_RECALL_TUNING['context_min_keyword_matches'] == 3
+    assert DEFAULT_RECALL_TUNING['context_relative_floor'] == 0.56
 
     ctx_params = channel_search_params(norm, mode='hook', channel='context-trigger')
     assert ctx_params['limit'] == DEFAULT_RECALL_TUNING['context_limit']

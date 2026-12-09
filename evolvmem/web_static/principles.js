@@ -30,7 +30,7 @@
     <h3>经验送出后，怎样判断有没有用</h3>
     <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
       <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，一键跳入历史对话并聚焦到当时召回位置</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及独立计量的轻量 AI 语义复核（仅对未知片段给带行号参考结论）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及对主动召回与展开通道独立计量的轻量 AI 语义复核（思考线索默认走零成本规则与显式回报，避免无效复核开销）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
     <h3>从客户端召回到实际效果</h3>
     <p>Antigravity 在会话启动时仅注入 L0 导航、分类目录与受上限保护的置顶铁律；首轮提问触发 <code>prompt-submit</code>，之后 AI 每次新的思考前（<code>PreInvocation</code>）均自动从最新思考与工具调用提取上下文触发零 token 混合检索（<code>context-trigger</code>），报错时补充 <code>instant-trigger</code> 避坑提醒（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），仅对高相关命中注入 L1 极简线索，由 AI 通过 <code>experience_get</code> 按需展开 L2 完整解法或主动调用 <code>experience_recall</code>，并在回复首行显式提示本次召回或补充情况。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息；所有「按需展开 (L2)」「提问线索 (L1)」「思考/上下文触发 (L1)」「AI 主动查询」「报错即时避坑」交付均纳入召回实效统计。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
@@ -48,7 +48,7 @@
       <div class="diagram-node"><strong>更新分数</strong><small>置信度为（成功数＋1）÷（成功数＋失败数＋2）。稳定度自最近一次可信交付起每 90 天减半。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>休眠与唤醒</strong><small>至少三个会话有可信结果且稳定度低于 45% 才自动休眠，置顶条目豁免。本人可在经验库搜索休眠经验，唤醒后重新计分。</small></div>
     </div>
-    <h3>候选入库的自动准入与人工介入</h3><p>增量实时提取、夜间历史回填均自动覆盖所有已启用账号的隔离个人历史库，各账号的扫描水位线、回填游标、审阅箱与经验库严格按 <code>owner_id</code> 隔离。上游提取先剥离客户端样板噪音、保留报错头尾 Traceback 并跳过纯工具手滑；候选经验再依次通过 L0 硬规则（完整闭环句、真实证据、拦截残句/空壳占位词/客户端噪音）、L1 语义去重、L2 正向污染审核＋去路径化盲测（提炼与 L3 终审模型分离）与 L3 冲突归并四道闸门。在开启自动准入的分类下，仅<strong>L3 置信度 ≥ 0.90</strong> 且非细化分裂（<code>refines</code>）、非置顶/高重要度的常规条目自动入库或合并；其余条目及切回人工闸门的分类统一进入对应本人审阅箱待确认。</p>
+    <h3>候选入库的自动准入与人工介入</h3><p>增量实时提取、夜间历史回填均自动覆盖所有已启用账号的隔离个人历史库，各账号的扫描水位线、回填游标、审阅箱与经验库严格按 <code>owner_id</code> 隔离（超限大归档单独落入 <code>deferred_size</code> 检查点，不阻塞常规会话水位推进）；历史浏览块、项目与消息同时经后台增量补写 768 维向量并自动清理超期未完成分片与过期幂等日志。上游提取先剥离客户端样板噪音、保留报错头尾 Traceback 并跳过纯工具手滑；候选经验再依次通过 L0 硬规则（完整闭环句、真实证据、拦截残句/空壳占位词/客户端噪音）、L1 语义去重、L2 正向污染审核＋去路径化盲测（提炼与 L3 终审模型分离）与 L3 冲突归并四道闸门（退役条目同步清理查询变体，保持检索精准高速）。在开启自动准入的分类下，仅<strong>L3 置信度 ≥ 0.90</strong> 且非细化分裂（<code>refines</code>）、非置顶/高重要度的常规条目自动入库或合并；其余条目及切回人工闸门的分类统一进入对应本人审阅箱待确认。</p>
     <p>系统每天上午 09:00 按各启用账号已绑定的飞书 <code>open_id</code> 分别私聊发送待审经验日报，附带直达审阅箱的链接；审阅箱卡片直接展示 AI 置信度，并支持「全选本页」后一键批量通过或驳回。已入库条目继续依靠实际召回后的不适用/失败反馈与自动休眠闭环持续淘汰低效经验。</p>
     <p>在进化工坊的「经验召回与实际效果排行」和经验库列表中，可按经验汇总查看交付、采用、成功/失败、不适用与未知次数；打开「曝光与采用记录」后，可按单条经验或状态筛选、查看反馈说明、一键跳转到当时历史会话、人工校准或触发 AI 语义复核。</p>
     <h3>常驻手册怎样发布</h3>

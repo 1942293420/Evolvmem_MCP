@@ -40,7 +40,9 @@ CATEGORIES = {
 }
 
 MAX_ARCHIVE = 192 * 1024 * 1024
+MAX_FILES_PER_SKILL = 256
 WINDOWS_FOLDERS = {'references', 'scripts', 'assets', 'templates', 'examples', 'rules'}
+_BULK_ASSET_EXTENSIONS = {'.svg', '.xml', '.csv'}
 TEXT_EXTENSIONS = {'.md', '.txt', '.rst', '.py', '.ps1', '.sh', '.js', '.mjs', '.cjs',
                    '.ts', '.tsx', '.json', '.toml', '.yaml', '.yml', '.css', '.html', '.sql',
                    '.csv', '.xml', '.svg', '.ini', '.conf', '.rb', '.go', '.bat', '.cmd'}
@@ -422,6 +424,7 @@ def _regular(path):
 def _windows_files(directory):
     files = {}
     skipped = 0
+    candidates = []
     for current, folders, names in os.walk(directory, followlinks=False):
         parent = Path(current)
         if parent == directory:
@@ -438,20 +441,29 @@ def _windows_files(directory):
             if not allowed or not _regular(path) or not stat.S_ISREG(path.lstat().st_mode):
                 skipped += 1
                 continue
-            try:
-                with path.open('rb') as stream:
-                    data = stream.read(MAX_FILE + 1)
-                if len(data) > MAX_FILE:
-                    raise ValueError('file too large')
-                text = data.decode('utf-8-sig')
-            except (UnicodeError, ValueError):
-                if primary:
-                    raise ValueError(f'unreadable SKILL.md in {directory.name}') from None
-                skipped += 1
-                continue
-            text, redactions = SECRET_VALUE.subn('[REDACTED]', text)
-            skipped += bool(redactions)
-            files['SKILL.md' if primary else relative] = text
+            # Always keep SKILL.md first, then core docs/scripts/configs before bulk SVG/XML/CSV libraries.
+            tier = 0 if primary else (2 if path.suffix.lower() in _BULK_ASSET_EXTENSIONS else 1)
+            candidates.append((tier, relative, path, primary))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    for _, relative, path, primary in candidates:
+        if not primary and len(files) >= MAX_FILES_PER_SKILL:
+            skipped += 1
+            continue
+        try:
+            with path.open('rb') as stream:
+                data = stream.read(MAX_FILE + 1)
+            if len(data) > MAX_FILE:
+                raise ValueError('file too large')
+            text = data.decode('utf-8-sig')
+        except (UnicodeError, ValueError):
+            if primary:
+                raise ValueError(f'unreadable SKILL.md in {directory.name}') from None
+            skipped += 1
+            continue
+        text, redactions = SECRET_VALUE.subn('[REDACTED]', text)
+        skipped += bool(redactions)
+        files['SKILL.md' if primary else relative] = text
     return files, skipped
 
 

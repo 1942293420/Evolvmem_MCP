@@ -77,3 +77,25 @@ def test_official_binary_asset_is_returned_as_data(tmp_path):
     result = read_catalog(tmp_path, {'id': skill['id'], 'file': 'assets/example.png'})
     assert result['base64'] == 'iVBORw==' and 'text' not in result
     assert result['files'] == ['SKILL.md', 'assets/example.png']
+
+
+def test_windows_collect_caps_oversized_asset_skills_to_256_files(tmp_path):
+    from evolvmem.skill_library import MAX_FILES_PER_SKILL, validate
+
+    home = tmp_path / 'home'
+    big = home / '.agents' / 'skills' / 'logo-design'
+    _skill(big, 'logo-design', 'Logo skill instructions')
+    (big / 'scripts').mkdir()
+    (big / 'scripts' / 'audit.py').write_text('print("ok")\n', encoding='utf-8')
+    (big / 'assets').mkdir()
+    for i in range(300):
+        (big / 'assets' / f'sample_{i:04d}.svg').write_text('<svg/>', encoding='utf-8')
+
+    data = collect_windows(home)
+    validate(data, 'windows')
+    assert len(data['entries']) == 1
+    files = data['entries'][0]['files']
+    assert len(files) == MAX_FILES_PER_SKILL
+    assert 'SKILL.md' in files
+    assert 'scripts/audit.py' in files
+    assert data['screened_files'] >= 46

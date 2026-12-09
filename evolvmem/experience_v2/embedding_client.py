@@ -200,6 +200,13 @@ class EmbeddingClient:
         _require(out.get("contract_id") == self.retrieval_contract_id, "embedding_contract_mismatch")
         return validate_vector(out.get("vector"), 1024)
 
+    def encode_legacy_document(self, text, *, deadline=None):
+        _require(isinstance(text, str) and 0 < len(text) <= 32768, "invalid_embedding_input")
+        until = deadline if deadline is not None else time.monotonic() + self.config.request_timeout_seconds
+        out = self._post(dict(kind="legacy_document", text=text), until)
+        _require(out.get("contract_id") == self.legacy_contract_id, "embedding_contract_mismatch")
+        return validate_vector(out.get("vector"), 768)
+
     def encode_note(self, note: dict, *, deadline=None) -> EmbeddingProjection:
         text = note_text(note)
         _require(0 < len(text) <= 32768, "invalid_embedding_input")

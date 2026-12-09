@@ -131,19 +131,19 @@ def process_one(db, source, *, llm_reviewer=None):
         return False
     records = db.execute("""SELECT i.delivery_id::text,i.item_uid,i.delivered_at,i.outcome_command_keys,i.usage_result,
                coalesce(n.problem,''),coalesce(n.solution,''),coalesce(n.reusable_experience,''),
-               i.owner_id,coalesce(n.category,'')
+               i.owner_id,coalesce(n.category,''),coalesce(i.channel,'')
         FROM retrieval_impressions i
         LEFT JOIN experience_notes n ON n.id=i.item_uid AND n.owner_id=i.owner_id
         WHERE i.recipient_id=%s AND i.session_id=%s AND i.delivery_state='delivered' ORDER BY i.id""", (recipient,session)).fetchall()
     exposures = [
         Exposure(t,n,at,tuple(keys),tuple(extract_experience_signatures(prob,sol,reusable)) if (prob or sol or reusable) else ())
-        for t,n,at,keys,_,prob,sol,reusable,_own,_cat in records
+        for t,n,at,keys,_,prob,sol,reusable,_own,_cat,_ch in records
     ]
     rec_by_token = {
         r[0]: {
             'note_id': r[1], 'delivered_at': r[2], 'prior': r[4] if isinstance(r[4], dict) else None,
             'problem': r[5], 'solution': r[6], 'reusable_experience': r[7],
-            'owner_id': r[8], 'category': r[9],
+            'owner_id': r[8], 'category': r[9], 'channel': r[10],
         }
         for r in records
     }
@@ -160,11 +160,12 @@ def process_one(db, source, *, llm_reviewer=None):
         needs_eval = any(
             (not prior or prior.get('source') != ref or prior.get('rules_version') != RULES_VERSION
              or (llm_reviewer is not None
+                 and ch != 'context-trigger'
                  and prior.get('adoption') == 'unknown'
                  and prior.get('reason') == 'insufficient_evidence'
                  and int(prior.get('llm_calls') or 0) == 0))
             and (not prior or prior.get('reason') not in _PROTECTED_REASONS)
-            for _, _, _, _, prior, *_ in records
+            for _, _, _, _, prior, _, _, _, _, _, ch in records
         )
         if needs_eval:
             rows_cache = None
@@ -200,6 +201,7 @@ def process_one(db, source, *, llm_reviewer=None):
                 if (
                     llm_reviewer is not None
                     and rows_cache is not None
+                    and meta.get('channel') != 'context-trigger'
                     and outcome.get('adoption') == 'unknown'
                     and outcome.get('outcome') == 'unknown'
                     and outcome.get('reason') == 'insufficient_evidence'

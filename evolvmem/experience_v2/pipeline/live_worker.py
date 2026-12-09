@@ -382,8 +382,15 @@ def run_live_pipeline_tick(
     summary.update(habit_scan=habit_scan, already_processed=skipped, deferred_size=large,
                    scan_mode=scan_mode, effective_since=scan_since_dt.isoformat())
     if not waiting:
-        if not large:
-            _save_watermark(conn, owner, max(dt for _, dt in eligible), max((_archive_num(s.source_ref) for s, _ in eligible), default=0))
+        # Oversized (`large`) sources are already persisted in
+        # `pipeline_live_source_checkpoints` with status='deferred_size' and
+        # re-selected via `_unresolved_source_refs`, so they must not stall
+        # the live scan watermark for normal archives.
+        _save_watermark(
+            conn, owner,
+            max(dt for _, dt in eligible),
+            max((_archive_num(s.source_ref) for s, _ in eligible), default=0),
+        )
         return summary
     f_tr, s_tr, j_tr = _resolve_transports(
         flash_model, strong_model, judge_model, flash_transport, strong_transport, judge_transport,
@@ -449,7 +456,7 @@ def run_live_pipeline_tick(
             evaluate_circuit_breaker(conn, owner_id=owner, track='live')
         max_dt = max(dt for _, dt in eligible)
         max_aid = max((_archive_num(s.source_ref) for s, _ in eligible), default=0)
-        if not incomplete_dts and not large:
+        if not incomplete_dts:
             _save_watermark(conn, owner, max_dt, max_aid)
         else:
             safe_dt = min(incomplete_dts) - timedelta(seconds=1)

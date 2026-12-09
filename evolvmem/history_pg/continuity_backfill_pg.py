@@ -251,7 +251,53 @@ def run_continuity_backfill(
         hist_sync = sync_pending_live_history(cfg, user_id, limit=max(100, int(limit)), pool=pg_pool)
     except Exception as exc:
         hist_sync = {"synced": 0, "skipped": 0, "errors": [type(exc).__name__]}
-    return {"ok": True, "processed": processed, "skipped": skipped, "errors": errors, "history_synced": hist_sync, "llm_usage": {"calls": 0, "tokens": 0}}
+
+    maintenance: dict[str, Any] = {"expired_incomplete": 0, "pruned_write_requests": 0}
+    try:
+        import time as _time
+        cutoff_incomplete = _time.time() - 86400.0
+        with pg_pool.connection(dbname, role_kind="writer") as mconn:
+            with mconn.transaction():
+                cur_exp = mconn.execute(
+                    "UPDATE em_runtime.lan_session_uploads "
+                    "SET backfill_status='expired_incomplete', "
+                    "    backfill_result=COALESCE(NULLIF(backfill_result,''), '{\"code\":\"expired_incomplete\"}') "
+                    "WHERE backfill_status='pending' AND received_bytes < total_bytes AND received_at < %s",
+                    (cutoff_incomplete,),
+                )
+                maintenance["expired_incomplete"] = max(0, int(cur_exp.rowcount or 0))
+                cur_prn = mconn.execute(
+                    "DELETE FROM em_runtime.lan_write_requests WHERE ctid IN ("
+                    "  SELECT ctid FROM em_runtime.lan_write_requests "
+                    "  WHERE tool = 'session_archive_upload' "
+                    "    AND created_at::timestamptz < now() - interval '14 days' "
+                    "  LIMIT 2000"
+                    ")"
+                )
+                maintenance["pruned_write_requests"] = max(0, int(cur_prn.rowcount or 0))
+    except Exception as exc:
+        maintenance["error"] = type(exc).__name__
+
+    hist_embed: dict[str, Any] = {}
+    try:
+        from evolvmem.history_pg.history_embed_sync import sync_history_embeddings
+
+        hist_embed = sync_history_embeddings(
+            cfg, user_id, projects_limit=16, blocks_limit=24, messages_limit=48, pool=pg_pool, max_seconds=12.0,
+        )
+    except Exception as exc:
+        hist_embed = {"ok": False, "error": type(exc).__name__}
+
+    return {
+        "ok": True,
+        "processed": processed,
+        "skipped": skipped,
+        "errors": errors,
+        "history_synced": hist_sync,
+        "history_embeddings": hist_embed,
+        "maintenance": maintenance,
+        "llm_usage": {"calls": 0, "tokens": 0},
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

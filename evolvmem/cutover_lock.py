@@ -9,7 +9,10 @@ lock must remain available to the next process.
 from collections.abc import Iterator
 from contextlib import contextmanager
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows test/client environments lack POSIX fcntl.
+    fcntl = None  # type: ignore[assignment]
 import os
 from pathlib import Path
 import time
@@ -36,10 +39,14 @@ class CutoverLock:
 
     def shared(self, *, timeout_seconds: float = 30.0) -> "ContextManager[None]":
         """Hold the lock alongside other shared holders; block an exclusive one."""
+        if fcntl is None:
+            raise NotImplementedError("CutoverLock requires POSIX fcntl")
         return self._acquire(fcntl.LOCK_SH, timeout_seconds=timeout_seconds)
 
     def exclusive(self, *, timeout_seconds: float = 30.0) -> "ContextManager[None]":
         """Hold the lock alone, blocking shared and exclusive holders alike."""
+        if fcntl is None:
+            raise NotImplementedError("CutoverLock requires POSIX fcntl")
         return self._acquire(fcntl.LOCK_EX, timeout_seconds=timeout_seconds)
 
     @contextmanager

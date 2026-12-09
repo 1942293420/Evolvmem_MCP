@@ -76,7 +76,7 @@ class EmbeddingRuntime:
             and request.get("legacy_contract_id") == self.config.legacy.contract_id,
             "embedding_contract_mismatch")
         kind, text, deadline = request.get("kind"), request.get("text"), request.get("deadline")
-        _require(kind in ("query", "note") and isinstance(text, str) and 0 < len(text) <= 32768,
+        _require(kind in ("query", "note", "legacy_document") and isinstance(text, str) and 0 < len(text) <= 32768,
                  "invalid_embedding_input")
         _require(type(deadline) in (int, float) and time.monotonic() < deadline
             <= time.monotonic() + self.config.request_timeout_seconds + .1,
@@ -86,6 +86,9 @@ class EmbeddingRuntime:
             if kind == "query":
                 vector = self.retrieval.encode("query", text, deadline=deadline)
                 return dict(vector=validate_vector(vector, 1024), contract_id=self.config.retrieval.contract_id)
+            if kind == "legacy_document":
+                legacy = self.legacy.encode("document", text, deadline=deadline)
+                return dict(vector=validate_vector(legacy, 768), contract_id=self.config.legacy.contract_id)
             legacy = self.legacy.encode("document", text, deadline=deadline)
             retrieval = self.retrieval.encode("document", text, deadline=deadline)
             return dict(legacy_embedding=validate_vector(legacy, 768),
