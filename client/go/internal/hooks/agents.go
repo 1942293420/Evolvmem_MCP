@@ -159,16 +159,15 @@ func patchDSHCordisYAML(path, bootstrapExe string) (bool, error) {
 
 	var updated string
 	if len(nonEmptyNonComment) == 1 && strings.TrimSpace(lines[nonEmptyNonComment[0]]) == "[]" {
-		// Replace bare empty array `[]` with our YAML sequence item
-		lines[nonEmptyNonComment[0]] = block
-		updated = strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
+		// Remove the bare empty array `[]` line so remaining header comments format identically on re-runs
+		lines = append(lines[:nonEmptyNonComment[0]], lines[nonEmptyNonComment[0]+1:]...)
+		cleaned = strings.Join(lines, "\n")
+	}
+	trimmed := strings.TrimRight(cleaned, " \t\r\n")
+	if trimmed == "" {
+		updated = "# EvolvMem MCP patch layer\n" + block + "\n"
 	} else {
-		trimmed := strings.TrimRight(cleaned, " \t\r\n")
-		if trimmed == "" {
-			updated = "# EvolvMem MCP patch layer\n" + block + "\n"
-		} else {
-			updated = trimmed + "\n\n" + block + "\n"
-		}
+		updated = trimmed + "\n\n" + block + "\n"
 	}
 
 	if strings.ReplaceAll(orig, "\r\n", "\n") == updated {

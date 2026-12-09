@@ -125,7 +125,11 @@ func runSetupAgentCLI(clientHome string, argv []string) int {
 		cfg = &config.Config{}
 		cfg.ApplyDefaults()
 	}
-	bootExe := filepath.Join(clientHome, updater.BootstrapBinaryName())
+	bootName := "evolvmem-bootstrap"
+	if runtime.GOOS == "windows" {
+		bootName = "evolvmem-bootstrap.exe"
+	}
+	bootExe := filepath.Join(clientHome, bootName)
 	if target == "all" {
 		results := hooks.SetupAllDetectedAgents(cfg, bootExe, Version)
 		allOK := true
