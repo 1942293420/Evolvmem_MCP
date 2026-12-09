@@ -13,7 +13,6 @@ import (
 	"time"
 	"unsafe"
 
-	"evolvmem/agent/internal/collector"
 	"evolvmem/agent/internal/config"
 	"evolvmem/agent/internal/hooks"
 	"evolvmem/agent/internal/platform"
