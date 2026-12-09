@@ -226,3 +226,169 @@ def test_live_worker_does_not_starve_large_source_after_already_processed(monkey
     assert processed_refs == ['archive:1', 'archive:2']
     assert out['completed'] == 1
     assert saved == [('jiangli', t2, 2)]
+
+
+def test_l0_and_clean_line_stop_false_truncation_rejects_on_ascii_heavy_rules() -> None:
+    """Fix 1: 130-190 char Chinese+ASCII rules must pass cleanly without forced ellipsis or dangling semicolon."""
+    from evolvmem.experience_v2.gate.rules import L0_LIMITS, evaluate_l0_fields
+    from evolvmem.experience_v2.pipeline.extract import _clean_line
+
+    assert L0_LIMITS['problem'] >= 180
+    assert L0_LIMITS['solution'] >= 400
+    assert L0_LIMITS['reusable_experience'] >= 220
+
+    # Real JR18 & XR09 samples previously false-rejected by L0 at 120 chars
+    jr18_reus = (
+        '时间字段解析必须捕获 ValueError/TypeError/InvalidOperation/OverflowError/OSError，'
+        '失败时记 invalid_<字段> 警告并返回 None+invalid 精度，禁止静默当 0 计费。'
+    )
+    xr09_reus = (
+        'Windows 本地连 127.0.0.1 端口报 10013/0x271D 时，先运行 '
+        'netsh int ipv4 show excludedportrange protocol=tcp 查该端口是否被 Hyper-V/WinNAT 保留，再换端口或重置排除段。'
+    )
+    for reus in (jr18_reus, xr09_reus):
+        cleaned = _clean_line(reus, L0_LIMITS['reusable_experience'], preserve_truncation_marker=True)
+        assert cleaned == reus
+        assert not cleaned.endswith('…')
+        verdict, rc, _ = evaluate_l0_fields({
+            'category': '数据经验',
+            'kind': 'procedure',
+            'problem': '脚本解析时间字段或连接本地端口失败需要定位根因',
+            'solution': '按实测捕获对应异常或排查系统保留端口段并记录告警后恢复正常运行。',
+            'reusable_experience': cleaned,
+        }, require_evidence=False)
+        assert (verdict, rc) == ('pass', None)
+
+    # Semicolon boundary snapping must close with '。' instead of leaving a dangling trailing '；'
+    semi_overlong = ('美客多FULL走官方库存API，蓝鲸BI用本地Playwright补查，亚马逊走领星库存API；' + '补充长尾说明' * 40)
+    snapped = _clean_line(semi_overlong, 80, preserve_truncation_marker=True)
+    assert len(snapped) <= 80
+    assert snapped.endswith('。')
+    assert not snapped.endswith('；')
+
+    # Truly runaway unpunctuated overflow still emits ellipsis so L0 rejects genuine truncation
+    runaway = '缺少任何句末标点的超长碎片' * 25
+    forced = _clean_line(runaway, L0_LIMITS['reusable_experience'], preserve_truncation_marker=True)
+    assert len(forced) <= L0_LIMITS['reusable_experience']
+    assert forced.endswith('…')
+
+
+def test_l2_prompts_within_budget_and_harden_against_wrapped_ops_trivia() -> None:
+    """Fix 2: Prompts remain <=600 tokens while explicitly blocking path/command-wrapped generic ops trivia."""
+    from evolvmem.experience_v2.gate.value import L2_JUDGE_SYSTEM_PROMPT, L2_PREDICT_SYSTEM_PROMPT
+    from evolvmem.experience_v2.llm_meter import estimate_tokens
+    from evolvmem.experience_v2.pipeline.extract import EXTRACT_SYSTEM_PROMPT
+
+    assert estimate_tokens(EXTRACT_SYSTEM_PROMPT) <= 600
+    assert estimate_tokens(L2_PREDICT_SYSTEM_PROMPT) <= 600
+    assert estimate_tokens(L2_JUDGE_SYSTEM_PROMPT) <= 600
+    assert '对比参考答案' in L2_JUDGE_SYSTEM_PROMPT
+    for kw in ('PATH', 'venv', 'information_schema', 'Select-String', 'ssh-keygen', '严格一致'):
+        assert kw in L2_JUDGE_SYSTEM_PROMPT
+
+
+def test_l2_contradiction_guard_escalates_l2a_and_reconciles_l2b() -> None:
+    """Fix 3: Self-contradictory L2a reject (XR12 pattern) escalates to L2b; weak_evidence rejects remain intact."""
+    import json
+    from evolvmem.experience_v2.gate.value import _detect_judge_contradiction, assess_value_cascade
+
+    # Exact XR12 production contradiction: verdict=reject(common_knowledge) while detail states business rule + blind miss/conflict
+    xr12_detail = '参考根因是证明片段混入非规格文本被校验判无效，属业务口径；盲测猜成数值精度/哈希不匹配并改校验逻辑，与参考口径冲突且未命中具体机制'
+    assert _detect_judge_contradiction(True, 'common_knowledge', xr12_detail) == 'detail_contradicts_reject'
+
+    # Genuine weak_evidence reject that also notes blind miss (JR03 pattern) must NOT be treated as contradiction
+    jr03_detail = '参考仅称根因在portal-search.js搜索逻辑，未暴露具体缺陷机制，属根因未暴露；且盲测泛化为PowerShell平台差异，未命中具体机制。'
+    assert _detect_judge_contradiction(True, 'weak_evidence', jr03_detail) is None
+
+    # Genuine common_knowledge reject must NOT be treated as contradiction
+    ck_detail = '盲测已独立命中参考核心机制：Windows默认编码非UTF-8，属通用跨平台常识。'
+    assert _detect_judge_contradiction(True, 'common_knowledge', ck_detail) is None
+
+    # Contradictory pass where detail says blind hit + generic trivia
+    assert _detect_judge_contradiction(False, 'common_knowledge', '盲测已独立命中，属通用运维常识，应拦截。') == 'detail_contradicts_pass'
+
+    # End-to-end assess_value_cascade: L2a self-contradictory reject escalates to L2b instead of killing proposal
+    calls: list[tuple[str, str]] = []
+
+    class _NoopConn:
+        def execute(self, *a, **kw):
+            return SimpleNamespace(fetchone=lambda: (0,), fetchall=lambda: [])
+
+    def flash_tr(model, messages, max_tokens):
+        is_judge = '对比参考答案' in messages[0]['content']
+        calls.append(('flash', 'judge' if is_judge else 'predict'))
+        if not is_judge:
+            return {'text': '猜成数值精度或哈希校验失败，修改校验逻辑', 'input_tokens': 30, 'output_tokens': 20}
+        return {
+            'text': json.dumps({
+                'verdict': 'reject',
+                'reason_code': 'common_knowledge',
+                'confidence': 0.85,
+                'detail': xr12_detail,
+            }, ensure_ascii=False),
+            'input_tokens': 50, 'output_tokens': 40,
+        }
+
+    def strong_tr(model, messages, max_tokens):
+        is_judge = '对比参考答案' in messages[0]['content']
+        calls.append(('strong', 'judge' if is_judge else 'predict'))
+        if not is_judge:
+            return {'text': '排查哈希签名和行号映射', 'input_tokens': 30, 'output_tokens': 20}
+        return {
+            'text': json.dumps({
+                'verdict': 'pass',
+                'reason_code': 'common_knowledge',
+                'confidence': 0.9,
+                'detail': '属明确业务口径，盲测未命中剔除非规格文本规则，故放行。',
+            }, ensure_ascii=False),
+            'input_tokens': 50, 'output_tokens': 30,
+        }
+
+    out = assess_value_cascade(
+        _NoopConn(),
+        problem='知识问答脚本对含退货退款金额的证明片段报 bad proof 2504:1',
+        solution='证明片段混入退货退款等非规格文本，剔除后重跑通过。',
+        reusable_experience='知识库证明片段只保留规格与出处，遇 bad proof 剔除退货退款等非规格文本后重跑，勿改校验逻辑。',
+        scope={'project': 'eva'},
+        flash_model='flash-test',
+        strong_model='strong-test',
+        flash_transport=flash_tr,
+        strong_transport=strong_tr,
+        category='业务经验',
+        kind='pitfall',
+    )
+    assert calls == [('flash', 'predict'), ('flash', 'judge'), ('strong', 'predict'), ('strong', 'judge')]
+    assert out.verdict == 'pass'
+    assert out.layer == 'L2b'
+    assert out.decisions[0]['meta'].get('contradiction_reconciled') == 'l2a_reject_escalated_to_l2b'
+
+    # End-to-end L2b contradiction reconciliation: L2b pass whose detail says generic trivia + blind hit -> reject
+    def strong_tr_bad_pass(model, messages, max_tokens):
+        if '对比参考答案' not in messages[0]['content']:
+            return {'text': '查常见安装目录把 go.exe 加入 PATH', 'input_tokens': 20, 'output_tokens': 15}
+        return {
+            'text': json.dumps({
+                'verdict': 'pass',
+                'reason_code': 'common_knowledge',
+                'confidence': 0.8,
+                'detail': '盲测已独立命中加PATH核心机制，属通用运维常识，应驳回。',
+            }, ensure_ascii=False),
+            'input_tokens': 40, 'output_tokens': 25,
+        }
+
+    out2 = assess_value_cascade(
+        _NoopConn(),
+        problem='Windows 执行 go version 报命令未识别',
+        solution='找到 C:\\Program Files\\Go\\bin\\go.exe 加入 PATH。',
+        reusable_experience='找不到 go 命令时探测常见安装目录并加入 PATH。',
+        scope={'os': 'windows'},
+        flash_model='flash-test',
+        strong_model='strong-test',
+        flash_transport=flash_tr,
+        strong_transport=strong_tr_bad_pass,
+        category='系统环境经验',
+        kind='env_fact',
+    )
+    assert out2.verdict == 'reject'
+    assert out2.reason_code == 'common_knowledge'
+    assert out2.decisions[1]['meta'].get('contradiction_reconciled') == 'l2b_detail_contradicts_pass'

@@ -88,7 +88,7 @@ def _insert_proposal(conn, svc: ProposalService, owner: str, body: dict) -> str:
 def test_l0_rules_length_secrets_and_history_evidence_verifier(pg_exp_schema, tmp_path: Path):
     from evolvmem.experience_v2.gate.rules import L0_LIMITS, SqliteHistoryEvidenceVerifier, run_l0_gate
 
-    assert L0_LIMITS == {'problem': 120, 'solution': 240, 'reusable_experience': 120, 'misbelief': 160}
+    assert L0_LIMITS == {'problem': 180, 'solution': 400, 'reusable_experience': 220, 'misbelief': 200}
 
     conn, _schema, _dsn = pg_exp_schema
     apply_experience_migrations(conn)

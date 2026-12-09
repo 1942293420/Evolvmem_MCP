@@ -25,13 +25,13 @@ EXTRACT_SYSTEM_PROMPT = (
     '- tool_fumble：调工具手滑（apply_patch行不匹配、os error 206、引号/heredoc/python -c/BOM/三元语法错、路径参数拼错、StartLine写反、非git跑git、Linux脚本跑Windows）；\n'
     '- harness_noise：客户端自身机制（output.txt截断落盘、background task、manage_task DONE、Plan mode、PowerShell InitializeDefaultDrives噪音）；\n'
     '- hollow_or_unknown：根因被截断/“无法确认”、仅剩“某class/某字段/两个指定接口”空壳占位词，或目录树/某天磁盘快照；\n'
-    '- task_log：仅派活/回执/单次统计（含固定口径则只提炼口径）；common_knowledge：通用编程/系统常识；one_off_bug：已修局部笔误。\n'
-    '【防剧透与完整句】：problem只写「场景+表象」(<=100字，勿剧透根因结论解法)；reusable_experience写完整闭环规则(<=110字)，禁残句或仅写“适用前提：…”。\n'
+    '- task_log：仅派活/回执/单次统计（含固定口径则只提炼口径）；common_knowledge：通用编程/运维常识（含找默认目录加PATH、换venv、查information_schema、DNS失败重试、Select-String/Get-Command常规用法）；one_off_bug：已修局部笔误。\n'
+    '【防剧透与完整句】：problem只写「场景+表象」(<=120字，勿剧透根因结论解法)；reusable_experience写完整闭环句(<=160字，勿以分号或省略号结尾)，禁仅写“适用前提：…”。\n'
     '仅输出单个JSON，保留填完整，跳过填skip_reason（类型:原因）其余留空：\n'
     f'{{"skip_reason":"","category":"{"|".join(CATEGORIES)}",'
-    '"problem":"<=100字场景表象(勿剧透根因结论解法)","solution":"<=220字真实根因与具体做法",'
-    '"reusable_experience":"<=110字完整闭环规则","kind":"env_fact|pitfall|procedure|preference|decision",'
-    '"misbelief":"<=140字当时误以为何，无则留空","scope":{}}。scope只写有依据条件，报错签名由程序核实。'
+    '"problem":"<=120字场景表象(勿剧透根因结论解法)","solution":"<=300字真实根因与具体做法",'
+    '"reusable_experience":"<=160字完整闭环规则","kind":"env_fact|pitfall|procedure|preference|decision",'
+    '"misbelief":"<=160字当时误以为何，无则留空","scope":{}}。scope只写有依据条件，报错签名由程序核实。'
 )
 
 
@@ -74,13 +74,19 @@ def _clean_line(text: Any, limit: int, *, preserve_truncation_marker: bool = Fal
         return single
     cut = single[:limit]
     floor = max(1, int(limit * 0.55))
-    # Only snap silently to a real sentence boundary with balanced delimiters so
-    # we never smuggle dangling fragments past L0 truncation checks.
-    for sep in ('。', '！', '？', '；', ';'):
+    # Prefer complete sentence terminators; if snapping to a semicolon, close it
+    # cleanly with '。' instead of leaving a dangling trailing semicolon.
+    for sep in ('。', '！', '？'):
         pos = cut.rfind(sep)
         if pos >= floor:
             cand = cut[: pos + 1].rstrip()
             if _has_balanced_delimiters(cand):
+                return cand
+    for sep in ('；', ';'):
+        pos = cut.rfind(sep)
+        if pos >= floor:
+            cand = cut[:pos].rstrip(' ，,;；') + '。'
+            if len(cand) <= limit and _has_balanced_delimiters(cand):
                 return cand
     if preserve_truncation_marker:
         body = cut[: max(1, limit - 1)].rstrip(' ，,;；。. ')

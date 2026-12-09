@@ -24,11 +24,41 @@ L2_JUDGE_SYSTEM_PROMPT = (
     '  0) weak_evidence：参考自身不完备（含“根因未暴露/无法确认/逐项排查/尚未实施”、含“某class/某字段/指定接口”空壳占位词、或仅目录树/一次性磁盘快照）；'
     '业务/数据/preference/decision 给出明确内部口径/映射优先级/边界即为完备，禁按修Bug标准误判；\n'
     '  1) one_off_bug：调工具语法手滑（引号/heredoc/python -c/BOM/三元语法错、路径参数拼错、行号写反、非git跑git、Linux脚本跑Windows），夹带本机路径/文件名也必须 reject；\n'
-    '  2) common_knowledge：通用编程/运维常识（如NotADirectoryError、active但403），或AI客户端机制（output.txt、background task、Plan mode、InitializeDefaultDrives）；\n'
-    '  3) common_knowledge：去路径化后盲测未靠剧透即独立猜中参考的核心具体机制（忽略本机路径/行号/sha256）。\n'
-    '- verdict 填 "pass"（放行入库）：具备具体实证根因、内部口径或特定工具/CLI/运行时私有行为（如特定字符截断上限+参数投影、SIGTERM跳过钩子、stdout/stderr分离、跨窗口原型泄漏），且盲测未命中该具体机制或与口径冲突。\n'
-    '仅输出单个 JSON：{"verdict":"reject或pass","reason_code":"common_knowledge|weak_evidence|one_off_bug|task_log","confidence":0.0~1.0,"detail":"<=120字"}。'
+    '  2) common_knowledge：剥离本机路径/默认安装目录/收尾核验后仍属通用编程或运维常识（如找不到命令就查常见目录加PATH或换venv、DNS/SSH偶发失败先重试、ssh-keygen清指纹、查information_schema核对表列、PowerShell Select-String/Get-Command常规行为、凭据安全不绕过），或AI客户端机制（output.txt/background task/Plan mode/InitializeDefaultDrives）；禁把常规运维动作当私有口径放行；\n'
+    '  3) common_knowledge：去路径化后盲测未靠剧透即独立猜中参考的核心具体机制（忽略路径/行号/sha256）。\n'
+    '- verdict 填 "pass"（放行入库）：具备具体实证根因、内部业务/数据口径或特定工具/CLI/运行时私有行为（如跨帧eof重建、allow_tenant_fallback=False、精简runtime缺_sqlite3、SIGTERM跳过钩子），且盲测未命中该具体机制或与口径冲突。\n'
+    'verdict必须与detail严格一致。仅输出单个 JSON：{"verdict":"reject或pass","reason_code":"common_knowledge|weak_evidence|one_off_bug|task_log","confidence":0.0~1.0,"detail":"<=120字"}。'
 )
+
+_DETAIL_PASS_SIGNALS_RE = re.compile(
+    r'(?:盲测.{0,22}(?:未命中|未猜中|没命中|没猜中|未复现|与参考.{0,8}冲突)|'
+    r'与参考(?:口径)?冲突|口径冲突|属(?:于)?(?:具体)?(?:内部|业务|私有)(?:决策)?口径|'
+    r'(?:故|应|予以)放行)'
+)
+_DETAIL_REJECT_SIGNALS_RE = re.compile(
+    r'(?:盲测.{0,14}(?:已独立命中|独立命中|独立猜中|已命中|直接命中|命中参考核心|猜中核心)|'
+    r'属(?:于)?通用.{0,12}常识|常规运维常识|通用(?:编程|系统|网络|运维|SQL|编码|跨平台|路径排查)常识|'
+    r'不完备|根因未暴露|根因未确认|空壳占位|工具(?:调用)?手滑|单次(?:操作)?失误|'
+    r'(?:故|应|予以)(?:拦截|驳回))'
+)
+
+
+def _detect_judge_contradiction(consistent: bool, reason_code: str, detail: str) -> str | None:
+    """Detect self-contradictory Judge JSON where verdict disagrees with detail reasoning."""
+    text = str(detail or '').strip()
+    if not text:
+        return None
+    has_pass_signal = bool(_DETAIL_PASS_SIGNALS_RE.search(text))
+    has_reject_signal = bool(_DETAIL_REJECT_SIGNALS_RE.search(text))
+    if consistent:
+        # Only check common_knowledge rejections; weak_evidence/one_off_bug/task_log
+        # legitimately reject hollow references even when blind prediction missed.
+        if reason_code == 'common_knowledge' and has_pass_signal and not has_reject_signal:
+            return 'detail_contradicts_reject'
+    else:
+        if has_reject_signal and not has_pass_signal:
+            return 'detail_contradicts_pass'
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +254,14 @@ def assess_value_cascade(
         kind=kind,
         reusable_experience=reusable_experience,
     )
+    l2a_contradiction = _detect_judge_contradiction(flash_hit, flash_reason, flash_detail)
+    l2a_escalated = False
+    if flash_hit and l2a_contradiction == 'detail_contradicts_reject':
+        # Never let a self-contradictory L2a flash verdict silently kill a proposal;
+        # escalate to the L2b strong model for an independent second check.
+        flash_hit = False
+        l2a_escalated = True
+
     if flash_hit:
         f_reason = flash_reason or 'common_knowledge'
         default_det = {
@@ -254,14 +292,22 @@ def assess_value_cascade(
             decisions=(dec_l2a,),
         )
 
+    l2a_meta: dict[str, Any] = {'blind_prompt': blind_prompt, 'model_prediction': flash_pred, 'tokens_used': flash_toks}
+    if l2a_escalated:
+        l2a_meta['contradiction_reconciled'] = 'l2a_reject_escalated_to_l2b'
+    elif l2a_contradiction == 'detail_contradicts_pass':
+        l2a_meta['contradiction_noted'] = 'l2a_detail_contradicts_pass'
     dec_l2a_pass = {
         'layer': 'L2a',
         'verdict': 'pass',
         'reason_code': None,
         'confidence': flash_conf,
         'judge_model': flash_model,
-        'detail': (flash_detail or 'flash 盲测未命中，移交强模型复核')[:200],
-        'meta': {'blind_prompt': blind_prompt, 'model_prediction': flash_pred, 'tokens_used': flash_toks},
+        'detail': (
+            f'[L2a理由与结论冲突，移交强模型复核] {flash_detail}' if l2a_escalated
+            else (flash_detail or 'flash 盲测未命中，移交强模型复核')
+        )[:200],
+        'meta': l2a_meta,
     }
     strong_pred, strong_hit, strong_conf, strong_detail, strong_toks, strong_reason = _run_single_tier(
         conn,
@@ -280,6 +326,16 @@ def assess_value_cascade(
         kind=kind,
         reusable_experience=reusable_experience,
     )
+    l2b_contradiction = _detect_judge_contradiction(strong_hit, strong_reason, strong_detail)
+    l2b_reconciled: str | None = None
+    if strong_hit and l2b_contradiction == 'detail_contradicts_reject':
+        strong_hit = False
+        l2b_reconciled = 'l2b_detail_contradicts_reject'
+    elif (not strong_hit) and l2b_contradiction == 'detail_contradicts_pass':
+        strong_hit = True
+        strong_reason = strong_reason or 'common_knowledge'
+        l2b_reconciled = 'l2b_detail_contradicts_pass'
+
     if strong_hit:
         s_reason = strong_reason or 'common_knowledge'
         default_det = {
@@ -287,6 +343,12 @@ def assess_value_cascade(
             'one_off_bug': '属于工具手滑或单次操作失误',
             'task_log': '属于一次性任务过程记录',
         }.get(s_reason, '强模型盲测命中，模型本身可推导出解法')
+        l2b_meta: dict[str, Any] = {
+            'blind_prompt': blind_prompt, 'model_prediction': strong_pred,
+            'flash_prediction': flash_pred, 'tokens_used': strong_toks,
+        }
+        if l2b_reconciled:
+            l2b_meta['contradiction_reconciled'] = l2b_reconciled
         dec_l2b = {
             'layer': 'L2b',
             'verdict': 'reject',
@@ -294,7 +356,7 @@ def assess_value_cascade(
             'confidence': strong_conf,
             'judge_model': strong_model,
             'detail': (strong_detail or default_det)[:200],
-            'meta': {'blind_prompt': blind_prompt, 'model_prediction': strong_pred, 'flash_prediction': flash_pred, 'tokens_used': strong_toks},
+            'meta': l2b_meta,
         }
         return L2ValueOutcome(
             layer='L2b',
@@ -310,6 +372,12 @@ def assess_value_cascade(
             decisions=(dec_l2a_pass, dec_l2b),
         )
 
+    l2b_pass_meta: dict[str, Any] = {
+        'blind_prompt': blind_prompt, 'model_prediction': strong_pred,
+        'flash_prediction': flash_pred, 'tokens_used': strong_toks,
+    }
+    if l2b_reconciled:
+        l2b_pass_meta['contradiction_reconciled'] = l2b_reconciled
     dec_l2b_pass = {
         'layer': 'L2b',
         'verdict': 'pass',
@@ -317,7 +385,7 @@ def assess_value_cascade(
         'confidence': strong_conf,
         'judge_model': strong_model,
         'detail': (strong_detail or '强模型盲测未命中，确认为高价值私有/经验知识')[:200],
-        'meta': {'blind_prompt': blind_prompt, 'model_prediction': strong_pred, 'flash_prediction': flash_pred, 'tokens_used': strong_toks},
+        'meta': l2b_pass_meta,
     }
     return L2ValueOutcome(
         layer='L2b',

@@ -48,7 +48,7 @@
       <div class="diagram-node"><strong>更新分数</strong><small>置信度为（成功数＋1）÷（成功数＋失败数＋2）。稳定度自最近一次可信交付起每 90 天减半。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>休眠与唤醒</strong><small>至少三个会话有可信结果且稳定度低于 45% 才自动休眠，置顶条目豁免。本人可在经验库搜索休眠经验，唤醒后重新计分。</small></div>
     </div>
-    <h3>候选入库的自动准入与人工介入</h3><p>增量实时提取、夜间历史回填均自动覆盖所有已启用账号的隔离个人历史库，各账号的扫描水位线、回填游标、审阅箱与经验库严格按 <code>owner_id</code> 隔离（超限大归档单独落入 <code>deferred_size</code> 检查点，不阻塞常规会话水位推进）；历史浏览块、项目与消息同时经后台增量补写 768 维向量并自动清理超期未完成分片与过期幂等日志。上游提取先剥离客户端样板噪音、保留报错头尾 Traceback 并跳过纯工具手滑；候选经验再依次通过 L0 硬规则（完整闭环句、真实证据、拦截残句/空壳占位词/客户端噪音）、L1 语义去重、L2 正向污染审核＋去路径化盲测（提炼与 L3 终审模型分离）与 L3 冲突归并四道闸门（退役条目同步清理查询变体，保持检索精准高速）。在开启自动准入的分类下，仅<strong>L3 置信度 ≥ 0.90</strong> 且非细化分裂（<code>refines</code>）、非置顶/高重要度的常规条目自动入库或合并；其余条目及切回人工闸门的分类统一进入对应本人审阅箱待确认。</p>
+    <h3>候选入库的自动准入与人工介入</h3><p>增量实时提取、夜间历史回填均自动覆盖所有已启用账号的隔离个人历史库，各账号的扫描水位线、回填游标、审阅箱与经验库严格按 <code>owner_id</code> 隔离（超限大归档单独落入 <code>deferred_size</code> 检查点，不阻塞常规会话水位推进）；历史浏览块、项目与消息同时经后台增量补写 768 维向量并自动清理超期未完成分片与过期幂等日志。上游提取先剥离客户端样板噪音、保留报错头尾 Traceback 并跳过纯工具手滑，输出字段留足含路径/命令的完整句余量（L0 上限 180/400/220 字，避免硬截断成残句误杀）；候选经验再依次通过 L0 硬规则（完整闭环句、真实证据、拦截残句/空壳占位词/客户端噪音）、L1 语义去重、L2 正向污染审核＋去路径化盲测（禁因默认目录/常规运维套路误当私有口径，且对理由与结论自相矛盾的 L2 判决自动升级复核/纠偏，提炼与 L3 终审模型分离）与 L3 冲突归并四道闸门（退役条目同步清理查询变体，保持检索精准高速）。在开启自动准入的分类下，仅<strong>L3 置信度 ≥ 0.90</strong> 且非细化分裂（<code>refines</code>）、非置顶/高重要度的常规条目自动入库或合并；其余条目及切回人工闸门的分类统一进入对应本人审阅箱待确认。</p>
     <p>系统每天上午 09:00 按各启用账号已绑定的飞书 <code>open_id</code> 分别私聊发送待审经验日报，附带直达审阅箱的链接；审阅箱卡片直接展示 AI 置信度，并支持「全选本页」后一键批量通过或驳回。已入库条目继续依靠实际召回后的不适用/失败反馈与自动休眠闭环持续淘汰低效经验。</p>
     <p>在进化工坊的「经验召回与实际效果排行」和经验库列表中，可按经验汇总查看交付、采用、成功/失败、不适用与未知次数；打开「曝光与采用记录」后，可按单条经验或状态筛选、查看反馈说明、一键跳转到当时历史会话、人工校准或触发 AI 语义复核。</p>
     <h3>常驻手册怎样发布</h3>
@@ -85,8 +85,8 @@
       <div class="diagram-node"><strong>保存和维护</strong><small>正文和向量一同保存；失败保留输入，他人按授权只读</small></div>
     </div>
     <h3>候选经验怎样审阅</h3><div class="diagram-flow" role="img" aria-label="关键片段去噪与四道严格闸门校验、独立强裁判防污染、审阅箱确认与反馈闭环">
-      <div class="diagram-node"><strong>1 · 片段去噪与 L0 硬拦截</strong><small>先剥离客户端噪音、保留报错尾部 Traceback 并过滤纯工具手滑；L0 拦截截断残句、空壳占位词、客户端机制噪音与无根因自述。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>2 · L1/L2/L3 独立强裁判终审</strong><small>L1 语义去重；L2 执行正向污染审核＋去路径化盲测（禁因夹带路径放行常识）；L3 由独立推理裁判把同机制归并，细化（refines）不自动裂变新条。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>1 · 片段去噪与 L0 硬拦截</strong><small>先剥离客户端噪音、保留报错尾部 Traceback 并过滤纯工具手滑；L0 上限放宽至 180/400/220 字避免含路径好经验被截断误杀，同时精准拦截真残句、空壳占位词、客户端噪音与无根因自述。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>2 · L1/L2/L3 独立强裁判终审</strong><small>L1 语义去重；L2 执行正向污染审核＋去路径化盲测（剥离路径与常规运维套路防常识绕过，并自动识别/升级复核理由与 verdict 冲突的自相矛盾判决）；L3 由独立推理裁判把同机制归并，细化（refines）不自动裂变新条。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>3 · 审阅箱确认 / 条件放行</strong><small>人工闸门分类、refines 细化、置信度 &lt; 0.90 或置顶/高重要度条目进入各自审阅箱（每日 09:00 飞书私聊日报并支持批量处理）；校准达标分类才按规则自动入库。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>4 · 反馈闭环校准</strong><small>写入后保留每条来源，并依靠实际召回后的采纳/不适用/成败反馈自动调节置信度与休眠状态。</small></div>
     </div>
