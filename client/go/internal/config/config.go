@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -138,6 +139,15 @@ func (c *Config) EffectiveEndpoint(pol *ServerPolicy) string {
 		}
 	}
 	return strings.TrimSpace(c.URL)
+}
+
+// ResolveWebConsoleURL derives the EvolvMem Web Console v2 HTTP URL (:9377) from the MCP URL.
+func ResolveWebConsoleURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err == nil && u.Hostname() != "" {
+		return "http://" + u.Hostname() + ":9377"
+	}
+	return "http://192.168.1.135:9377"
 }
 
 func (c *Config) ResolveCodexRoot() string {

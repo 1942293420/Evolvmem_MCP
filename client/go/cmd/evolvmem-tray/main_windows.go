@@ -41,6 +41,7 @@ var (
 	procGetCursorPos        = user32.NewProc("GetCursorPos")
 	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
 	procMessageBoxW         = user32.NewProc("MessageBoxW")
+	procDestroyWindow       = user32.NewProc("DestroyWindow")
 	procCreateIconIndirect  = user32.NewProc("CreateIconIndirect")
 	procDestroyIcon         = user32.NewProc("DestroyIcon")
 	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
@@ -49,12 +50,14 @@ var (
 )
 
 const (
-	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
-	wmTimer       = 0x0113
-	wmTrayCallback = 0x8000 + 1
-	wmRButtonUp   = 0x0205
-	wmLButtonDbl  = 0x0203
+	wmDestroy       = 0x0002
+	wmCommand       = 0x0111
+	wmTimer         = 0x0113
+	wmTrayCallback  = 0x8000 + 1
+	wmShowDashboard = 0x8000 + 2
+	wmLButtonUp     = 0x0202
+	wmRButtonUp     = 0x0205
+	wmLButtonDbl    = 0x0203
 
 	nimAdd    = 0x00000000
 	nimModify = 0x00000001
@@ -161,6 +164,10 @@ func checkTrayBinaryRestart(hwnd uintptr) {
 		_, _, _ = procCloseHandle.Call(trayMutex)
 		trayMutex = 0
 	}
+	if panelHwnd != 0 {
+		_, _, _ = procDestroyWindow.Call(panelHwnd)
+		panelHwnd = 0
+	}
 	_ = platform.SpawnBackgroundDaemon(trayExePath)
 	_, _, _ = procPostQuitMessage.Call(0)
 }
@@ -236,7 +243,7 @@ func showContextMenu(hwnd uintptr) {
 		p, _ := syscall.UTF16PtrFromString(text)
 		_, _, _ = procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(p)))
 	}
-	add(mfString, idMenuStatus, "查看当前状态")
+	add(mfString, idMenuStatus, "打开状态窗口")
 	add(mfString, idMenuSyncNow, "立即同步")
 	if collector.IsPaused(clientHome) {
 		add(mfString, idMenuPause, "恢复同步")
@@ -258,12 +265,7 @@ func handleMenuCommand(id uintptr) {
 	bootExe := filepath.Join(clientHome, "evolvmem-bootstrap.exe")
 	switch id {
 	case idMenuStatus:
-		var st map[string]any
-		_ = config.ReadJSONFile(filepath.Join(clientHome, "agent-status.json"), &st)
-		summary := fmt.Sprintf("版本: %v\n状态: %v\nHooks: %v\n最近同步: %v", st["version"], st["health"], st["hooks_status"], st["last_sync_ok_utc"])
-		tPtr, _ := syscall.UTF16PtrFromString("EvolvMem Agent 状态")
-		mPtr, _ := syscall.UTF16PtrFromString(summary)
-		_, _, _ = procMessageBoxW.Call(trayHwnd, uintptr(unsafe.Pointer(mPtr)), uintptr(unsafe.Pointer(tPtr)), 0x40)
+		showDashboardWindow()
 	case idMenuSyncNow:
 		cmd := exec.Command(bootExe, "sync-now")
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000, HideWindow: true}
@@ -278,10 +280,18 @@ func handleMenuCommand(id uintptr) {
 		_ = cmd.Run()
 		updateTrayState(nimModify)
 	case idMenuConsole:
-		cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", "http://192.168.1.135")
+		webURL := "http://192.168.1.135:9377"
+		if cfg, err := config.LoadConfig(clientHome); err == nil {
+			webURL = config.ResolveWebConsoleURL(cfg.URL)
+		}
+		cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", webURL)
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000, HideWindow: true}
 		_ = cmd.Start()
 	case idMenuExit:
+		if panelHwnd != 0 {
+			_, _, _ = procDestroyWindow.Call(panelHwnd)
+			panelHwnd = 0
+		}
 		_, _, _ = procPostQuitMessage.Call(0)
 	}
 }
@@ -289,12 +299,22 @@ func handleMenuCommand(id uintptr) {
 func wndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr {
 	switch umsg {
 	case wmTrayCallback:
-		if lParam == wmRButtonUp || lParam == wmLButtonDbl {
+		if lParam == wmLButtonUp || lParam == wmLButtonDbl {
+			showDashboardWindow()
+			return 0
+		}
+		if lParam == wmRButtonUp {
 			showContextMenu(hwnd)
 			return 0
 		}
+	case wmShowDashboard:
+		showDashboardWindow()
+		return 0
 	case wmTimer:
 		updateTrayState(nimModify)
+		if isPanelVisible() {
+			refreshLocalSnapshot(time.Since(lastAsyncProbe) >= 30*time.Second)
+		}
 		checkTrayBinaryRestart(hwnd)
 		return 0
 	case wmCommand:
@@ -323,10 +343,14 @@ func ensureDaemonRunning(home string) {
 
 func main() {
 	home := config.ClientHome()
+	showOnStart := false
 	for _, arg := range os.Args[1:] {
 		if arg == "--ensure-daemon" || arg == "--watchdog" {
 			ensureDaemonRunning(home)
 			return
+		}
+		if arg == "--show" {
+			showOnStart = true
 		}
 	}
 	ensureDaemonRunning(home)
@@ -338,9 +362,11 @@ func main() {
 		if mHandle != 0 {
 			_, _, _ = procCloseHandle.Call(mHandle)
 		}
+		signalExistingTrayShowWindow()
 		return
 	}
 	trayMutex = mHandle
+	defer destroyPanelFonts()
 
 	clientHome = home
 	trayExePath = filepath.Join(home, "evolvmem-tray.exe")
@@ -371,6 +397,9 @@ func main() {
 	}()
 
 	_, _, _ = procSetTimer.Call(trayHwnd, 1, uintptr((5*time.Second).Milliseconds()), 0)
+	if showOnStart {
+		showDashboardWindow()
+	}
 	var m msg
 	for {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)

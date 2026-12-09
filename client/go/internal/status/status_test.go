@@ -1,0 +1,108 @@
+package status
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"evolvmem/agent/internal/config"
+	"evolvmem/agent/internal/hooks"
+	"evolvmem/agent/internal/platform"
+)
+
+func TestCollectLocalAndProbeServer(t *testing.T) {
+	base := t.TempDir()
+	clientHome := filepath.Join(base, "client-home")
+	prof := filepath.Join(base, "profile")
+	t.Setenv("HOME", prof)
+	t.Setenv("USERPROFILE", prof)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		inner, _ := json.Marshal(map[string]any{
+			"available":          true,
+			"backend":            "postgres",
+			"active_memories":    1234,
+			"session_archives":   56,
+			"authenticated_user": "uuid-u1",
+		})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req["id"],
+			"result": map[string]any{
+				"isError": false,
+				"content": []map[string]any{{"type": "text", "text": string(inner)}},
+			},
+		})
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	agyRoot := filepath.Join(prof, ".gemini", "antigravity")
+	agyCfgRoot := filepath.Join(prof, ".gemini", "config")
+	codexRoot := filepath.Join(prof, ".codex")
+	_ = os.MkdirAll(agyRoot, 0o755)
+	_ = os.MkdirAll(codexRoot, 0o755)
+	_ = os.WriteFile(filepath.Join(codexRoot, "config.toml"), []byte("[mcp_servers.evolvmem]\nurl = \"http://192.168.1.135:9378/mcp\"\n"), 0o600)
+
+	bootExe := filepath.Join(clientHome, "evolvmem-bootstrap")
+	if _, err := hooks.EnsureAntigravityPlugin(agyCfgRoot, bootExe, "2.0.17-test", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hooks.RepairCodexConfig(codexRoot, bootExe); err != nil {
+		t.Fatal(err)
+	}
+
+	preferHTTP := false
+	cfg := &config.Config{
+		Version:               1,
+		URL:                   srvURL,
+		ExpectedUser:          "uuid-u1",
+		DeviceID:              "win-test-dev",
+		ReleaseChannel:        "stable",
+		PreferHTTPS:           &preferHTTP,
+		CodexRoot:             codexRoot,
+		AntigravityRoot:       agyRoot,
+		AntigravityConfigRoot: agyCfgRoot,
+	}
+	cfg.ApplyDefaults()
+	if err := config.WriteJSONAtomic(config.ConfigPath(clientHome), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := platform.SaveToken(clientHome, cfg.ExpectedUser, "tok-status-test"); err != nil {
+		t.Fatal(err)
+	}
+
+	proxies := []platform.MCPProxyProcess{
+		{PID: 4242, Agent: "antigravity", Version: "2.0.17-test"},
+	}
+	snap := CollectLocal(clientHome, proxies)
+	if !snap.HasConfig || !snap.HasToken {
+		t.Fatalf("expected config and token present: %+v", snap)
+	}
+	if len(snap.Agents) < 2 {
+		t.Fatalf("expected agent statuses, got %d", len(snap.Agents))
+	}
+	if snap.Agents[0].AgentKey != "antigravity" || snap.Agents[0].State != "connected" || snap.Agents[0].ProxyPID != 4242 {
+		t.Fatalf("unexpected antigravity status: %+v", snap.Agents[0])
+	}
+	if snap.Agents[1].AgentKey != "codex" || snap.Agents[1].State != "connected" || snap.Agents[1].MCPMode != "http-direct" {
+		t.Fatalf("unexpected codex status: %+v", snap.Agents[1])
+	}
+
+	probe := ProbeServer(context.Background(), clientHome)
+	if !probe.Online || probe.ActiveMemories != 1234 || probe.SessionArchives != 56 || probe.Backend != "postgres" {
+		t.Fatalf("unexpected server probe: %+v", probe)
+	}
+	if !strings.HasSuffix(probe.WebURL, ":9377") {
+		t.Fatalf("expected :9377 web console URL, got %q", probe.WebURL)
+	}
+}

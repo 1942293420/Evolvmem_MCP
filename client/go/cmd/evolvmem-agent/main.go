@@ -875,7 +875,7 @@ func writeAgentStatus(clientHome string, cfg *config.Config, activeChannel, last
 		Discovered:    sum.Discovered,
 		PendingFailed: sum.PendingFailed,
 		Errors:        errs,
-		WebURL:        "http://192.168.1.135",
+		WebURL:        config.ResolveWebConsoleURL(cfg.URL),
 		UpdatedUTC:    time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	_ = config.WriteJSONAtomic(filepath.Join(clientHome, "agent-status.json"), &st)

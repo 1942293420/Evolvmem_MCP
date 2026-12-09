@@ -68,3 +68,43 @@ func EncodePowerShellUTF16LE(script string) string {
 	}
 	return base64.StdEncoding.EncodeToString(raw)
 }
+
+// MCPProxyProcess describes a running EvolvMem mcp-proxy bridge process.
+type MCPProxyProcess struct {
+	PID     int    `json:"pid"`
+	Agent   string `json:"agent"`
+	Version string `json:"version"`
+	Command string `json:"command"`
+}
+
+// ParseMCPProxyCommandLine extracts the target agent name and client version from an mcp-proxy command line.
+func ParseMCPProxyCommandLine(cmdLine string) (agent, version string, ok bool) {
+	low := strings.ToLower(cmdLine)
+	if !strings.Contains(low, "mcp-proxy") || !strings.Contains(low, "evolvmem") {
+		return "", "", false
+	}
+	// Extract version from versions/<ver>/ or versions\<ver>\ path segment if present.
+	norm := strings.ReplaceAll(cmdLine, `\`, "/")
+	if idx := strings.Index(strings.ToLower(norm), "/versions/"); idx >= 0 {
+		rest := norm[idx+len("/versions/"):]
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			version = strings.TrimSpace(rest[:slash])
+		}
+	}
+	fields := strings.Fields(cmdLine)
+	for i, f := range fields {
+		clean := strings.Trim(f, `"'`)
+		if clean == "--agent" && i+1 < len(fields) {
+			agent = strings.ToLower(strings.Trim(fields[i+1], `"'`))
+			break
+		}
+		if strings.HasPrefix(clean, "--agent=") {
+			agent = strings.ToLower(strings.TrimPrefix(clean, "--agent="))
+			break
+		}
+	}
+	if agent == "" {
+		agent = "antigravity"
+	}
+	return agent, version, true
+}

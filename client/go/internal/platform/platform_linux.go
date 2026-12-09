@@ -132,3 +132,7 @@ func UninstallAutostart(_clientHome string) error {
 func StopClientProcesses(_clientHome string) (int, error) {
 	return 0, nil
 }
+
+func ListMCPProxyProcesses() ([]MCPProxyProcess, error) {
+	return nil, nil
+}

@@ -34,3 +34,14 @@ func TestEncodePowerShellUTF16LE(t *testing.T) {
 		t.Fatalf("expected aABpAA==, got %q", got)
 	}
 }
+
+func TestParseMCPProxyCommandLine(t *testing.T) {
+	cmd := `"C:\Users\ASUS\AppData\Local\EvolvMem\Codex\versions\2.0.16-agent.20261209\evolvmem-agent.exe" mcp-proxy --agent antigravity`
+	ag, ver, ok := ParseMCPProxyCommandLine(cmd)
+	if !ok || ag != "antigravity" || ver != "2.0.16-agent.20261209" {
+		t.Fatalf("unexpected parse result: ok=%v ag=%q ver=%q", ok, ag, ver)
+	}
+	if _, _, ok := ParseMCPProxyCommandLine(`C:\Users\ASUS\AppData\Local\EvolvMem\Codex\evolvmem-agent.exe daemon`); ok {
+		t.Fatalf("daemon command should not match mcp-proxy")
+	}
+}

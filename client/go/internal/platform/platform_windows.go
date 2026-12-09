@@ -393,6 +393,58 @@ Write-Output $count
 	return n, nil
 }
 
+// ListMCPProxyProcesses returns running evolvmem-agent mcp-proxy processes with their agent name and version.
+func ListMCPProxyProcesses() ([]MCPProxyProcess, error) {
+	ps := `$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$rows = @(Get-CimInstance Win32_Process -Filter "Name = 'evolvmem-agent.exe'" | Where-Object {
+    [string]$_.CommandLine -match 'mcp-proxy'
+} | ForEach-Object {
+    [PSCustomObject]@{ pid = [int]$_.ProcessId; command = [string]$_.CommandLine }
+})
+if ($rows.Count -eq 0) {
+    Write-Output '[]'
+} else {
+    $rows | ConvertTo-Json -Compress
+}
+`
+	out, err := runHiddenPowerShellOutput(ps)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" || trimmed == "[]" {
+		return nil, nil
+	}
+	var rawRows []struct {
+		PID     int    `json:"pid"`
+		Command string `json:"command"`
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var single struct {
+			PID     int    `json:"pid"`
+			Command string `json:"command"`
+		}
+		if uerr := json.Unmarshal([]byte(trimmed), &single); uerr == nil {
+			rawRows = append(rawRows, single)
+		}
+	} else {
+		_ = json.Unmarshal([]byte(trimmed), &rawRows)
+	}
+	var procs []MCPProxyProcess
+	for _, r := range rawRows {
+		if ag, ver, ok := ParseMCPProxyCommandLine(r.Command); ok {
+			procs = append(procs, MCPProxyProcess{
+				PID:     r.PID,
+				Agent:   ag,
+				Version: ver,
+				Command: r.Command,
+			})
+		}
+	}
+	return procs, nil
+}
+
 // InstallAutostart registers HKCU Run startup + per-user Scheduled Task Watchdog and disables old PS1 task.
 func InstallAutostart(clientHome, bootstrapExe string) error {
 	runVal, taskExe, taskArgs := windowsAutostartConfig(clientHome, bootstrapExe)
