@@ -30,7 +30,7 @@ button svg, a svg, h3 svg, .nc-global-search svg, .nc-continue-symbol svg { widt
 .nc-shell { width: min(100% - 104px, 1504px); margin: auto; }
 .nc-topbar { min-height: 98px; display: flex; align-items: center; gap: 36px; border-bottom: 1px solid var(--line); }
 .nc-brand { display: flex; align-items: center; gap: 12px; flex: 1 1 200px; font-size: 23px; line-height: 1.2; letter-spacing: -.8px; font-weight: 600; }
-.nc-brand .nc-brand-mark { width: 38px; height: 38px; stroke: #c7e6e3; stroke-width: 1.3; overflow: visible; }
+.nc-brand .nc-brand-mark { width: 38px; height: 38px; stroke: none; overflow: visible; }
 .nc-logo-star { fill: #d4f3ea; stroke: var(--bg); stroke-width: 1.7; }
 .nc-brand-edition { display: block; padding-top: 6px; color: #8eacb7; font-family: var(--mono); font-size: 8px; letter-spacing: 4.2px; font-weight: 400; }
 .nc-navigation { display: flex; gap: 34px; align-self: stretch; }

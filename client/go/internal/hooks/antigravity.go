@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"evolvmem/agent/internal/brand"
 	"evolvmem/agent/internal/collector"
 	"evolvmem/agent/internal/config"
 	"evolvmem/agent/internal/mcp"
@@ -872,13 +873,6 @@ description: Query EvolvMem shared engineering experience, project context, and 
    - When the user explicitly asks to remember a verified rule or fix, record it via the EvolvMem manual experience tools with concrete verification evidence.
 `
 
-const agyPluginLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <rect x="12" y="12" width="104" height="104" rx="24" fill="#111827"/>
-  <path d="M40 44h48M40 64h38M40 84h48" stroke="#38BDF8" stroke-width="10" stroke-linecap="round"/>
-  <circle cx="88" cy="64" r="7" fill="#34D399"/>
-</svg>
-`
-
 // EnsureAntigravityPlugin writes/repairs ~/.gemini/config/plugins/evolvmem; when force is true it creates agyConfigRoot if absent.
 func EnsureAntigravityPlugin(agyConfigRoot, bootstrapExe, agentVersion string, force bool) (bool, error) {
 	if strings.TrimSpace(agyConfigRoot) == "" || strings.TrimSpace(bootstrapExe) == "" {
@@ -987,7 +981,7 @@ func EnsureAntigravityPlugin(agyConfigRoot, bootstrapExe, agentVersion string, f
 		changed = true
 	}
 
-	if c, err := writeTextIfChanged(filepath.Join(pluginRoot, "assets", "logo.svg"), agyPluginLogoSVG); err != nil {
+	if c, err := writeTextIfChanged(filepath.Join(pluginRoot, "assets", "logo.svg"), brand.LogoSVG); err != nil {
 		return changed, err
 	} else if c {
 		changed = true

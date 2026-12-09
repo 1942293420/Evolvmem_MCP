@@ -172,31 +172,6 @@ func checkTrayBinaryRestart(hwnd uintptr) {
 	_, _, _ = procPostQuitMessage.Call(0)
 }
 
-func makeCircleIcon(r, g, b byte) uintptr {
-	const w, h = 16, 16
-	pixels := make([]byte, w*h*4)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			dx, dy := float64(x)-7.5, float64(y)-7.5
-			if dx*dx+dy*dy <= 46.0 {
-				off := (y*w + x) * 4
-				pixels[off] = b
-				pixels[off+1] = g
-				pixels[off+2] = r
-				pixels[off+3] = 255
-			}
-		}
-	}
-	hColor, _, _ := procCreateBitmap.Call(w, h, 1, 32, uintptr(unsafe.Pointer(&pixels[0])))
-	mask := make([]byte, w*h/8)
-	hMask, _, _ := procCreateBitmap.Call(w, h, 1, 1, uintptr(unsafe.Pointer(&mask[0])))
-	ii := iconInfo{FIcon: 1, HbmMask: hMask, HbmColor: hColor}
-	hIcon, _, _ := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
-	_, _, _ = procDeleteObject.Call(hColor)
-	_, _, _ = procDeleteObject.Call(hMask)
-	return hIcon
-}
-
 func updateTrayState(action uint32) {
 	var st struct {
 		Version       string `json:"version"`
@@ -373,12 +348,18 @@ func main() {
 	trayExePath = filepath.Join(home, "evolvmem-tray.exe")
 	trayExeHash = trayFileSHA256(trayExePath)
 	lastBinaryCheck = time.Now()
-	iconGreen = makeCircleIcon(34, 197, 94)
-	iconYellow = makeCircleIcon(234, 179, 8)
-	iconRed = makeCircleIcon(239, 68, 68)
+	trayIconPx := systemIconSize(49, 20)  // SM_CXSMICON
+	appLargePx := systemIconSize(11, 32)  // SM_CXICON
+	iconGreen = createBrandHIcon(trayIconPx, true, 34, 197, 94)
+	iconYellow = createBrandHIcon(trayIconPx, true, 234, 179, 8)
+	iconRed = createBrandHIcon(trayIconPx, true, 239, 68, 68)
+	iconAppLarge = createBrandHIcon(appLargePx, false, 0, 0, 0)
+	iconAppSmall = createBrandHIcon(trayIconPx, false, 0, 0, 0)
 	defer procDestroyIcon.Call(iconGreen)
 	defer procDestroyIcon.Call(iconYellow)
 	defer procDestroyIcon.Call(iconRed)
+	defer procDestroyIcon.Call(iconAppLarge)
+	defer procDestroyIcon.Call(iconAppSmall)
 
 	clsName, _ := syscall.UTF16PtrFromString("EvolvMemTrayClass")
 	wc := wndClassExW{

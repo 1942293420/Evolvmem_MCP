@@ -1498,6 +1498,18 @@ def make_handler(service: ContextService):
                         from evolvmem.web_v2.http_router import serve_v2_index
                         serve_v2_index(self)
                         return
+                    if parsed.path == '/favicon.ico':
+                        ico_asset = _STATIC_INDEX.parent / 'v2' / 'assets' / 'favicon.ico'
+                        if ico_asset.is_file():
+                            data = ico_asset.read_bytes()
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'image/x-icon')
+                            self.send_header('Content-Length', str(len(data)))
+                            self.send_header('Cache-Control', 'no-store')
+                            self.send_header('X-Content-Type-Options', 'nosniff')
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
                     if parsed.path in ('/v1', '/v1/', '/designs/signal.html'):
                         self._send_html((_STATIC_INDEX.parent/'knowledge-console.html').read_text(encoding='utf-8'))
                         return

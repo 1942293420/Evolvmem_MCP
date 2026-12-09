@@ -202,6 +202,7 @@ func initPanelFonts() {
 }
 
 func destroyPanelFonts() {
+	destroyPanelBrandBitmap()
 	for _, f := range []uintptr{fontTitle, fontSection, fontBold, fontBody, fontSmall} {
 		if f != 0 {
 			_, _, _ = procDeleteObject.Call(f)
@@ -218,14 +219,22 @@ func createPanelWindow() uintptr {
 	clsPtr, _ := syscall.UTF16PtrFromString(panelClassName)
 	titlePtr, _ := syscall.UTF16PtrFromString(panelTitleText)
 	cursor, _, _ := procLoadCursorW.Call(0, 32512) // IDC_ARROW
+	winIcon := iconAppLarge
+	if winIcon == 0 {
+		winIcon = iconGreen
+	}
+	winIconSm := iconAppSmall
+	if winIconSm == 0 {
+		winIconSm = winIcon
+	}
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		Style:         0x0003, // CS_HREDRAW | CS_VREDRAW
 		LpfnWndProc:   syscall.NewCallback(panelWndProc),
 		HInstance:     hInst,
 		HCursor:       cursor,
-		HIcon:         iconGreen,
-		HIconSm:       iconGreen,
+		HIcon:         winIcon,
+		HIconSm:       winIconSm,
 		HbrBackground: 0,
 		LpszClassName: clsPtr,
 	}
@@ -575,9 +584,12 @@ func paintPanel(hwnd uintptr) {
 	fillRectColor(memDC, 0, 0, w, hdrH, rgb(255, 255, 255))
 	fillRectColor(memDC, 0, hdrH, w, hdrH+px(1), rgb(226, 232, 240))
 
-	drawText(memDC, fontTitle, rgb(15, 23, 42), pad, px(10), w-px(210), px(34), "EvolvMem 客户端连接中心", dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
+	logoDim := px(38)
+	drawPanelBrandLogo(memDC, pad, (hdrH-logoDim)/2, logoDim)
+	titleX := pad + logoDim + px(11)
+	drawText(memDC, fontTitle, rgb(15, 23, 42), titleX, px(10), w-px(210), px(34), "EvolvMem 客户端连接中心", dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 	subTitle := fmt.Sprintf("版本：%s  ·  更新通道：%s", snap.Version, valueOrDash(snap.Channel))
-	drawText(memDC, fontSmall, rgb(100, 116, 139), pad, px(36), w-px(210), px(56), subTitle, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
+	drawText(memDC, fontSmall, rgb(100, 116, 139), titleX, px(36), w-px(210), px(56), subTitle, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 
 	pillBg, pillFg, pillText := overallBadge(snap)
 	drawRoundedCard(memDC, w-px(142), px(16), w-pad, px(46), px(14), pillBg, pillBg)
