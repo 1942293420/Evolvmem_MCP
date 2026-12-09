@@ -293,7 +293,7 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 		ProxyRunning:  agyProxyUp,
 		ProxyPID:      agyProxy.PID,
 		ProxyVersion:  agyProxy.Version,
-		CaptureSource: config.SourceEnabled(pol, "antigravity", true),
+		CaptureSource: config.CollectorEnabled(pol, "antigravity"),
 	}
 	switch {
 	case agyProxyUp && agyCfg && agyHooks == "ok":
@@ -334,7 +334,7 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 		ProxyRunning:  codexProxyUp,
 		ProxyPID:      codexProxy.PID,
 		ProxyVersion:  codexProxy.Version,
-		CaptureSource: config.SourceEnabled(pol, "codex", true),
+		CaptureSource: config.CollectorEnabled(pol, "codex"),
 	}
 	switch {
 	case codexProxyUp && codexHooks == "ok":
@@ -398,7 +398,7 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 		dshCfg, dshMode = detectJSONMCP(filepath.Join(dshRoot, "config.json"))
 	}
 	dshProxy, dshProxyUp := findProxy(proxies, "dsh")
-	dshCap := config.SourceEnabled(pol, "dsh", true)
+	dshCap := config.CollectorEnabled(pol, "dsh")
 	dsh := AgentMCPStatus{
 		Name:          "DSH",
 		AgentKey:      "dsh",
@@ -447,7 +447,7 @@ func CollectLocal(clientHome string, proxies []platform.MCPProxyProcess) Dashboa
 		ProxyRunning:  kimiProxyUp,
 		ProxyPID:      kimiProxy.PID,
 		ProxyVersion:  kimiProxy.Version,
-		CaptureSource: config.SourceEnabled(pol, "kimi", true),
+		CaptureSource: config.CollectorEnabled(pol, "kimi"),
 	}
 	switch {
 	case kimiProxyUp:
