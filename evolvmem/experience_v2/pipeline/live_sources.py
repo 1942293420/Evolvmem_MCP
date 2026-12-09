@@ -50,15 +50,20 @@ def worklist(conn, owner, version, eligible, *, require_size=False, retry_deferr
     if not sources:
         return [], 0, 0
     families = list({s.family for s in sources})
-    checkpoints = conn.execute("""SELECT family,source_version,status,attempted_at,native_sha256,native_bytes,last_event_index
+    checkpoints = conn.execute("""SELECT family,source_version,status,attempted_at,native_sha256,native_bytes,last_event_index,source_order
         FROM pipeline_live_source_checkpoints WHERE owner_id=%s AND pipeline_version=%s AND family=ANY(%s)""",
         (owner,version,families)).fetchall()
     observed = {(family, value): status for family,value,status,*_ in checkpoints}
-    attempted, predecessors = {}, {}
-    for family, _, status, at, digest, size, index in checkpoints:
+    attempted, predecessors, max_terminal_order = {}, {}, {}
+    for family, _, status, at, digest, size, index, sorder in checkpoints:
         attempted[family] = max(attempted.get(family,at),at)
-        if status in _TERMINAL and digest and size is not None and index is not None:
-            predecessors.setdefault(family, []).append((size,digest,index))
+        if status in _TERMINAL:
+            if sorder is not None:
+                prev_ord = max_terminal_order.get(family)
+                if prev_ord is None or int(sorder) > prev_ord:
+                    max_terminal_order[family] = int(sorder)
+            if digest and size is not None and index is not None:
+                predecessors.setdefault(family, []).append((size,digest,index))
 
     # Legacy segment rows have no content digest. Reuse only IDs that identify
     # this immutable archive version, never an unversioned mutable session ID.
@@ -96,6 +101,15 @@ def worklist(conn, owner, version, eligible, *, require_size=False, retry_deferr
         if s.immutable and observed.get((s.family,s.version)) in _TERMINAL:
             skipped += 1
             continue
+        if (s.native_upload and s.summary.source_order is not None and
+                max_terminal_order.get(s.family, -1) > int(s.summary.source_order)):
+            if observed.get((s.family, s.version)) == 'attempted':
+                conn.execute("""UPDATE pipeline_live_source_checkpoints SET status='completed'
+                    WHERE owner_id=%s AND pipeline_version=%s AND family=%s AND source_version=%s
+                      AND status='attempted'""",
+                    (owner, version, s.family, s.version))
+            skipped += 1
+            continue
         size = s.summary.source_bytes
         if exceeds_size(s.summary, require_size=require_size):
             oversized += 1
@@ -120,6 +134,10 @@ def claim(conn, owner, pipeline, source):
             AND family=%s AND source_order>%s AND status IN ('completed','skipped_zero_moments') LIMIT 1""",
             (owner,pipeline,source.family,source.summary.source_order)).fetchone()
         if newer:
+            conn.execute("""UPDATE pipeline_live_source_checkpoints SET status='completed'
+                WHERE owner_id=%s AND pipeline_version=%s AND family=%s AND source_version=%s
+                  AND status='attempted'""",
+                (owner, pipeline, source.family, source.version))
             return False
     row = conn.execute("""INSERT INTO pipeline_live_source_checkpoints
         (owner_id,pipeline_version,family,source_version,source_ref,source_bytes,source_order,status)

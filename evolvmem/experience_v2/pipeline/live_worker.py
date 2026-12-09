@@ -222,8 +222,17 @@ def _unresolved_source_refs(conn, owner: str, version: str, *, drain_deferred: b
         ).fetchall():
             refs.append(str(sid))
     for (ref,) in conn.execute(
-        """SELECT DISTINCT source_ref FROM pipeline_live_source_checkpoints
-           WHERE owner_id = %s AND pipeline_version = %s AND status IN ('attempted', 'deferred_size')
+        """SELECT DISTINCT c.source_ref FROM pipeline_live_source_checkpoints c
+           WHERE c.owner_id = %s AND c.pipeline_version = %s
+             AND c.status IN ('attempted', 'deferred_size')
+             AND NOT (
+                 c.status = 'attempted' AND c.source_order IS NOT NULL AND EXISTS (
+                     SELECT 1 FROM pipeline_live_source_checkpoints c2
+                     WHERE c2.owner_id = c.owner_id AND c2.pipeline_version = c.pipeline_version
+                       AND c2.family = c.family AND c2.source_order > c.source_order
+                       AND c2.status IN ('completed', 'skipped_zero_moments')
+                 )
+             )
            LIMIT 50""",
         (owner, version),
     ).fetchall():
@@ -417,6 +426,7 @@ def run_live_pipeline_tick(
     incomplete_dts: list[datetime] = []
     try:
         byte_count = 0
+        work_done = 0
         expires = deadline if deadline is not None else time.monotonic()+8*60
         for idx, (source, predecessors) in enumerate(waiting):
             if summary['processed'] >= max_per_tick or time.monotonic() >= expires:
@@ -424,7 +434,7 @@ def run_live_pipeline_tick(
                 break
             size = source.summary.source_bytes or 0
             large_source = size > live_sources.NORMAL_SOURCE_BYTES
-            if large_source and (summary['processed'] or expires-time.monotonic() < live_sources.LARGE_START_SECONDS):
+            if large_source and (work_done or expires-time.monotonic() < live_sources.LARGE_START_SECONDS):
                 incomplete_dts.append(source.created)
                 continue
             if not large_source and byte_count + size > live_sources.MAX_TICK_BYTES:
@@ -439,6 +449,10 @@ def run_live_pipeline_tick(
                 logging.warning('Live source processing failed (%s)', type(exc).__name__)
                 res = {'status': 'errors'}
             summary['processed'] += 1
+            if res['status'] != 'already_processed':
+                work_done += 1
+            else:
+                byte_count = max(0, byte_count - size)
             if res['status'] in ('deferred', 'active_wait', 'errors', 'busy'):
                 incomplete_dts.append(source.created)
             if res['status']!='busy':
