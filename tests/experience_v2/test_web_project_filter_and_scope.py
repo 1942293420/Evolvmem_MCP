@@ -252,9 +252,12 @@ class _Console:
 
 @pytest.fixture
 def web(db, monkeypatch):
+    class _FakeSettings:
+        ticket_secret = b"stage5-unit-ticket-secret-0123456789"
+
     @contextmanager
     def opened(**kwargs):
-        yield load_pg_experience_settings(), db
+        yield _FakeSettings(), db
 
     monkeypatch.setattr(api, "open_exp_pg", opened)
     from evolvmem.experience_v2.embedding_client import EmbeddingClient
