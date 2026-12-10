@@ -562,7 +562,7 @@
             <option value="used_desc" ${f.sort === "used_desc" ? "selected" : ""}>确认采用最多</option>
             <option value="noise_desc" ${f.sort === "noise_desc" ? "selected" : ""}>高召回待核实</option>
           </select>
-          <input type="search" id="exp-f-q" aria-label="搜索经验" placeholder="搜索经验问题、方案或准则…" value="${esc(f.q)}" style="flex:1;min-width:190px;max-width:340px" />
+          <input type="search" id="exp-f-q" autocomplete="off" aria-label="搜索经验" placeholder="搜索经验问题、方案或准则…" value="${esc(f.q)}" style="flex:1;min-width:190px;max-width:340px" />
           <span class="badge" role="status" aria-live="polite">${s.expLoading ? "正在搜索…" : total + " 条"}</span>
         </div>
       </div>

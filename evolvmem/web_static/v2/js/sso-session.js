@@ -317,5 +317,5 @@
   root.addEventListener('pageshow',event => {if(event.persisted && S.active!==false){S.block('checking');S.check();}});
   root.addEventListener('pagehide',S.save);
   root.setInterval(() => S.check(),5000);
-  if(root.document){root.document.addEventListener('visibilitychange',() => {if(!root.document.hidden)S.check();});root.document.addEventListener('input',ev => {if(ev && ev.target && (ev.target.id==='reg-req-uid' || ev.target.id==='reg-req-reason')){S.syncRegDraft(ev.target.id, ev.target.value);}else{S.save();}});root.document.addEventListener('change',S.save);}
+  if(root.document){root.document.addEventListener('visibilitychange',() => {if(!root.document.hidden)S.check();});root.document.addEventListener('input',ev => {if(ev && ev.isComposing)return;if(ev && ev.target && (ev.target.id==='reg-req-uid' || ev.target.id==='reg-req-reason')){S.syncRegDraft(ev.target.id, ev.target.value);}else{S.save();}});root.document.addEventListener('compositionend',ev => {if(ev && ev.target && (ev.target.id==='reg-req-uid' || ev.target.id==='reg-req-reason')){S.syncRegDraft(ev.target.id, ev.target.value);}else{S.save();}});root.document.addEventListener('change',S.save);}
 })(typeof window !== 'undefined' ? window : globalThis);

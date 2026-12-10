@@ -71,7 +71,7 @@
       optionGroup("project","项目",o.projects || [],{__empty__:"未关联项目"},f.project) +
       optionGroup("category","经验类别",o.categories || [],{},f.category) +
       optionGroup("verdict","实效判定",Object.keys(verdicts),verdicts,f.verdict) +
-      '<label>搜索<input type="search" id="recall-f-q" value="' + esc(f.q) + '" placeholder="搜索经验或会话"></label></div>' +
+      '<label>搜索<input type="search" id="recall-f-q" autocomplete="off" value="' + esc(f.q) + '" placeholder="搜索经验或会话"></label></div>' +
       (f.noteId ? '<small>经验筛选 · ' + esc(f.noteId) + ' ' + filterButton("noteId","","清除") + '</small>' : "") + '</div>';
   }
   function funnel(f, verification) {
@@ -361,7 +361,7 @@
       stageTabs(st,overview) + '</header>' +
       '<section class="ra-drill-toolbar" aria-label="阶段内筛选">' + stagePills(st, data,"client",clients,"AI 客户端") +
       stagePills(st, data,"channel",channels,"触发通道") +
-      '<label for="recall-stage-q">阶段内搜索<input type="search" id="recall-stage-q" value="' + esc(st.q || "") +
+      '<label for="recall-stage-q">阶段内搜索<input type="search" id="recall-stage-q" autocomplete="off" value="' + esc(st.q || "") +
       '" placeholder="搜索经验、项目或说明…"></label>' +
       (st.client || st.channel || st.q || st.searchEdited ? '<button type="button" class="ra-chip-btn" data-act="recall-stage-subfilter" data-key="reset" data-value="">重置阶段内筛选</button>' : "") + '</section>' +
       (st.loading ? '<p role="status">正在读取该阶段详细数据…</p>' : "") +

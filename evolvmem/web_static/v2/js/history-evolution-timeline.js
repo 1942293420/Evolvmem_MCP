@@ -142,7 +142,7 @@
             <p class="mem-tl-note">演进记忆：系统以前自动从聊天里提炼出来的“笔记卡片”（项目摘要、架构决策、交付进度、工作流检查点——平时新开对话时 AI 自动读取的长期记忆就是这些卡片）。</p>
           </div>
           <div class="mem-tl-controls">
-            <input type="search" id="hist-mem-q" class="attr-search-input mem-search-input" value="${esc(s.histMemQuery || "")}" placeholder="搜索演进里程碑、事实、决策…" aria-label="搜索演进记忆" />
+            <input type="search" id="hist-mem-q" autocomplete="off" class="attr-search-input mem-search-input" value="${esc(s.histMemQuery || "")}" placeholder="搜索演进里程碑、事实、决策…" aria-label="搜索演进记忆" />
             <button type="button" class="cat-pill ${incHist ? "active" : ""}" aria-pressed="${incHist}" data-act="hist-mem-toggle-history" title="展开历史已迭代（superseded/archived）记忆快照，还原完整演进轨迹"><span>含已迭代历史</span><strong>${historyTotal}</strong></button>
             <button type="button" class="btn btn-sm" data-act="hist-mem-toggle-order" title="切换时间排序方向">${asc ? "从最早看起 ↑" : "最新优先 ↓"}</button>
           </div>

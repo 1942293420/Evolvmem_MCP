@@ -479,10 +479,16 @@
     if (!view) return;
     const scroll = root.document?.querySelector?.(".stage-scroll");
     const scrollTop = scroll?.scrollTop || 0;
+    const html = E.renderRecallStageDrawer(st);
+    const actEl = root.document?.activeElement;
+    if (typeof E.patchContainerPreservingActiveInput === "function" && actEl && view.contains && view.contains(actEl) && E.patchContainerPreservingActiveInput(view, html, actEl)) {
+      if (scroll) scroll.scrollTop = scrollTop;
+      return;
+    }
     const input = byId("recall-stage-q");
     const focused = input && root.document.activeElement === input;
     const selection = focused ? [input.selectionStart, input.selectionEnd] : null;
-    view.innerHTML = E.renderRecallStageDrawer(st);
+    view.innerHTML = html;
     if (focused) {
       const next = byId("recall-stage-q");
       if (next) {

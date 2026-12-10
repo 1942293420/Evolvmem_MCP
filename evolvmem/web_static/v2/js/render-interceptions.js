@@ -249,7 +249,7 @@
             <option value="前端经验" ${f.category === "前端经验" ? "selected" : ""}>前端经验</option>
             <option value="数据经验" ${f.category === "数据经验" ? "selected" : ""}>数据经验</option>
           </select>
-          <input type="search" id="int-f-q" value="${esc(f.q)}" placeholder="搜索被拦截问题或原因…" style="flex:1;min-width:200px;min-height:34px;height:34px;padding:4px 10px;font-size:13px" />
+          <input type="search" id="int-f-q" autocomplete="off" value="${esc(f.q)}" placeholder="搜索被拦截问题或原因…" style="flex:1;min-width:200px;min-height:34px;height:34px;padding:4px 10px;font-size:13px" />
           <span class="badge">${visible.length} 条</span>
         </div>
       </section>

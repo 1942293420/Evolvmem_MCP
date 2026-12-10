@@ -448,7 +448,7 @@
     const filters = `<div class="history-filters"><div class="filter-bar">
       ${grpSwitch}
       ${s.histScope === "projects" && E.renderHistoryProjectPicker ? E.renderHistoryProjectPicker() : `<span class="history-scope-label">${s.histScope === "trash" ? "回收站" : "未归属片段"}</span>`}
-      <input type="search" id="hist-q" value="${esc(s.histQuery)}" aria-label="搜索历史会话" placeholder="搜索标题或对话正文…" ${s.histScope === "trash" ? "disabled" : ""}/>
+      <input type="search" id="hist-q" autocomplete="off" value="${esc(s.histQuery)}" aria-label="搜索历史会话" placeholder="搜索标题或对话正文…" ${s.histScope === "trash" ? "disabled" : ""}/>
       ${s.histScope === "projects" ? `<select id="hist-search-range" aria-label="搜索范围"><option value="folder" ${s.histSearchRange !== "all" ? "selected" : ""}>当前${unit}</option><option value="all" ${s.histSearchRange === "all" ? "selected" : ""}>所有${unit}</option></select>` : ""}
       ${E.renderHistoryDateFilter ? E.renderHistoryDateFilter() : ""}
       ${isProjGrp ? `<button type="button" class="cat-pill ${s.histIncludeChildren ? "active" : ""}" aria-pressed="${!!s.histIncludeChildren}" data-act="hist-toggle-children" title="展开并合并下属子业务任务包的会话"><span>含子项目</span></button>` : ""}
@@ -472,7 +472,7 @@
       });
     const projCol = `<aside class="history-proj-panel" aria-label="${unit}切换栏">
       <div class="history-proj-head">
-        <input type="search" id="hist-side-proj-q" value="${esc(sideQ)}" placeholder="筛${unit} (${activeProjs.length})…" aria-label="筛选${unit}列表" />
+        <input type="search" id="hist-side-proj-q" autocomplete="off" value="${esc(sideQ)}" placeholder="筛${unit} (${activeProjs.length})…" aria-label="筛选${unit}列表" />
       </div>
       <div id="history-proj-scroll" class="history-proj-scroll">
         ${sideProjs.map(function (p) {

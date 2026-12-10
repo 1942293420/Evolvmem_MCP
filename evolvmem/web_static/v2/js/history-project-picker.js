@@ -56,13 +56,14 @@
   };
   const doc = root.document;
   if (!doc) return;
+  let pickerComposing = false;
   function sync() {
     const s = E.state, open = !!s.histProjectOpen, lbl = groupLabel();
     const popover = doc.getElementById('hist-proj-popover'), toggle = doc.getElementById('hist-proj-toggle');
     const input = doc.getElementById('hist-proj-search'), options = doc.getElementById('hist-proj-options');
     if (!popover || !toggle || !input || !options) return;
     popover.hidden = !open; toggle.setAttribute('aria-expanded', String(open)); input.setAttribute('aria-expanded', String(open));
-    if (input.value !== (s.histProjectQuery || '')) input.value = s.histProjectQuery || '';
+    if (!pickerComposing && input.value !== (s.histProjectQuery || '')) input.value = s.histProjectQuery || '';
     options.innerHTML = optionsHTML();
     doc.getElementById('hist-proj-match-count').textContent = '找到 ' + matches().length + ' 个' + lbl;
     options.querySelector('.keyboard-active')?.scrollIntoView({ block: 'nearest' });
@@ -96,8 +97,19 @@
     if (opt) { pick(opt.getAttribute('data-project-picker-key')); return; }
     if (E.state.histProjectOpen && !t.closest('#hist-project-picker')) closePicker(false);
   });
+  doc.addEventListener('compositionstart', function (ev) {
+    if (ev.target?.id === 'hist-proj-search') pickerComposing = true;
+  });
+  doc.addEventListener('compositionend', function (ev) {
+    if (ev.target?.id !== 'hist-proj-search') return;
+    pickerComposing = false;
+    E.state.histProjectQuery = ev.target.value;
+    E.state.histProjectActiveIndex = matches().length ? 0 : -1;
+    sync();
+  });
   doc.addEventListener('input', function (ev) {
     if (ev.target?.id !== 'hist-proj-search') return;
+    if (ev.isComposing || pickerComposing) return;
     E.state.histProjectQuery = ev.target.value;
     E.state.histProjectActiveIndex = matches().length ? 0 : -1;
     sync();

@@ -317,6 +317,87 @@
     `);
   };
 
+  const composingTargets = new WeakSet();
+  const lastCompositionCommit = new WeakMap();
+
+  function isPreservableEditable(el) {
+    if (!el || !el.id || !el.isConnected) return false;
+    if (el.tagName === "TEXTAREA") return true;
+    if (el.tagName !== "INPUT") return false;
+    const type = String(el.type || "text").toLowerCase();
+    return type === "search" || type === "text" || type === "url" || type === "email" || type === "tel" || type === "password" || type === "number";
+  }
+
+  function syncElementAttributes(liveEl, nextEl, skipValue) {
+    if (!liveEl || !nextEl || !liveEl.attributes || !nextEl.attributes) return;
+    const nextNames = new Set();
+    for (const attr of Array.from(nextEl.attributes)) {
+      const name = attr.name;
+      if (skipValue && name === "value") continue;
+      nextNames.add(name);
+      if (liveEl.getAttribute(name) !== attr.value) liveEl.setAttribute(name, attr.value);
+    }
+    for (const attr of Array.from(liveEl.attributes)) {
+      const name = attr.name;
+      if (skipValue && name === "value") continue;
+      if (!nextNames.has(name)) liveEl.removeAttribute(name);
+    }
+    if (skipValue && (liveEl.tagName === "INPUT" || liveEl.tagName === "TEXTAREA")) {
+      liveEl.disabled = nextEl.hasAttribute("disabled");
+      liveEl.readOnly = nextEl.hasAttribute("readonly");
+    }
+  }
+
+  function findByIdInFragment(fragment, id) {
+    if (!fragment || !id) return null;
+    if (typeof fragment.getElementById === "function") return fragment.getElementById(id);
+    if (typeof fragment.querySelector === "function") {
+      return fragment.querySelector('[id="' + String(id).replace(/["\\]/g, "\\$&") + '"]');
+    }
+    return null;
+  }
+
+  // Patch a container's DOM around an actively focused text/search input or textarea
+  // without detaching it, so browser IME composition (e.g. Chinese Pinyin) and cursor
+  // state are never aborted by synchronous or async re-renders.
+  E.patchContainerPreservingActiveInput = function (container, nextHtml, liveNode) {
+    const doc = root.document;
+    if (!doc || typeof doc.createElement !== "function" || !container || !isPreservableEditable(liveNode)) return false;
+    if (!container.contains || !container.contains(liveNode)) return false;
+    const tpl = doc.createElement("template");
+    tpl.innerHTML = nextHtml;
+    const nextNode = findByIdInFragment(tpl.content, liveNode.id);
+    if (!nextNode || nextNode.tagName !== liveNode.tagName) return false;
+    const livePath = [];
+    for (let cur = liveNode; cur; cur = cur.parentNode) {
+      livePath.push(cur);
+      if (cur === container) break;
+    }
+    if (livePath[livePath.length - 1] !== container) return false;
+    const nextPath = [];
+    for (let cur = nextNode; cur; cur = cur.parentNode) {
+      nextPath.push(cur);
+      if (cur === tpl.content) break;
+    }
+    if (nextPath[nextPath.length - 1] !== tpl.content || livePath.length !== nextPath.length || livePath.length < 2) return false;
+    for (let i = 1; i < livePath.length - 1; i++) {
+      if (livePath[i].tagName !== nextPath[i].tagName || (livePath[i].id || "") !== (nextPath[i].id || "")) return false;
+    }
+    for (let i = livePath.length - 1; i >= 1; i--) {
+      const liveParent = livePath[i];
+      const liveChild = livePath[i - 1];
+      const nextParent = nextPath[i];
+      const nextChild = nextPath[i - 1];
+      if (i < livePath.length - 1) syncElementAttributes(liveParent, nextParent, false);
+      while (liveChild.previousSibling) liveParent.removeChild(liveChild.previousSibling);
+      while (nextParent.firstChild && nextParent.firstChild !== nextChild) liveParent.insertBefore(nextParent.firstChild, liveChild);
+      while (liveChild.nextSibling) liveParent.removeChild(liveChild.nextSibling);
+      while (nextChild.nextSibling) liveParent.appendChild(nextChild.nextSibling);
+    }
+    syncElementAttributes(liveNode, nextNode, true);
+    return true;
+  };
+
   function syncHeadInPlace(liveHead, nextHead) {
     if (!liveHead || !nextHead || liveHead.className !== nextHead.className) return false;
     const liveH1 = liveHead.querySelector("h1"), nextH1 = nextHead.querySelector("h1");
@@ -409,7 +490,7 @@
         const nextList = tpl.content.querySelector("#split-list-scroll, #history-list-scroll");
         const liveDetail = doc.getElementById("split-detail-panel") || doc.getElementById("history-reader-panel");
         const nextDetail = tpl.content.querySelector("#split-detail-panel, #history-reader-panel");
-        if (liveList && nextList && liveDetail && nextDetail) {
+        if (liveList && nextList && liveDetail && nextDetail && !(isPreservableEditable(actEl) && liveDetail.contains(actEl))) {
           const liveRows = liveList.querySelectorAll(".list-entry");
           const nextRows = nextList.querySelectorAll(".list-entry");
           if (liveRows.length === nextRows.length) {
@@ -422,7 +503,11 @@
             patched = true;
           }
         }
-      } else if (canPatchDom && o.keepHead) {
+      }
+      if (!patched && canPatchDom && isPreservableEditable(actEl) && mainEl.contains(actEl)) {
+        patched = E.patchContainerPreservingActiveInput(mainEl, nextHtml, actEl);
+      }
+      if (!patched && canPatchDom && o.keepHead) {
         const tpl = doc.createElement("template");
         tpl.innerHTML = nextHtml;
         const liveHead = mainEl.firstElementChild;
@@ -1597,9 +1682,22 @@
       }
     });
     var _histTimer = null;
-    doc.addEventListener("input", function (ev) {
+    var _histMemTimer = null;
+    function runHistorySearchNow() {
+      clearTimeout(_histTimer);
+      _histTimer = null;
       const s = E.state;
-      const t = ev.target;
+      if (s.apiMode === "live" && E.api) {
+        E.api.loadHistory().then(function () {
+          if (E.state.route === "history") E.renderAll();
+        });
+      } else {
+        E.renderAll();
+      }
+    }
+    function handleCommittedInput(t) {
+      const s = E.state;
+      if (!t) return;
       if (t.id === "recall-stage-q") {
         const st = s.recallStageDrawer;
         if (!st?.open) return;
@@ -1641,10 +1739,11 @@
       }
       else if (t.id === "hist-q") {
         s.histQuery = t.value;
-        E.renderAll();
         if (s.apiMode === "live" && E.api) {
           clearTimeout(_histTimer);
-          _histTimer = setTimeout(function () { E.api.loadHistory().then(function () { E.renderAll(); }); }, 280);
+          _histTimer = setTimeout(runHistorySearchNow, 280);
+        } else {
+          E.renderAll();
         }
       }
       else if (t.id === "dormant-slider") { s.dormantSlider = Number(t.value); E.renderAll({ keepHead: true }); }
@@ -1663,14 +1762,43 @@
       else if (t.id === "hist-mem-q") {
         s.histMemQuery = t.value;
         if (s.apiMode === "live" && E.api && typeof E.api.loadProjectMemories === "function") {
-          clearTimeout(_histTimer);
-          _histTimer = setTimeout(function () { E.api.loadProjectMemories(false).then(function () { E.renderAll(); }); }, 280);
+          clearTimeout(_histMemTimer);
+          _histMemTimer = setTimeout(function () {
+            _histMemTimer = null;
+            E.api.loadProjectMemories(false).then(function () {
+              if (E.state.route === "history") E.renderAll();
+            });
+          }, 280);
         }
       }
       else if (t.id === "cmd-search-input") {
         const results = doc.getElementById("cmd-search-results");
         if (results) results.innerHTML = commandResults(t.value);
       }
+    }
+    doc.addEventListener("compositionstart", function (ev) {
+      const t = ev && ev.target;
+      if (t && typeof t === "object") composingTargets.add(t);
+    });
+    doc.addEventListener("compositionend", function (ev) {
+      const t = ev && ev.target;
+      if (!t || typeof t !== "object") return;
+      composingTargets.delete(t);
+      lastCompositionCommit.set(t, { value: t.value, ts: Date.now() });
+      handleCommittedInput(t);
+    });
+    doc.addEventListener("input", function (ev) {
+      const t = ev && ev.target;
+      if (!t) return;
+      if (ev.isComposing || (typeof t === "object" && composingTargets.has(t))) return;
+      if (typeof t === "object") {
+        const last = lastCompositionCommit.get(t);
+        if (last) {
+          lastCompositionCommit.delete(t);
+          if (last.value === t.value && (Date.now() - last.ts) < 50) return;
+        }
+      }
+      handleCommittedInput(t);
     });
     function syncStarDockPreview(starEl) {
       if (!starEl || E.state.route !== "overview") return;
@@ -1708,7 +1836,13 @@
     if (typeof E.bindProjectManagerEvents === "function") E.bindProjectManagerEvents();
     if (typeof E.bindProjectSessionModalEvents === "function") E.bindProjectSessionModalEvents();
     doc.addEventListener("keydown", function (ev) {
-      if (ev.defaultPrevented || ev.isComposing) return;
+      if (ev.defaultPrevented || ev.isComposing || (ev.target && typeof ev.target === "object" && composingTargets.has(ev.target))) return;
+      if (ev.key === "Enter" && ev.target && ev.target.id === "hist-q") {
+        ev.preventDefault();
+        E.state.histQuery = ev.target.value;
+        runHistorySearchNow();
+        return;
+      }
       if ((ev.key === "Enter" || ev.key === " ") && ev.target && ev.target.matches && ev.target.matches(".star-node[data-act='click-star']")) {
         ev.preventDefault();
         if (E.applyAction("click-star", ev.target.dataset || {})) E.renderAll();
