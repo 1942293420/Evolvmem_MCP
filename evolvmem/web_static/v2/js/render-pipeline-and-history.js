@@ -86,14 +86,37 @@
               <option value="month" ${s.backfillScopeMode === "month" ? "selected" : ""}>按月份推进</option>
               <option value="project" ${s.backfillScopeMode === "project" ? "selected" : ""}>按项目推进</option>
             </select>
-            <select id="bf-scope-val" style="flex:1" ${w ? "" : "disabled"}>
-              ${s.backfillScopeMode === "month"
-                ? `<option value="2026-11" ${s.backfillScopeVal === "2026-11" ? "selected" : ""}>2026-11（等待夜间窗口）</option>
+            ${s.backfillScopeMode === "month"
+              ? `<select id="bf-scope-val" style="flex:1" ${w ? "" : "disabled"}>
+                   <option value="2026-11" ${s.backfillScopeVal === "2026-11" ? "selected" : ""}>2026-11（等待夜间窗口）</option>
                    <option value="2026-10" ${s.backfillScopeVal === "2026-10" ? "selected" : ""}>2026-10（已完成 100 会话试跑）</option>
-                   <option value="2026-09" ${s.backfillScopeVal === "2026-09" ? "selected" : ""}>2026-09（排队待回填）</option>`
-                : `<option value="evolvmem-pg-prod" ${s.backfillScopeVal === "evolvmem-pg-prod" ? "selected" : ""}>EvolvMem PG 切流工程</option>
-                   <option value="win-desktop-sync" ${s.backfillScopeVal === "win-desktop-sync" ? "selected" : ""}>Windows 双端同步</option>`}
-            </select>
+                   <option value="2026-09" ${s.backfillScopeVal === "2026-09" ? "selected" : ""}>2026-09（排队待回填）</option>
+                 </select>`
+              : (function () {
+                  const known = typeof E.collectKnownProjects === "function" ? E.collectKnownProjects() : [];
+                  const defaults = [
+                    { value: "evolvmem-pg-prod", label: "EvolvMem PG 切流工程" },
+                    { value: "win-desktop-sync", label: "Windows 双端同步" },
+                  ];
+                  const projOpts = known.length ? known : defaults;
+                  const curVal = s.backfillScopeVal || (projOpts[0] ? projOpts[0].value : "");
+                  if (E.searchableSelect && typeof E.searchableSelect.render === "function") {
+                    return E.searchableSelect.render({
+                      id: "bf-scope-val",
+                      value: curVal,
+                      options: projOpts,
+                      placeholder: "选择回填项目…",
+                      searchPlaceholder: "搜索项目名、Key 或别名…",
+                      ariaLabel: "选择按项目推进回填的目标项目（支持搜索）",
+                      className: "ss-flex",
+                      disabled: !w,
+                      onChangeAction: "bf-scope-val",
+                    });
+                  }
+                  return `<select id="bf-scope-val" style="flex:1" ${w ? "" : "disabled"}>${projOpts.map(function (o) {
+                    return `<option value="${esc(o.value)}" ${curVal === o.value ? "selected" : ""}>${esc(o.label)}</option>`;
+                  }).join("")}</select>`;
+                })()}
           </div>
           <div>
             <div style="display:flex;justify-content:space-between;font-size:13.5px;margin-bottom:6px">

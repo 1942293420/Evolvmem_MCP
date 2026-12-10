@@ -142,6 +142,7 @@
 
   E.closeDrawer = function () {
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
+    if (E.searchableSelect) E.searchableSelect.close();
     if (typeof root.document === "undefined") return;
     dismissOverlay("drawer");
   };
@@ -161,6 +162,7 @@
     E.state.selectedRecallChainId = E.state.recallChainDetail = null;
     E.state.recallChainLoading = false;
     E.pendingHistoryDelete = null;
+    if (E.searchableSelect) E.searchableSelect.close();
     if (E.session && E.captureExperienceEditorDraft && E.captureExperienceEditorDraft()?.unknown) E.session.save();
     if (typeof root.document === "undefined") return;
     dismissOverlay("modal");
@@ -304,8 +306,22 @@
   E.openNewExpModal = function () {
     if (E.state.apiMode === "live" && E.openExperienceEditor) return E.openExperienceEditor();
     const reqId = "req-" + Date.now().toString(36);
+    const projOptions = typeof E.collectKnownProjects === "function"
+      ? E.collectKnownProjects({ includeGlobalOption: true, globalLabel: "（全局通用 — 不限项目）" })
+      : [{ value: "", label: "（全局通用 — 不限项目）" }];
+    const projControl = E.searchableSelect && typeof E.searchableSelect.renderCombobox === "function"
+      ? E.searchableSelect.renderCombobox({
+          id: "exp-edit-project",
+          value: "",
+          options: projOptions,
+          maxLength: 200,
+          placeholder: "输入搜索已有项目，或留空表示全局通用…",
+          ariaLabel: "适用项目（可选，支持搜索）",
+        })
+      : `<input type="text" id="exp-edit-project" maxlength="200" style="width:100%" placeholder="留空表示全局通用" />`;
     E.openModal("新增结构化经验", `
       <div class="banner banner-info">受主库唯一写入口与 request_id 幂等保护，确保同内容重放不会重复写库。</div>
+      <label><div><strong>适用项目（可选，留空表示全局通用，支持搜索）</strong></div>${projControl}</label>
       <div class="grid-2">
         <label><div><strong>经验分类</strong></div><select id="new-exp-cat" style="width:100%"><option>系统环境经验</option><option>业务经验</option><option>前端经验</option><option>数据经验</option></select></label>
         <label><div><strong>幂等键 (request_id)</strong></div><input type="text" id="new-exp-reqid" value="${esc(reqId)}" style="width:100%" /></label>
@@ -588,6 +604,7 @@
       return false;
     }
     if (act === "goto-tab" || act === "goto-module") {
+      if (E.searchableSelect) E.searchableSelect.close();
       s.pitfallBindingView = null;
       s.revealedProposal = null;
       const r = ds.route || "overview";
@@ -1358,17 +1375,22 @@
       const prob = doc.getElementById("new-exp-prob").value.trim() || "新建手工结构化经验";
       const sol = doc.getElementById("new-exp-sol").value.trim() || "通过快速通道原子写入个人经验库。";
       const reus = doc.getElementById("new-exp-reus").value.trim() || "保持规范积累与定期复用。";
+      const projEl = doc.getElementById("exp-edit-project");
+      const proj = projEl ? String(projEl.value || "").trim() : "";
       if (s.apiMode === "live" && E.api) {
-        E.api.writeExperience({ action: "create", request_id: reqId, category: cat, kind: "procedure", problem: prob, solution: sol, reusable_experience: reus })
+        const body = { action: "create", request_id: reqId, category: cat, kind: "procedure", problem: prob, solution: sol, reusable_experience: reus };
+        if (proj) body.scope = { project: proj };
+        E.api.writeExperience(body)
           .then(function (ok) { if (current() && ok) { E.closeModal(); E.toast("已签发 Ticket 写入正式经验库"); } });
         return false;
       }
       if (s.experiences.some(function (x) { return x.reqId === reqId; })) { E.toast("命中幂等键去重：仅写入一次"); E.closeModal(); return false; }
       const nid = "manual-" + Date.now().toString(16);
+      const demoScope = proj ? { project: proj, mode: "手工快速录入" } : { mode: "手工快速录入" };
       s.experiences.unshift({
         id: nid, reqId: reqId, category: cat, origin: "manual", model: "manual_web", status: "active", kind: "procedure", revision: 1,
         problem: prob, solution: sol, reusable: reus,
-        misbelief: "", scope: { mode: "手工快速录入" }, evidenceCount: 1, betaA: 3, betaB: 0, stability: 0.85, updatedAt: "刚刚"
+        misbelief: "", scope: demoScope, evidenceCount: 1, betaA: 3, betaB: 0, stability: 0.85, updatedAt: "刚刚"
       });
       s.expSubtab = "list"; s.selectedExpId = nid; E.closeModal(); E.toast("经验已保存并写入经验库"); return true;
     }
@@ -1607,6 +1629,13 @@
   E.bindEvents = function () {
     const doc = root.document;
     if (!doc) return;
+    if (E.searchableSelect && typeof E.searchableSelect.bindEvents === "function") {
+      E.searchableSelect.bindEvents();
+      E.searchableSelect.registerHandler("bf-scope-val", function (val) {
+        E.state.backfillScopeVal = val;
+        E.renderAll({ keepHead: true });
+      });
+    }
     doc.addEventListener("animationend", function (ev) {
       if (ev.animationName === "overlay-scrim-out") ev.target.classList.remove("overlay-releasing");
     });
@@ -1646,6 +1675,7 @@
         else s.selectedProposalUids = s.selectedProposalUids.filter(function (i) { return i !== uid; });
         E.renderAll();
       }
+      else if (t.id === "exp-f-project") { s.expFilters.project = t.value || "all"; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
       else if (t.id === "exp-f-origin") { s.expFilters.origin = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
       else if (t.id === "exp-f-status") { s.expFilters.status = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }
       else if (t.id === "exp-f-sort") { s.expFilters.sort = t.value; s.expOffset = 0; if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); }); else E.renderAll({ keepHead: true }); }

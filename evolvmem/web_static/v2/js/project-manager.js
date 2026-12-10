@@ -535,9 +535,27 @@
   function openPmCreateModal() {
     const rules = E.state.histAttributionRules;
     const managedActive = splitProjects(rules).managed.filter(function (p) { return (p.lifecycle || "active") !== "archived"; });
-    const parentOpts = '<option value="">（无 — 作为顶级正式项目）</option>' + managedActive.map(function (m) {
-      return `<option value="${esc(m.project)}">${esc(m.display_name || m.project)} (${esc(m.project)})</option>`;
-    }).join("");
+    const parentItems = [{ value: "", label: "（无 — 作为顶级正式项目）", keywords: "无 顶级 独立" }].concat(
+      managedActive.map(function (m) {
+        return {
+          value: m.project,
+          label: (m.display_name || m.project) + " (" + m.project + ")",
+          meta: (m.block_count || 0) + " 会话",
+          keywords: [m.project, m.display_name, ...(m.aliases || [])].join(" "),
+        };
+      })
+    );
+    const parentControl = E.searchableSelect
+      ? E.searchableSelect.render({
+          id: "pm-c-parent",
+          value: "",
+          options: parentItems,
+          placeholder: "（无 — 作为顶级正式项目）",
+          searchPlaceholder: "搜索正式项目名、Key 或别名…",
+          ariaLabel: "选择上级主项目（支持搜索）",
+          className: "ss-full",
+        })
+      : `<select id="pm-c-parent">${parentItems.map(function (it) { return `<option value="${esc(it.value)}">${esc(it.label)}</option>`; }).join("")}</select>`;
     const catList = CATEGORY_PRESETS.map(function (c) { return `<option value="${esc(c)}"></option>`; }).join("");
     E.openModal("新建正式业务项目", `
       <div class="pm-form">
@@ -571,8 +589,8 @@
           </div>
         </div>
         <div class="pm-field">
-          <label for="pm-c-parent">上级主项目（可选）</label>
-          <select id="pm-c-parent">${parentOpts}</select>
+          <label for="pm-c-parent-trigger">上级主项目（可选，支持搜索）</label>
+          ${parentControl}
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
           <button type="button" class="btn" data-act="close-modal">取消</button>
@@ -590,9 +608,27 @@
     const managedActive = splitProjects(rules).managed.filter(function (p) {
       return p.project !== projectKey && (p.lifecycle || "active") !== "archived";
     });
-    const parentOpts = '<option value="">（无 — 独立顶级项目）</option>' + managedActive.map(function (m) {
-      return `<option value="${esc(m.project)}" ${m.project === proj.parent_project ? "selected" : ""}>${esc(m.display_name || m.project)} (${esc(m.project)})</option>`;
-    }).join("");
+    const parentItems = [{ value: "", label: "（无 — 独立顶级项目）", keywords: "无 顶级 独立" }].concat(
+      managedActive.map(function (m) {
+        return {
+          value: m.project,
+          label: (m.display_name || m.project) + " (" + m.project + ")",
+          meta: (m.block_count || 0) + " 会话",
+          keywords: [m.project, m.display_name, ...(m.aliases || [])].join(" "),
+        };
+      })
+    );
+    const parentControl = E.searchableSelect
+      ? E.searchableSelect.render({
+          id: "pm-e-parent",
+          value: proj.parent_project || "",
+          options: parentItems,
+          placeholder: "（无 — 独立顶级项目）",
+          searchPlaceholder: "搜索正式项目名、Key 或别名…",
+          ariaLabel: "选择上级主项目（支持搜索）",
+          className: "ss-full",
+        })
+      : `<select id="pm-e-parent">${parentItems.map(function (it) { return `<option value="${esc(it.value)}" ${it.value === (proj.parent_project || "") ? "selected" : ""}>${esc(it.label)}</option>`; }).join("")}</select>`;
     const catList = CATEGORY_PRESETS.map(function (c) { return `<option value="${esc(c)}"></option>`; }).join("");
     const anchorJson = JSON.stringify({ version: 1, project: proj.project }, null, 2);
     const lc = proj.lifecycle || "active";
@@ -630,8 +666,8 @@
           </div>
         </div>
         <div class="pm-field">
-          <label for="pm-e-parent">上级主项目</label>
-          <select id="pm-e-parent">${parentOpts}</select>
+          <label for="pm-e-parent-trigger">上级主项目（支持搜索）</label>
+          ${parentControl}
         </div>
         <div class="pm-anchor-box">
           <div><strong>项目根目录锚点（.evolvmem.json）</strong>：放到该项目的本地/服务器根目录，Codex 与 MCP 自动归集到本项目。</div>

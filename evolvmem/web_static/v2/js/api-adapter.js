@@ -36,6 +36,7 @@
     inboxEpoch++;
     E.state.inboxCursors = []; E.state.inboxNext = null; E.state.inboxView = "actionable"; E.state.revealedProposal = null;
     E.state.expTotal = null; E.state.expCategoryCounts = null; E.state.expDiagnostics = null; E.state.expLoading = false; E.state.expOffset = 0;
+    E.state.expProjects = []; E.state.expUnscopedCount = 0; E.state.expProjectCatalog = [];
     E.state.overviewHoveredStarId = null; E.state.overviewNotes = []; E.state.overviewReputation = []; E.state.overviewCircuits = [];
     E.state.histAttributionRules = null; E.state.attrSelectedKeys = []; E.state.attrPendingDrop = null;
     E.state.attrScanData = null; E.state.histMemoriesData = null; E.state.teamAccess = null;
@@ -385,13 +386,17 @@
       s.expLoading=true;
       const oid=s.libraryCtx===s.ownerId ? "" : s.libraryCtx;
       const st=(typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : E.canWrite()) ? f.status : "active";
-      const res=await req("GET", "/experiences"+qs({owner_id:oid,category:f.category,
+      const projParam = f.project && f.project !== "all" ? f.project : "";
+      const res=await req("GET", "/experiences"+qs({owner_id:oid,category:f.category,project:projParam,
         origin:f.origin,status:st,sort:f.sort && f.sort !== "default" ? f.sort : "",q:f.q,limit:60,offset:s.expOffset || 0}), undefined, valid, options);
       if (!valid()) return null;
       s.expLoading=false;
       if (res.status===200 && res.data.ok) {
         s.experiences=(res.data.items || []).map(normalizeExp);
         s.expTotal=res.data.total; s.expCategoryCounts=res.data.category_counts;
+        s.expProjects=Array.isArray(res.data.projects) ? res.data.projects : [];
+        s.expUnscopedCount=Number(res.data.unscoped_count || 0);
+        s.expProjectCatalog=Array.isArray(res.data.project_catalog) ? res.data.project_catalog : [];
         s.expDiagnostics=res.data.diagnostics || null; s.apiError=null;
         if (res.data.interception_funnel) s.interceptionFunnel=res.data.interception_funnel;
         return true;

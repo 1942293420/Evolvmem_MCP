@@ -108,6 +108,8 @@ class ExperienceWriter:
             canonical['valid_until'] = op.valid_until
         if op.expected_content_sha256 is not None:
             canonical['expected_content_sha256'] = op.expected_content_sha256
+        if op.update_scope:
+            canonical['update_scope'] = True
         return hashlib.sha256(_json_canon(canonical).encode('utf-8')).hexdigest()
 
     def apply(self, conn, ticket: AdmissionTicket | None, op: Op) -> dict[str, Any]:
@@ -234,20 +236,41 @@ class ExperienceWriter:
                 if op.action == 'update':
                     if op.category not in CATEGORIES:
                         raise ExperienceWriteError('invalid_experience_category', 400)
-                    conn.execute(
-                        f"""
-                        UPDATE experience_notes
-                        SET category = %s, problem = %s, solution = %s, reusable_experience = %s,
-                            scope = CASE WHEN %s THEN scope - 'error_signature' ELSE scope END,
-                            revision = revision + 1, updated_at = %s{projection_sql}
-                        WHERE owner_id = %s AND id = %s
-                        """,
-                        (
-                            op.category, (op.problem or '').strip(), (op.solution or '').strip(),
-                            (op.reusable_experience or '').strip(), projection_changed(op, before_note),
-                            now, *projection_values, op.owner_id, target_id,
-                        ),
-                    )
+                    changed_proj = projection_changed(op, before_note)
+                    if op.update_scope:
+                        prev_scope = before_note['scope'] if isinstance(before_note.get('scope'), dict) else {}
+                        next_scope = {k: v for k, v in (op.scope or {}).items() if k != 'error_signature'}
+                        if not changed_proj and 'error_signature' in prev_scope:
+                            next_scope['error_signature'] = prev_scope['error_signature']
+                        conn.execute(
+                            f"""
+                            UPDATE experience_notes
+                            SET category = %s, problem = %s, solution = %s, reusable_experience = %s,
+                                scope = %s::jsonb,
+                                revision = revision + 1, updated_at = %s{projection_sql}
+                            WHERE owner_id = %s AND id = %s
+                            """,
+                            (
+                                op.category, (op.problem or '').strip(), (op.solution or '').strip(),
+                                (op.reusable_experience or '').strip(), _json_canon(next_scope),
+                                now, *projection_values, op.owner_id, target_id,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            f"""
+                            UPDATE experience_notes
+                            SET category = %s, problem = %s, solution = %s, reusable_experience = %s,
+                                scope = CASE WHEN %s THEN scope - 'error_signature' ELSE scope END,
+                                revision = revision + 1, updated_at = %s{projection_sql}
+                            WHERE owner_id = %s AND id = %s
+                            """,
+                            (
+                                op.category, (op.problem or '').strip(), (op.solution or '').strip(),
+                                (op.reusable_experience or '').strip(), changed_proj,
+                                now, *projection_values, op.owner_id, target_id,
+                            ),
+                        )
                 elif op.action in ('delete', 'restore'):
                     conn.execute(
                         f"""

@@ -60,6 +60,7 @@ class Op:
     kind: str | None = None
     misbelief: str = ''
     scope: dict[str, Any] = field(default_factory=dict)
+    update_scope: bool = False
     evidence: list[dict[str, Any]] = field(default_factory=list)
     importance: int = 5
     pinned: bool = False

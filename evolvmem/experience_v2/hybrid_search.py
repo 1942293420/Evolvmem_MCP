@@ -129,14 +129,23 @@ def _like(value):
 
 def _where(owner_ids, project, constraints, status, category, origin, kind,
            *, query: str = "", exclude_ids=None, enforce_domain_isolation: bool = True,
-           categories=None):
+           categories=None, project_exact: str | None = None):
     clauses = ["n.owner_id = ANY(%s::text[])", "jsonb_typeof(n.scope)='object'",
                "n.scope @> %s::jsonb",
                "(n.valid_from IS NULL OR n.valid_from <= CURRENT_TIMESTAMP)",
                "(n.valid_until IS NULL OR n.valid_until > CURRENT_TIMESTAMP)"]
     params = [list(dict.fromkeys(owner_ids)),
               json.dumps(constraints, ensure_ascii=False, sort_keys=True)]
-    if project.strip():
+    if project_exact is not None:
+        if not isinstance(project_exact, str) or len(project_exact) > 300:
+            raise ValueError("invalid_recall_options")
+        pe = project_exact.strip()
+        if pe == "__empty__":
+            clauses.append("COALESCE(NULLIF(btrim(n.scope->>'project'),''), NULLIF(btrim(n.scope->>'repo'),''), '') = ''")
+        elif pe and pe != "all":
+            clauses.append("lower(btrim(COALESCE(NULLIF(btrim(n.scope->>'project'),''), NULLIF(btrim(n.scope->>'repo'),''), ''))) = lower(btrim(%s))")
+            params.append(pe)
+    elif project.strip():
         for field in ("project", "repo"):
             clauses.append(f"lower(btrim(COALESCE(n.scope->>'{field}',''))) IN ('',lower(btrim(%s)))")
             params.append(project)
@@ -385,7 +394,8 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                   enforce_domain_isolation: bool = True,
                   relative_floor: float | None = None,
                   relative_margin: float = 0.03,
-                  categories: list[str] | tuple[str, ...] | None = None) -> dict:
+                  categories: list[str] | tuple[str, ...] | None = None,
+                  project_exact: str | None = None) -> dict:
     """Search all eligible notes and query variants in SQL, then fuse bounded relevant candidates."""
     constraints = {} if constraints is None else constraints
     _validate(owner_ids, query, query_vector, contract_id, constraints, status, limit,
@@ -395,7 +405,7 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
     where, params = _where(owner_ids, project, constraints, status, category, origin, kind,
                            query=query, exclude_ids=exclude_ids,
                            enforce_domain_isolation=enforce_domain_isolation,
-                           categories=categories)
+                           categories=categories, project_exact=project_exact)
     terms = _terms(query)
     has_variants = bool(_execute(conn, "SELECT to_regclass('experience_query_variants') IS NOT NULL", [], deadline).fetchone()[0])
     diagnostics = {"mode": "hybrid" if query_vector is not None else "keywords_only",

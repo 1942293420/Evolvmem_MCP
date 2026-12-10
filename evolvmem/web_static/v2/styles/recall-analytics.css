@@ -45,6 +45,7 @@
   display: block; width: 100%; min-width: 0; height: 34px; margin-top: 5px; padding: 0 7px;
   border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink);
 }
+.ra-filter-grid .ss-wrap { display: block; width: 100%; }
 .ra-page :is(button,summary,input,select):focus-visible, .ra-chain-modal :is(button,summary,input):focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .ra-stages { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 10px; list-style: none; margin: 0; padding: 0; }
 .ra-stages li { min-width: 0; }

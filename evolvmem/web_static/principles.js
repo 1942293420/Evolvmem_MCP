@@ -41,7 +41,7 @@
       <div class="diagram-node"><strong>实际采纳</strong><small>有依据确认 AI 使用了经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>真正帮到</strong><small>已采纳并取得成功结果</small></div>
     </div>
-    <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况，并通过「三层披露与召回系数动态调参」面板实时调整 L0 置顶上限以及各 L1/MCP 通道的向量/词匹配阈值、冷却与单会话上限（保存即生效，客户端随心跳同步）。点击任一漏斗阶段、脚注、KPI 卡片或核验来源，即可进入全宽页内阶段明细表，明细表顶栏直接嵌入五阶段可视化漏斗卡片、脚注芯片与核验来源芯片，单击即可切换，无需返回总览；还可按客户端、通道筛选及搜索明细，返回时恢复总览。阶段明细或总览可打开居中宽屏双栏的单次召回五步全链路弹窗，对照经验、回执和有权读取的对话摘录，校准后关闭弹窗即返回原列表；全程不使用侧边抽屉。历史未回执单列，各项比率均可核对分子和分母。</p>
+    <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况，并通过「三层披露与召回系数动态调参」面板实时调整 L0 置顶上限以及各 L1/MCP 通道的向量/词匹配阈值、冷却与单会话上限（保存即生效，客户端随心跳同步）；全站所有项目下拉选择器（召回实效、经验库筛选、手工经验与个人习惯归属、项目管理上下级、归属设置抽屉、常驻手册与回填范围）均统一采用支持中文输入法与键盘导航的可搜索组合框，避免项目众多时难以定位或手打别名导致项目分裂。点击任一漏斗阶段、脚注、KPI 卡片或核验来源，即可进入全宽页内阶段明细表，明细表顶栏直接嵌入五阶段可视化漏斗卡片、脚注芯片与核验来源芯片，单击即可切换，无需返回总览；还可按客户端、通道筛选及搜索明细，返回时恢复总览。阶段明细或总览可打开居中宽屏双栏的单次召回五步全链路弹窗，对照经验、回执和有权读取的对话摘录，校准后关闭弹窗即返回原列表；全程不使用侧边抽屉。历史未回执单列，各项比率均可核对分子和分母。</p>
     <h3>可信反馈怎样影响主动推荐</h3>
     <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">
       <div class="diagram-node"><strong>核对结果</strong><small>归档证据、Agent 显式回报与本人人工校准计入可信票（同会话最多一票）；AI 语义复核仅供参考，不自动触发休眠</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
@@ -78,11 +78,11 @@
       <div class="diagram-node"><strong>摘要核验</strong><small>包含该来源后才可续接</small></div>
     </div>
   </section>
-  <section class="panel"><h2>经验</h2><ol><li><b>前端经验：</b>界面、交互与页面开发中的做法。</li><li><b>业务经验：</b>业务规则、流程与计算中的做法。</li><li><b>系统环境经验：</b>部署、运行环境与服务配置中的做法。</li><li><b>数据经验：</b>字段口径、清洗去重和跨表核对中的做法。</li></ol><p>每条填写<b>问题、解决办法、可复用经验</b>。你可以在网页新增，也可以在会话中明确要求助手记住一条，再到网页查看和编辑。</p><p class="muted">会话中的明确指令由助手判断后逐条写入。旧提取稿保留，自动提取保持停止。</p>
-    <div class="diagram-flow" role="img" aria-label="通过网页或当前会话的明确记忆指令，选择前端经验、业务经验、系统环境经验或数据经验，保存问题、解决办法和可复用经验。本人可管理，其他用户按授权阅读">
-      <div class="diagram-node"><strong>选择分类</strong><small>前端 / 业务 / 系统环境 / 数据</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+  <section class="panel"><h2>经验</h2><ol><li><b>前端经验：</b>界面、交互与页面开发中的做法。</li><li><b>业务经验：</b>业务规则、流程与计算中的做法。</li><li><b>系统环境经验：</b>部署、运行环境与服务配置中的做法。</li><li><b>数据经验：</b>字段口径、清洗去重和跨表核对中的做法。</li></ol><p>每条填写<b>问题、解决办法、可复用经验</b>，并可通过可搜索项目组合框指定所属项目或留空为全局通用。你可以在网页新增和编辑，也可以在会话中明确要求助手记住一条，再到网页按项目或分类查看和维护。</p><p class="muted">会话中的明确指令由助手判断后逐条写入。旧提取稿保留，自动提取保持停止。</p>
+    <div class="diagram-flow" role="img" aria-label="通过网页或当前会话的明确记忆指令，选择分类与适用项目（支持搜索或全局通用），保存问题、解决办法和可复用经验。本人可管理，其他用户按授权阅读">
+      <div class="diagram-node"><strong>选择分类与项目</strong><small>四类经验＋可搜索项目归属（留空全局通用）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>整理一条经验</strong><small>网页新增或编辑，或在会话中明确要求记住</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>保存和维护</strong><small>正文和向量一同保存；失败保留输入，他人按授权只读</small></div>
+      <div class="diagram-node"><strong>保存和维护</strong><small>正文、项目归属和向量一同保存；失败保留输入，他人按授权只读</small></div>
     </div>
     <h3>候选经验怎样审阅</h3><div class="diagram-flow" role="img" aria-label="关键片段去噪与四道严格闸门校验、独立强裁判防污染、审阅箱确认与反馈闭环">
       <div class="diagram-node"><strong>1 · 片段去噪与 L0 硬拦截</strong><small>先剥离客户端噪音、保留报错尾部 Traceback 并过滤纯工具手滑；L0 上限放宽至 180/400/220 字避免含路径好经验被截断误杀，同时精准拦截真残句、空壳占位词、客户端噪音与无根因自述。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
@@ -90,11 +90,11 @@
       <div class="diagram-node"><strong>3 · 审阅箱确认 / 条件放行</strong><small>人工闸门分类、refines 细化、置信度 &lt; 0.90 或置顶/高重要度条目进入各自审阅箱（每日 09:00 飞书私聊日报并支持批量处理）；校准达标分类才按规则自动入库。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>4 · 反馈闭环校准</strong><small>写入后保留每条来源，并依靠实际召回后的采纳/不适用/成败反馈自动调节置信度与休眠状态。</small></div>
     </div>
-    <h3>查找经验</h3><p>经验入库时会同步预生成多种口语/故障场景问法并建立双索引；检索在获授权的完整经验库中融合原文、预生成问法的关键词与 1024 维语义相似度，采用主语义门槛、第一名明显领先放行与同项目经验加权排序。先核对适用范围和得分，再合并结果；向量服务暂不可用时仍可查关键词。</p>
-    <div class="diagram-flow" role="img" aria-label="选择获授权的经验库，输入关键词或问题，合并原文和语义结果，再按分类展示">
-      <div class="diagram-node"><strong>确定经验库</strong><small>按用户授权读取当前经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <h3>查找经验</h3><p>经验入库时会同步预生成多种口语/故障场景问法并建立双索引；网页经验库支持按可搜索项目下拉（含「全部项目」「全局通用（未限项目）」与各项目条数）、分类、来源与状态联合筛选，检索在获授权的完整经验库中融合原文、预生成问法的关键词与 1024 维语义相似度，采用主语义门槛、第一名明显领先放行与同项目经验加权排序。先核对适用范围和得分，再合并结果；向量服务暂不可用时仍可查关键词。</p>
+    <div class="diagram-flow" role="img" aria-label="选择获授权的经验库和可搜索项目范围，输入关键词或问题，合并原文和语义结果，再按分类展示">
+      <div class="diagram-node"><strong>确定经验库与项目</strong><small>按用户授权与可搜索项目下拉框限定范围</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>关键词＋语义</strong><small>匹配原文并查找相似问题</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>浏览搜索结果</strong><small>按分类查看，切换条目时列表保留原位</small></div>
+      <div class="diagram-node"><strong>浏览搜索结果</strong><small>按分类与项目查看，切换条目时列表保留原位</small></div>
     </div>
   </section>
   <section class="panel"><h2>用户与交叉访问</h2><p>通过总控台飞书准入但尚未分配内部账号的同事，可在拦截页填写期望账号 ID 与说明提交注册申请（并自动通知管理员）；管理员在「权限与底座 → 成员与跨库授权」一键审批通过后，系统自动创建内部账号、隔离的 PG 个人历史库并写入默认权限，申请页自动轮询恢复后即可直接进入。</p><div class="diagram-flow" role="img" aria-label="总控台放行后未建号成员提交注册申请，管理员审批通过后自动建号建库并直接进入"><div class="diagram-node"><strong>1 · 总控台放行</strong><small>飞书准入已通过，但无内部账号</small></div><span class="diagram-arrow" aria-hidden="true">→</span><div class="diagram-node"><strong>2 · 提交注册申请</strong><small>填写期望账号 ID 与申请说明</small></div><span class="diagram-arrow" aria-hidden="true">→</span><div class="diagram-node"><strong>3 · 管理员一键通过</strong><small>自动建号、建个人 PG 历史库并记录审计</small></div><span class="diagram-arrow" aria-hidden="true">→</span><div class="diagram-node"><strong>4 · 自动进入工作台</strong><small>前端 5 秒状态核对自动放行</small></div></div><p>A → B 和 B → A 是两个设置；历史与经验也分别授权。默认只可读取自己的知识。</p><p class="muted">普通浏览包括管理员也遵循授权。“用户知识库”是选择查看对象的统一入口。自己的资料可正常管理；查看其他用户时为只读，不能替他人新增、编辑或删除经验。停用用户后，后续读取会被拒绝。</p></section>

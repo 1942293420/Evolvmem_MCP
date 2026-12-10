@@ -732,21 +732,51 @@
     const curTarget = (s.histGrouping !== "workspace" && s.selectedProjectKey) || (allProjs[0] && allProjs[0].project) || "automation_control";
     const chosenWs = presetWsKey !== undefined ? presetWsKey : (s.histDrawerPresetWs || "");
     const chosenWsMeta = allWs.find(function (w) { return w.workspace_key === chosenWs; });
-    const projOpts = function (selectedVal) {
-      return allProjs.map(function (p) {
+    const projItems = function (list) {
+      return (list || []).slice().sort(function (a, b) {
+        if (!!a.managed !== !!b.managed) return a.managed ? -1 : 1;
+        return (Number(b.block_count || 0) - Number(a.block_count || 0)) || String(a.project || "").localeCompare(String(b.project || ""));
+      }).map(function (p) {
         const labelText = p.display_name && p.display_name !== p.project ? `${p.display_name} (${p.project})` : p.project;
-        return `<option value="${esc(p.project)}" ${p.project === selectedVal ? "selected" : ""}>${esc(labelText)} [${p.block_count}]</option>`;
-      }).join("");
+        return {
+          value: p.project,
+          label: labelText,
+          meta: `[${p.block_count}]`,
+          keywords: [p.project, p.display_name, ...(p.aliases || [])].join(" "),
+          group: p.managed ? "★ 正式项目" : "其他项目",
+        };
+      });
     };
-    const wsOpts = allWs.map(function (w) {
-      const tag = w.is_generic ? " [公共目录-不建议整目录绑定]" : (w.bound_project ? ` [已绑: ${w.bound_project}]` : "");
-      return `<option value="${esc(w.workspace_key)}" ${w.workspace_key === chosenWs ? "selected" : ""}>${esc(w.name)} (${w.block_count} 会话) — ${esc(w.workspace_path)}${esc(tag)}</option>`;
-    }).join("");
+    const wsItems = allWs.map(function (w) {
+      const tag = w.is_generic ? "[公共目录-不建议整目录绑定]" : (w.bound_project ? `[已绑: ${w.bound_project}]` : "");
+      return {
+        value: w.workspace_key,
+        label: `${w.name} (${w.block_count} 会话)` + (tag ? " " + tag : ""),
+        sub: w.workspace_path || w.workspace_key,
+        meta: `${w.block_count} 会话`,
+        keywords: [w.name, w.workspace_path, w.workspace_key, w.bound_project].join(" "),
+      };
+    });
     const mergeSrcProjs = allProjs.filter(function (p) { return p.project !== curTarget; });
-    const srcOpts = mergeSrcProjs.map(function (p) {
-      const labelText = p.display_name && p.display_name !== p.project ? `${p.display_name} (${p.project})` : p.project;
-      return `<option value="${esc(p.project)}">${esc(labelText)} [${p.block_count}]</option>`;
-    }).join("");
+    const renderSearchPicker = function (id, val, items, placeholder, searchPlaceholder, emptyLabel) {
+      const opts = items.length ? items : [{ value: "", label: emptyLabel || "暂无可选项" }];
+      const effVal = val && opts.some(function (o) { return o.value === val; }) ? val : (opts[0] ? opts[0].value : "");
+      if (E.searchableSelect && typeof E.searchableSelect.render === "function") {
+        return E.searchableSelect.render({
+          id: id,
+          value: effVal,
+          options: opts,
+          placeholder: placeholder,
+          searchPlaceholder: searchPlaceholder,
+          ariaLabel: placeholder + "（支持搜索）",
+          className: "ss-full",
+          disabled: !items.length,
+        });
+      }
+      return `<select id="${esc(id)}">${opts.map(function (o) { return `<option value="${esc(o.value)}" ${o.value === effVal ? "selected" : ""}>${esc(o.label)}</option>`; }).join("")}</select>`;
+    };
+    const allProjItems = projItems(allProjs);
+    const srcProjItems = projItems(mergeSrcProjs);
 
     return `
       <div class="attr-drawer">
@@ -755,8 +785,8 @@
           <h3>1. 绑定专属工作目录到业务项目</h3>
           <p class="muted">当同一项目换了新目录名或新路径时，把目录绑定到同一个权威项目，不修改原始 cwd 记录。</p>
           <div class="attr-form-grid">
-            <label><span>工作区目录</span><select id="attr-ws-key">${wsOpts || '<option value="">暂无可用目录</option>'}</select></label>
-            <label><span>归属业务项目</span><select id="attr-ws-target">${projOpts(curTarget)}</select></label>
+            <label><span>工作区目录</span>${renderSearchPicker("attr-ws-key", chosenWs, wsItems, "选择工作区目录", "搜索目录名、路径或已绑项目…", "暂无可用目录")}</label>
+            <label><span>归属业务项目</span>${renderSearchPicker("attr-ws-target", curTarget, allProjItems, "选择归属业务项目", "搜索项目名、Key 或别名…", "暂无可用项目")}</label>
           </div>
           <div class="attr-form-actions"><button type="button" class="btn btn-primary btn-sm" data-act="attr-bind-workspace">绑定该目录</button></div>
         </section>
@@ -765,9 +795,9 @@
           <h3>2. 合并同义项目 / 挂载子项目</h3>
           <p class="muted">「同义别名合并」会把历史项目名归一并同步写入别名表；「挂载为子项目」保持独立卡片，勾选「含子项目」时可一并展开。</p>
           <div class="attr-form-grid">
-            <label><span>源项目</span><select id="attr-merge-src">${srcOpts || '<option value="">暂无可合并项目</option>'}</select></label>
+            <label><span>源项目</span>${renderSearchPicker("attr-merge-src", mergeSrcProjs[0]?.project || "", srcProjItems, "选择源项目", "搜索待合并项目名、Key 或别名…", "暂无可合并项目")}</label>
             <label><span>归集方式</span><select id="attr-merge-rel"><option value="alias">同义别名合并（合入主项目）</option><option value="child">挂载为子项目（支持展开）</option></select></label>
-            <label><span>目标主项目</span><select id="attr-merge-tgt">${projOpts(curTarget)}</select></label>
+            <label><span>目标主项目</span>${renderSearchPicker("attr-merge-tgt", curTarget, allProjItems, "选择目标主项目", "搜索目标主项目名、Key 或别名…", "暂无可用项目")}</label>
           </div>
           <div class="attr-form-actions"><button type="button" class="btn btn-primary btn-sm" data-act="attr-merge-project">执行合并/挂载</button></div>
         </section>
@@ -775,7 +805,7 @@
         <section class="attr-section">
           <h3>3. 规范显示名称 / 新建业务项目</h3>
           <div class="attr-form-grid">
-            <label><span>选择项目</span><select id="attr-rename-proj">${projOpts(curTarget)}</select></label>
+            <label><span>选择项目</span>${renderSearchPicker("attr-rename-proj", curTarget, allProjItems, "选择要改名的项目", "搜索项目名、Key 或别名…", "暂无可用项目")}</label>
             <label><span>新显示名</span><input type="text" id="attr-rename-val" placeholder="如：集成平台（automation_control）" /></label>
           </div>
           <div class="attr-form-actions"><button type="button" class="btn btn-sm" data-act="attr-rename-project">保存显示名</button></div>

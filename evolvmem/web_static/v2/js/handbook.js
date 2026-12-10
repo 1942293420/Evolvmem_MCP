@@ -51,10 +51,26 @@
     const d = v.draft, disabled = v.busy ? ' disabled' : '';
     const options = (rows, selected) => rows.map(x => '<option value="' + esc(x) + '"' +
       (x === selected ? ' selected' : '') + '>' + esc(x) + '</option>').join('');
+    const projectControl = E.searchableSelect && typeof E.searchableSelect.render === 'function'
+      ? E.searchableSelect.render({
+          id: 'hb-project-live',
+          value: v.project,
+          options: targets.projects.map(p => ({
+            value: p.project,
+            label: p.project,
+            sub: p.directory || '',
+            keywords: p.project + ' ' + (p.directory || ''),
+          })),
+          placeholder: '选择项目…',
+          searchPlaceholder: '搜索项目名或 Linux 路径…',
+          ariaLabel: '选择发布手册的项目（支持搜索）',
+          disabled: !!v.busy,
+          onChangeAction: 'hb-project-live',
+        })
+      : '<select id="hb-project-live"' + disabled + '>' + options(targets.projects.map(p => p.project), v.project) + '</select>';
     let html = '<section class="panel" aria-label="项目手册"><h2>项目手册</h2>' +
       '<p>选取本项目已确认的个人习惯，以及在至少两个独立会话中采用并验证成功、成功次数多于失败次数的经验。</p>' +
-      '<div class="history-actions"><label>项目 <select id="hb-project-live"' + disabled + '>' +
-      options(targets.projects.map(p => p.project), v.project) + '</select></label>' +
+      '<div class="history-actions"><label>项目 ' + projectControl + '</label>' +
       '<label>规则文件 <select id="hb-file-live"' + disabled + '>' + options(targets.filenames, v.filename) +
       '</select></label><button type="button" class="btn" data-act="hb-preview"' + disabled + '>生成草稿与差异</button></div>' +
       '<p>Linux 目标 <code style="overflow-wrap:anywhere">' + esc(target.directory + '/' + v.filename) +
@@ -81,6 +97,11 @@
     s.handbookView = {project:old.project, filename:old.filename, [field]:value};
     E.renderAll();
   };
+  if (E.searchableSelect && typeof E.searchableSelect.registerHandler === 'function') {
+    E.searchableSelect.registerHandler('hb-project-live', function (val) {
+      H.select('project', val);
+    });
+  }
   H.act = function (act) {
     const s = E.state, t = s.liveEvolution?.handbook_targets;
     if (!own(s) || s.apiMode !== 'live' || !t?.projects?.length) return false;

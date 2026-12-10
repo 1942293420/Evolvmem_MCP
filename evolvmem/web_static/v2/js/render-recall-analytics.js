@@ -57,6 +57,44 @@
   function filterButton(key, value, label) {
     return '<button type="button" class="ra-link" data-act="recall-filter" data-key="' + key + '" data-value="' + esc(value) + '">' + esc(label) + '</button>';
   }
+  function projectFilterControl(data, selected) {
+    const o = data.filter_options || {};
+    const byProj = {};
+    (data.by_project || []).forEach(r => {
+      const k = r.key ? String(r.key) : "__empty__";
+      byProj[k] = r;
+    });
+    const choices = [...new Set(["all", ...(o.projects || []), selected])].filter(Boolean);
+    const options = choices.map(v => {
+      if (v === "all") return { value: "all", label: "全部项目", keywords: "全部 all" };
+      if (v === "__empty__") {
+        const hit = byProj["__empty__"];
+        return { value: "__empty__", label: "未关联项目", meta: hit ? n(hit.delivered_total) + " 送达" : "", keywords: "未关联项目 空 empty" };
+      }
+      const hit = byProj[v];
+      const lbl = (hit && hit.label && hit.label !== v) ? (hit.label + " (" + v + ")") : v;
+      return { value: v, label: lbl, meta: hit ? n(hit.delivered_total) + " 送达" : "", keywords: v + " " + (hit?.label || "") };
+    });
+    if (E.searchableSelect && typeof E.searchableSelect.render === "function") {
+      return '<label>项目' + E.searchableSelect.render({
+        id: "recall-f-project",
+        value: selected || "all",
+        options,
+        placeholder: "全部项目",
+        searchPlaceholder: "搜索项目名或 Key…",
+        ariaLabel: "按项目筛选召回实效（支持搜索）",
+        className: "ss-full ss-ra",
+        dataAttrs: { "recall-filter": "project" },
+        onChangeAction: "recall-project-filter",
+      }) + '</label>';
+    }
+    return optionGroup("project","项目",o.projects || [],{__empty__:"未关联项目"},selected);
+  }
+  if (E.searchableSelect && typeof E.searchableSelect.registerHandler === "function") {
+    E.searchableSelect.registerHandler("recall-project-filter", function (val) {
+      if (E.applyAction("recall-filter", { key: "project", value: val })) E.renderAll();
+    });
+  }
   function filters(data) {
     const s = E.state, f = s.recallFilters, o = data.filter_options || {};
     const scope = data.scope || s.recallScope, foreign = data.is_owner === false && !data.can_inspect_owner_ops;
@@ -68,7 +106,7 @@
       '<div class="ra-filter-grid">' + optionGroup("days", "时间范围", ["7", "30", "90", "0"], {"7":"7天","30":"30天","90":"90天","0":"全部"}, f.days) +
       optionGroup("client","AI 客户端",o.clients || [],clients,f.client) +
       optionGroup("channel","触发通道",o.channels || Object.keys(channels),channels,f.channel) +
-      optionGroup("project","项目",o.projects || [],{__empty__:"未关联项目"},f.project) +
+      projectFilterControl(data, f.project) +
       optionGroup("category","经验类别",o.categories || [],{},f.category) +
       optionGroup("verdict","实效判定",Object.keys(verdicts),verdicts,f.verdict) +
       '<label>搜索<input type="search" id="recall-f-q" autocomplete="off" value="' + esc(f.q) + '" placeholder="搜索经验或会话"></label></div>' +

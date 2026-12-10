@@ -20,8 +20,9 @@
   }
   function busy(form, saving) {
     ids.forEach(id => { const el = byId(id); if (el) el.disabled = saving || form.saved || form.unknown; });
-    const project = byId("habit-project");
-    if (project) project.disabled = saving || form.saved || form.unknown;
+    ["habit-project", "habit-project-toggle", "exp-edit-project", "exp-edit-project-toggle"].forEach(id => {
+      const el = byId(id); if (el) el.disabled = saving || form.saved || form.unknown;
+    });
     const reload = byId("new-exp-reload"); if (reload) { reload.hidden = !form.conflict && !form.refreshFailed; reload.disabled = saving; reload.textContent = form.saved ? "重新刷新列表" : "重新读取记录"; }
     const button = byId("new-exp-submit");
     if (button) {
@@ -52,9 +53,25 @@
       saving: false, saved: false, conflict: false, fingerprint: "", requestId: "" };
     editor = form;
     const esc = E.esc, value = note || {};
+    const initialProj = (value.scope && typeof value.scope === "object") ? String(value.scope.project || value.scope.repo || "") : "";
+    const projFieldId = form.explicitHabit ? "habit-project" : "exp-edit-project";
+    const projLabel = form.explicitHabit ? "适用项目（留空表示个人通用，支持搜索）" : "适用项目（可选，留空表示全局通用，支持搜索）";
+    const projOptions = typeof E.collectKnownProjects === "function"
+      ? E.collectKnownProjects({ includeGlobalOption: true, globalLabel: form.explicitHabit ? "（个人通用 — 不限项目）" : "（全局通用 — 不限项目）" })
+      : [{ value: "", label: "（全局通用 — 不限项目）" }];
+    const projControl = E.searchableSelect && typeof E.searchableSelect.renderCombobox === "function"
+      ? E.searchableSelect.renderCombobox({
+          id: projFieldId,
+          value: initialProj,
+          options: projOptions,
+          maxLength: 200,
+          placeholder: form.explicitHabit ? "输入搜索已有项目，或留空表示个人通用…" : "输入搜索已有项目，或留空表示全局通用…",
+          ariaLabel: projLabel,
+        })
+      : `<input id="${projFieldId}" maxlength="200" value="${esc(initialProj)}" style="width:100%">`;
     E.openModal(note ? "编辑手工经验" : form.explicitHabit ? "明确指定个人习惯" : "新增手工经验", `
       <p class="secondary">${form.explicitHabit ? "写下以后要遵循的做法。点击保存后，这条习惯直接生效。" : "每条只记录一个问题。保存后会同时更新正文和检索向量。"}</p>
-      ${form.explicitHabit ? '<label>适用项目（留空表示个人通用）<input id="habit-project" maxlength="200"></label>' : ''}
+      <label><div><strong>${projLabel}</strong></div>${projControl}</label>
       <label><div><strong>经验分类</strong></div><select id="new-exp-cat" style="width:100%">
         ${["系统环境经验","业务经验","前端经验","数据经验"].map(cat => '<option' + (value.category === cat ? ' selected' : '') + '>' + esc(cat) + '</option>').join("")}
       </select></label>
@@ -97,6 +114,7 @@
         editor=null; E.closeModal(); return false;
       }
       if (form.explicitHabit && byId("habit-project")) byId("habit-project").value = pending.scope?.project || "";
+      if (!form.explicitHabit && byId("exp-edit-project")) byId("exp-edit-project").value = pending.scope?.project || "";
       for (const [id,key] of [[ids[0],"category"],[ids[1],"problem"],[ids[2],"solution"],[ids[3],"reusable_experience"]]) {
         const input=byId(id); if (input) input.value=pending[key];
       }
@@ -153,6 +171,23 @@
       payload.kind = "habit";
       const project = (byId("habit-project")?.value || "").trim();
       if (project) payload.scope = { project };
+    } else if (!form.explicitHabit && !form.unknown) {
+      const projInput = byId("exp-edit-project");
+      if (projInput) {
+        const project = (projInput.value || "").trim();
+        if (form.note) {
+          const origScope = (form.note.scope && typeof form.note.scope === "object") ? clone(form.note.scope) : {};
+          const origProj = String(origScope.project || origScope.repo || "").trim();
+          if (project !== origProj) {
+            delete origScope.project;
+            delete origScope.repo;
+            if (project) origScope.project = project;
+            payload.scope = origScope;
+          }
+        } else if (project) {
+          payload.scope = { project };
+        }
+      }
     }
     if (form.note) { payload.id = form.note.id; payload.expected_revision = form.note.revision; }
     const fingerprint = form.unknown ? form.fingerprint : JSON.stringify(payload);

@@ -223,6 +223,77 @@ def _note_counts(conn, owner_id: str, *, is_owner: bool) -> tuple[dict[str, int]
     return status_counts, cat_counts
 
 
+def _note_project_counts(conn, owner_id: str, *, is_owner: bool) -> tuple[list[dict[str, Any]], int]:
+    """Return case-folded scope.project / scope.repo counts for experience filtering."""
+    vis_clause = "deleted_at IS NULL" if is_owner else "deleted_at IS NULL AND status = 'active'"
+    rows = conn.execute(
+        f"""
+        SELECT COALESCE(NULLIF(btrim(scope->>'project'), ''), NULLIF(btrim(scope->>'repo'), ''), '') AS proj,
+               COUNT(*)::int AS cnt
+        FROM experience_notes
+        WHERE owner_id = %s AND {vis_clause}
+        GROUP BY 1
+        ORDER BY cnt DESC, proj ASC
+        """,
+        (owner_id,),
+    ).fetchall()
+    merged: dict[str, dict[str, Any]] = {}
+    unscoped_count = 0
+    for proj, cnt in rows:
+        p = str(proj or '').strip()
+        c = int(cnt or 0)
+        if not p:
+            unscoped_count += c
+            continue
+        low = p.lower()
+        if low in merged:
+            merged[low]['count'] += c
+        else:
+            merged[low] = {'project': p, 'count': c}
+    projects = sorted(merged.values(), key=lambda r: (-int(r['count']), r['project'].lower()))
+    return projects, unscoped_count
+
+
+def _load_history_project_catalog(owner_id: str, *, allow_history: bool) -> list[dict[str, Any]]:
+    """Best-effort project display-name & formal catalog from the user's history PG DB."""
+    if not allow_history or not owner_id:
+        return []
+    try:
+        from evolvmem.history_pg.config import load_pg_history_config
+        from evolvmem.history_pg.project_attribution_state import load_attribution_state
+
+        cfg = load_pg_history_config()
+        dbname = cfg.resolve_user_history_db(owner_id)
+        with cfg.connect(dbname, role_kind='reader') as hconn:
+            attr = load_attribution_state(hconn)
+            pm = attr.get('project_meta') if isinstance(attr, dict) else {}
+            pm = pm if isinstance(pm, dict) else {}
+            rows = hconn.execute(
+                """
+                SELECT project, COALESCE(display_name, ''), COALESCE(status, 'active')
+                FROM em_runtime.context_project_registry
+                ORDER BY project ASC
+                """
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for proj, display_name, status in rows:
+            p = str(proj or '').strip()
+            if not p or p.lower() in seen:
+                continue
+            seen.add(p.lower())
+            meta = pm.get(p) if isinstance(pm.get(p), dict) else {}
+            out.append({
+                'project': p,
+                'display_name': str(display_name or p).strip() or p,
+                'status': str(meta.get('lifecycle') or status or 'active'),
+                'managed': bool(meta.get('managed')),
+            })
+        return out
+    except Exception:
+        return []
+
+
 def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict[str, Any]:
     target = params.get('owner_id')
     inspect = str(params.get('inspect') or '') == '1'
@@ -239,6 +310,12 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
     category = str(params.get('category') or '').strip()
     kind = str(params.get('kind') or '').strip()
     origin = str(params.get('origin') or '').strip()
+    raw_project = params.get('project', '')
+    if raw_project is not None and not isinstance(raw_project, str):
+        raise V2ApiError('invalid_recall_options', 400)
+    project = str(raw_project or '').strip()
+    if len(project) > 300:
+        raise V2ApiError('invalid_recall_options', 400)
     sort_by = str(params.get('sort') or 'default').strip().lower()
     if sort_by not in ('default', 'delivered_desc', 'used_desc', 'noise_desc'):
         sort_by = 'default'
@@ -268,6 +345,12 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
     if origin and origin != 'all':
         clauses.append('origin = %s')
         args.append(origin)
+    if project and project != 'all':
+        if project == '__empty__':
+            clauses.append("COALESCE(NULLIF(btrim(scope->>'project'), ''), NULLIF(btrim(scope->>'repo'), ''), '') = ''")
+        else:
+            clauses.append("lower(btrim(COALESCE(NULLIF(btrim(scope->>'project'), ''), NULLIF(btrim(scope->>'repo'), ''), ''))) = lower(btrim(%s))")
+            args.append(project)
 
     where_sql = ' AND '.join(clauses)
     role = 'coordinator' if can_ops else 'reader'
@@ -346,7 +429,16 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
             stats_map = _fetch_note_recall_stats(conn, owner_id, note_ids, recipient_filter=rec_filter)
             items = [_format_note_row(r, recall_stats=stats_map.get(str(r[0]))) for r in rows]
         status_counts, cat_counts = _note_counts(conn, owner_id, is_owner=can_ops)
+        proj_counts, unscoped_count = _note_project_counts(conn, owner_id, is_owner=can_ops)
         funnel = query_interception_funnel(conn, owner_id=owner_id) if can_ops else None
+
+    allow_hist_catalog = bool(is_owner or (isinstance(_lib, dict) and _lib.get('can_read_history')))
+    project_catalog = _load_history_project_catalog(owner_id, allow_history=allow_hist_catalog)
+    display_by_low = {c['project'].lower(): c['display_name'] for c in project_catalog}
+    for row_p in proj_counts:
+        dn = display_by_low.get(row_p['project'].lower(), '')
+        if dn and dn != row_p['project']:
+            row_p['display_name'] = dn
 
     return {
         'ok': True,
@@ -356,6 +448,9 @@ def list_experiences(console: Any, session: Any, params: dict[str, Any]) -> dict
         'total': total,
         'status_counts': status_counts,
         'category_counts': cat_counts,
+        'projects': proj_counts,
+        'unscoped_count': unscoped_count,
+        'project_catalog': project_catalog,
         'interception_funnel': funnel,
         'items': items,
         **({'diagnostics': searched['diagnostics']} if searched else {}),
@@ -938,6 +1033,27 @@ def write_experience(console: Any, session: Any, body: dict[str, Any]) -> dict[s
                 and str(body.get('reusable_experience') or '').strip()):
             raise V2ApiError('empty_experience_fields', 400)
 
+    scope_provided = action == 'update' and 'scope' in body and body.get('scope') is not None
+    raw_scope = body.get('scope')
+    if raw_scope is not None and not isinstance(raw_scope, dict):
+        raise V2ApiError('invalid_experience_scope', 400)
+    clean_scope: dict[str, Any] = {}
+    if isinstance(raw_scope, dict):
+        if len(raw_scope) > 20:
+            raise V2ApiError('invalid_experience_scope', 400)
+        for sk, sv in raw_scope.items():
+            if not isinstance(sk, str) or not 1 <= len(sk) <= 100 or sk == 'error_signature':
+                continue
+            if sv is None:
+                continue
+            sval = str(sv).strip() if isinstance(sv, str) else sv
+            if isinstance(sval, str):
+                if not sval:
+                    continue
+                if len(sval) > (200 if sk in ('project', 'repo') else 1000):
+                    raise V2ApiError('invalid_experience_scope', 400)
+            clean_scope[sk] = sval
+
     with open_exp_pg(role='coordinator') as (settings, conn):
         issuer = TicketIssuer(settings.ticket_secret, gate_id='manual_console_v2')
         writer = ExperienceWriter(settings.ticket_secret)
@@ -960,7 +1076,8 @@ def write_experience(console: Any, session: Any, body: dict[str, Any]) -> dict[s
             origin='manual',
             kind=kind if action in ('create', 'update') else None,
             misbelief=str(body.get('misbelief') or '').strip(),
-            scope=body.get('scope') if isinstance(body.get('scope'), dict) else {},
+            scope=clean_scope,
+            update_scope=scope_provided,
             evidence=body.get('evidence') if isinstance(body.get('evidence'), list) else [],
             importance=clamp_int(body.get('importance'), 5, 1, 10),
             pinned=bool(body.get('pinned', False)),

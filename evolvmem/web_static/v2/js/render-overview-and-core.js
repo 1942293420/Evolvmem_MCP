@@ -512,16 +512,83 @@
       : Object.fromEntries(categories.map(function (category) { return [category, basePool.filter(function (x) { return x.category === category; }).length]; }));
     const catCounts = Object.assign({}, counts, { all: Object.values(counts).reduce(function (sum, n) { return sum + n; }, 0) });
     const effectiveStatus = canOps ? f.status : "active";
+    const selectedProj = f.project || "all";
+    const noteProjOf = function (x) {
+      const sc = x && x.scope;
+      return sc && typeof sc === "object" ? String(sc.project || sc.repo || "").trim() : "";
+    };
     const visible = basePool.filter(function (x) {
       if (f.category !== "all" && x.category !== f.category) return false;
       if (f.origin !== "all" && x.origin !== f.origin) return false;
       if (effectiveStatus !== "all" && x.status !== effectiveStatus) return false;
+      if (selectedProj !== "all" && s.apiMode !== "live") {
+        const np = noteProjOf(x);
+        if (selectedProj === "__empty__") { if (np) return false; }
+        else if (np.toLowerCase() !== selectedProj.toLowerCase()) return false;
+      }
       if (f.q && s.apiMode !== "live") {
         const q = f.q.toLowerCase();
         if ((x.problem + x.solution + x.reusable).toLowerCase().indexOf(q) < 0) return false;
       }
       return true;
     });
+    const projOptions = (function () {
+      const opts = [{ value: "all", label: "全部项目", keywords: "全部 all" }];
+      if (s.apiMode === "live") {
+        const unscoped = Number(s.expUnscopedCount || 0);
+        opts.push({
+          value: "__empty__",
+          label: "全局通用（未限项目）",
+          meta: unscoped ? unscoped + " 条" : "",
+          keywords: "全局通用 未限项目 未关联项目 空 empty",
+        });
+        const rows = Array.isArray(s.expProjects) ? s.expProjects : [];
+        const seen = new Set(["all", "__empty__"]);
+        rows.forEach(function (r) {
+          const k = String(r.project || "").trim();
+          if (!k || seen.has(k)) return;
+          seen.add(k);
+          const lbl = r.display_name && r.display_name !== k ? r.display_name + " (" + k + ")" : k;
+          opts.push({
+            value: k,
+            label: lbl,
+            meta: (r.count || 0) + " 条",
+            keywords: [k, r.display_name || ""].join(" "),
+            group: "按项目筛选",
+          });
+        });
+        if (selectedProj && !seen.has(selectedProj)) {
+          opts.push({ value: selectedProj, label: selectedProj, keywords: selectedProj, group: "按项目筛选" });
+        }
+      } else {
+        const map = Object.create(null);
+        let unscoped = 0;
+        basePool.forEach(function (x) {
+          const p = noteProjOf(x);
+          if (!p) unscoped++;
+          else map[p] = (map[p] || 0) + 1;
+        });
+        opts.push({ value: "__empty__", label: "全局通用（未限项目）", meta: unscoped + " 条", keywords: "全局通用 未限项目 空" });
+        Object.keys(map).sort(function (a, b) { return map[b] - map[a] || a.localeCompare(b); }).forEach(function (p) {
+          opts.push({ value: p, label: p, meta: map[p] + " 条", keywords: p, group: "按项目筛选" });
+        });
+      }
+      return opts;
+    })();
+    const expProjectControl = E.searchableSelect && typeof E.searchableSelect.render === "function"
+      ? E.searchableSelect.render({
+          id: "exp-f-project",
+          value: selectedProj,
+          options: projOptions,
+          placeholder: "全部项目",
+          searchPlaceholder: "搜索经验所属项目…",
+          ariaLabel: "按项目筛选经验（支持搜索）",
+          className: "ss-exp-filter",
+          onChangeAction: "exp-project-filter",
+        })
+      : `<select id="exp-f-project" aria-label="项目筛选">${projOptions.map(function (o) {
+          return `<option value="${esc(o.value)}" ${selectedProj === o.value ? "selected" : ""}>${esc(o.label)}</option>`;
+        }).join("")}</select>`;
     const total = s.apiMode === "live" && Number.isInteger(s.expTotal) ? s.expTotal : visible.length;
     const sel = visible.find(function (x) { return x.id === s.selectedExpId; }) || visible[0] || null;
     if (sel) s.selectedExpId = sel.id;
@@ -541,6 +608,7 @@
           }).join("")}
         </div>
         <div class="filter-bar" style="flex:1;justify-content:flex-end;min-width:260px">
+          ${expProjectControl}
           <select id="exp-f-origin" aria-label="来源筛选">
             <option value="all" ${f.origin === "all" ? "selected" : ""}>全部来源</option>
             <option value="manual" ${f.origin === "manual" ? "selected" : ""}>手工录入</option>
@@ -661,4 +729,13 @@
         </section>
       </div>`;
   };
+  if (E.searchableSelect && typeof E.searchableSelect.registerHandler === "function") {
+    E.searchableSelect.registerHandler("exp-project-filter", function (val) {
+      const s = E.state;
+      s.expFilters.project = val || "all";
+      s.expOffset = 0;
+      if (s.apiMode === "live" && E.api) E.api.loadExperiences().then(function () { E.renderAll({ keepHead: true }); });
+      else E.renderAll({ keepHead: true });
+    });
+  }
 })(typeof window !== "undefined" ? window : globalThis);
