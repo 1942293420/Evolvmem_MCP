@@ -483,8 +483,8 @@
       const previous = oldReader && same
         ? { id: oldReader.dataset.blockId, y: oldReader.scrollTop, open: Array.from(oldReader.querySelectorAll("details")).map(function (x) { return x.open; }) }
         : null;
-      const projY = oldProj && same ? oldProj.scrollTop : 0;
-      const listY = oldList && same ? oldList.scrollTop : 0;
+      const projY = o.resetProjScroll ? 0 : (oldProj && same ? oldProj.scrollTop : 0);
+      const listY = o.resetListScroll ? 0 : (oldList && same ? oldList.scrollTop : 0);
       const splitListY = oldSplitList && same ? oldSplitList.scrollTop : 0;
       const stageY = o.stageScrollTop ?? (oldStage && same && lastRenderRoute === s.route ? oldStage.scrollTop : 0);
 
@@ -870,20 +870,104 @@
     if (act === "hist-pick-proj") {
       const project = (s.historyProjects || []).find(function (p) { return !p.deleted && p.key === ds.key; });
       if (!project) return false;
+      const qNow = (s.histQuery || "").trim();
       s.histScope = "projects";
       s.selectedProjectKey = project.key;
       s.histProjectOpen = false;
-      s.historyBlocks = [];
-      s.selectedBlockId = null;
       s.histFocusRecallId = null;
       s.histRecallContextOnly = false;
+      if (qNow && s.histSearchRange === "all") {
+        s.histSearchProjectFilter = project.key;
+        if (Array.isArray(s.histGlobalSearchBlocks)) {
+          const pre = s.histGlobalSearchBlocks.filter(function (b) { return b.project === project.key; });
+          s.historyBlocks = pre;
+          s.selectedBlockId = pre[0] ? pre[0].id : null;
+        } else {
+          s.historyBlocks = [];
+          s.selectedBlockId = null;
+        }
+        s.histSearching = true;
+        pendingRenderOpts = { resetListScroll: true };
+        if (s.apiMode === "live" && E.api) {
+          E.api.loadHistory({ searchOnly: true }).then(function () {
+            if (E.state.route === "history") E.renderAll({ resetListScroll: true });
+          }).catch(function () { if (E.state === s) E.toast("项目内检索失败，请重试。", "danger"); });
+        }
+        return true;
+      }
+      s.histSearchProjectFilter = "";
+      s.historyBlocks = [];
+      s.selectedBlockId = null;
       s.libraryEpoch = (s.libraryEpoch || 0) + 1;
       const epoch = s.libraryEpoch, ticket = E.session ? E.session.capture() : null;
+      pendingRenderOpts = { resetListScroll: true };
       if (s.apiMode === "live" && E.api) {
-        E.api.loadHistory().then(function () {
+        E.api.loadHistory({ searchOnly: !!qNow }).then(function () {
           if (E.state !== s || s.libraryEpoch !== epoch || (ticket && !E.session?.isCurrent(ticket))) return;
-          E.renderAll();
+          E.renderAll({ resetListScroll: true });
         }).catch(function () { if (E.state === s && s.libraryEpoch === epoch) E.toast("项目会话读取失败，请重试。", "danger"); });
+      }
+      return true;
+    }
+    if (act === "hist-clear-search-proj-filter") {
+      if (!s.histSearchProjectFilter) return false;
+      s.histSearchProjectFilter = "";
+      s.histFocusRecallId = null;
+      s.histRecallContextOnly = false;
+      pendingRenderOpts = { resetListScroll: true };
+      if (Array.isArray(s.histGlobalSearchBlocks)) {
+        s.historyBlocks = s.histGlobalSearchBlocks.slice();
+        s.selectedBlockId = s.historyBlocks[0] ? s.historyBlocks[0].id : null;
+        if (s.selectedBlockId && s.apiMode === "live" && E.api) {
+          E.api.loadBlockTurns(s.selectedBlockId).then(function () {
+            if (E.state.route === "history") E.renderAll({ onlyDetail: true });
+          });
+        }
+        return true;
+      }
+      if (s.apiMode === "live" && E.api) {
+        E.api.loadHistory({ searchOnly: true }).then(function () {
+          if (E.state.route === "history") E.renderAll({ resetListScroll: true });
+        });
+      }
+      return true;
+    }
+    if (act === "hist-enter-project") {
+      const project = (s.historyProjects || []).find(function (p) { return !p.deleted && p.key === ds.key; });
+      if (!project) return false;
+      s.histQuery = "";
+      s.histSearchProjectFilter = "";
+      s.histGlobalSearchBlocks = null;
+      s.histGlobalSearchProjects = null;
+      s.histSearchMeta = null;
+      s.histSearching = false;
+      s.histScope = "projects";
+      s.selectedProjectKey = project.key;
+      s.histProjectMode = "sessions";
+      s.histFocusRecallId = null;
+      s.histRecallContextOnly = false;
+      s.historyBlocks = [];
+      s.selectedBlockId = null;
+      pendingRenderOpts = { resetListScroll: true };
+      if (s.apiMode === "live" && E.api) {
+        E.api.loadHistory({ searchOnly: true }).then(function () {
+          if (E.state.route === "history") E.renderAll({ resetListScroll: true });
+        });
+      }
+      return true;
+    }
+    if (act === "hist-clear-search") {
+      s.histQuery = "";
+      s.histSearchProjectFilter = "";
+      s.histGlobalSearchBlocks = null;
+      s.histGlobalSearchProjects = null;
+      s.histSearchMeta = null;
+      s.histSearching = false;
+      pendingRenderOpts = { resetListScroll: true, resetProjScroll: true };
+      if (s.apiMode === "live" && E.api) {
+        E.api.loadHistory({ searchOnly: true }).then(function () {
+          if (E.state.route === "history") E.renderAll({ resetListScroll: true, resetProjScroll: true });
+        });
       }
       return true;
     }
@@ -1174,8 +1258,9 @@
       s.selectedBlockId = ds.id;
       s.histFocusRecallId = null;
       s.histRecallContextOnly = false;
+      const inGlobalSearch = !!(s.histQuery || "").trim() && s.histScope === "projects" && s.histSearchRange === "all" && !s.histSearchProjectFilter;
       if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { if (current()) E.renderAll({ onlyDetail: true }); });
-      pendingRenderOpts = { onlyDetail: true }; return true;
+      pendingRenderOpts = inGlobalSearch ? {} : { onlyDetail: true }; return true;
     }
     if (act === "hb-preview" || act === "hb-confirm") return E.handbook.act(act);
     if (act.startsWith("pb-")) { E.pitfallBinding.act(act, ds); return false; }
@@ -1687,11 +1772,14 @@
       else if (t.id === "hist-proj-sel") { s.selectedProjectKey = t.value; if (s.apiMode === "live" && E.api) E.api.loadHistory().then(function () { E.renderAll(); }); else E.renderAll(); }
       else if (t.id === "hist-search-range") {
         s.histSearchRange = t.value;
+        s.histSearchProjectFilter = "";
+        s.histGlobalSearchBlocks = null;
+        s.histGlobalSearchProjects = null;
         s.histSearching = !!(s.histQuery || "").trim();
-        E.renderAll();
+        E.renderAll({ resetListScroll: true, resetProjScroll: true });
         if (s.apiMode === "live" && E.api) {
           E.api.loadHistory({ searchOnly: true }).then(function () {
-            if (E.state.route === "history") E.renderAll();
+            if (E.state.route === "history") E.renderAll({ resetListScroll: true, resetProjScroll: true });
           });
         }
       }
@@ -1726,16 +1814,19 @@
       clearTimeout(_histTimer);
       _histTimer = null;
       const s = E.state;
+      s.histSearchProjectFilter = "";
+      s.histGlobalSearchBlocks = null;
+      s.histGlobalSearchProjects = null;
       if (s.apiMode === "live" && E.api) {
         if ((s.histQuery || "").trim()) {
           s.histSearching = true;
           E.renderAll();
         }
         E.api.loadHistory({ searchOnly: true }).then(function () {
-          if (E.state.route === "history") E.renderAll();
+          if (E.state.route === "history") E.renderAll({ resetListScroll: true, resetProjScroll: true });
         });
       } else {
-        E.renderAll();
+        E.renderAll({ resetListScroll: true, resetProjScroll: true });
       }
     }
     function handleCommittedInput(t) {

@@ -490,39 +490,131 @@
     }
 
     // Column 1: Linked Folder / Project Quick-Switch Sidebar (visible on desktop >=1140px)
+    const isGlobalSearchMode = !!(q && s.histScope === "projects" && s.histSearchRange === "all");
     const sideQ = String(s.histSideProjQuery || "");
-    const sideProjs = typeof E.filterHistoryProjects === "function"
-      ? E.filterHistoryProjects(projects, sideQ)
-      : activeProjs.filter(function (p) {
-        if (!sideQ.trim()) return true;
-        return (String(p.title || "") + " " + String(p.workspacePath || "")).toLowerCase().indexOf(sideQ.trim().toLowerCase()) >= 0;
+    const projByKey = new Map();
+    activeProjs.forEach(function (p) { projByKey.set(p.key, p); });
+    let matchedFacets = [];
+    let globalHitTotal = allBlocks.length;
+    if (isGlobalSearchMode) {
+      const globalBlocks = Array.isArray(s.histGlobalSearchBlocks) ? s.histGlobalSearchBlocks : allBlocks;
+      globalHitTotal = globalBlocks.length;
+      const rawFacets = Array.isArray(s.histGlobalSearchProjects) && s.histGlobalSearchProjects.length
+        ? s.histGlobalSearchProjects
+        : (function () {
+          const map = new Map();
+          globalBlocks.forEach(function (b) {
+            if (!b.project) return;
+            let entry = map.get(b.project);
+            if (!entry) {
+              const found = projByKey.get(b.project);
+              entry = {
+                key: b.project,
+                title: b.projectDisplayName || (found && found.title) || b.project,
+                hit_count: 0, best_score: 0, vector_score: null, project_matched: false,
+              };
+              map.set(b.project, entry);
+            }
+            entry.hit_count += 1;
+            entry.best_score = Math.max(entry.best_score, b.rrf || 0);
+          });
+          return Array.from(map.values()).sort(function (a, b) {
+            return (b.hit_count - a.hit_count) || (b.best_score - a.best_score);
+          });
+        })();
+      matchedFacets = rawFacets.map(function (f) {
+        const base = projByKey.get(f.key);
+        return {
+          key: f.key,
+          title: (base && base.title) || f.title || f.key,
+          blocks: base ? base.blocks : f.hit_count,
+          matchedBlocks: f.hit_count,
+          hitCount: Number(f.hit_count || 0),
+          projectMatched: !!f.project_matched,
+          vectorScore: typeof f.vector_score === "number" ? f.vector_score : null,
+          memoryCount: base ? (base.memoryCount || 0) : 0,
+          originFolders: base ? (base.originFolders || []) : [],
+          parentProject: base ? (base.parentProject || "") : "",
+          workspacePath: base ? (base.workspacePath || "") : "",
+          aliases: base ? (base.aliases || []) : [],
+          boundWorkspaces: base ? (base.boundWorkspaces || []) : [],
+          lastAt: base ? (base.lastAt || "") : "",
+          deleted: false,
+        };
       });
-    const projCol = `<aside class="history-proj-panel" aria-label="${unit}切换栏">
-      <div class="history-proj-head">
-        <input type="search" id="hist-side-proj-q" autocomplete="off" value="${esc(sideQ)}" placeholder="筛${unit} (${activeProjs.length})…" aria-label="筛选${unit}列表" />
-      </div>
-      <div id="history-proj-scroll" class="history-proj-scroll">
-        ${sideProjs.map(function (p) {
-          const isAct = s.histScope === "projects" && s.selectedProjectKey === p.key;
-          const cntTxt = s.histDateFrom || s.histDateTo
-            ? "匹配 " + esc(p.matchedBlocks ?? 0) + " / " + esc(p.blocks ?? "未知")
-            : esc(p.blocks ?? "未知") + " 会话";
-          const memTxt = isProjGrp && p.memoryCount > 0 ? " · " + esc(p.memoryCount) + " 记忆" : "";
-          const originBadge = isProjGrp && (p.originFolders || []).length > 1
-            ? `<div class="hist-proj-origin">聚合自 ${p.originFolders.length} 处来源${p.parentProject ? " · 子项目" : ""}</div>`
-            : (isProjGrp && p.parentProject ? `<div class="hist-proj-origin">子项目 · ${esc(p.parentProject)}</div>` : "");
-          return `<button type="button" class="hist-proj-card ${isAct ? "active" : ""}" data-act="hist-pick-proj" data-key="${esc(p.key)}" title="${esc(p.workspacePath || (p.originFolders || []).join(" · ") || p.title)}">
-            <div class="hist-proj-title">${esc(p.title)}</div>
-            <div class="hist-proj-meta"><span class="mono">${cntTxt}${memTxt}</span>${p.lastAt ? `<span>·</span><span class="mono">${esc(p.lastAt.slice(5, 16))}</span>` : ""}</div>
-            ${originBadge}
-          </button>`;
-        }).join("") || `<div class="muted" style="padding:14px 8px;font-size:12.4px;text-align:center">没有匹配的${unit}</div>`}
-        ${!sideQ.trim() ? `<button type="button" class="hist-proj-card ${s.histScope === "unassigned" ? "active" : ""}" data-act="hist-pick-unassigned">
-          <div class="hist-proj-title">未归属片段</div>
-          <div class="hist-proj-meta"><span class="mono">${unassigned === null ? "—" : unassigned + " 个会话"}</span></div>
-        </button>` : ""}
-      </div>
-    </aside>`;
+    }
+    const visibleFacets = isGlobalSearchMode
+      ? (sideQ.trim() && typeof E.filterHistoryProjects === "function"
+        ? E.filterHistoryProjects(matchedFacets, sideQ)
+        : matchedFacets.filter(function (p) {
+          if (!sideQ.trim()) return true;
+          return (String(p.title || "") + " " + String(p.workspacePath || "")).toLowerCase().indexOf(sideQ.trim().toLowerCase()) >= 0;
+        }))
+      : [];
+    const sideProjs = !isGlobalSearchMode
+      ? (typeof E.filterHistoryProjects === "function"
+        ? E.filterHistoryProjects(projects, sideQ)
+        : activeProjs.filter(function (p) {
+          if (!sideQ.trim()) return true;
+          return (String(p.title || "") + " " + String(p.workspacePath || "")).toLowerCase().indexOf(sideQ.trim().toLowerCase()) >= 0;
+        }))
+      : [];
+    const activeFacetProj = isGlobalSearchMode && s.histSearchProjectFilter ? projByKey.get(s.histSearchProjectFilter) : null;
+    const projCol = isGlobalSearchMode
+      ? `<aside class="history-proj-panel is-search-filtered" aria-label="命中${unit}列表">
+        <div class="history-proj-head">
+          <input type="search" id="hist-side-proj-q" autocomplete="off" value="${esc(sideQ)}" placeholder="筛命中${unit} (${matchedFacets.length})…" aria-label="筛选命中${unit}列表" />
+        </div>
+        <div id="history-proj-scroll" class="history-proj-scroll">
+          ${!sideQ.trim() ? `<button type="button" class="hist-proj-card hist-proj-all-hits ${!s.histSearchProjectFilter ? "active" : ""}" data-act="hist-clear-search-proj-filter">
+            <div class="hist-proj-title">全部命中${unit}</div>
+            <div class="hist-proj-meta"><span class="mono">${matchedFacets.length} 个${unit} · ${globalHitTotal} 条会话</span></div>
+          </button>` : ""}
+          ${visibleFacets.map(function (p) {
+            const isFacetAct = s.histSearchProjectFilter === p.key;
+            const isReadingOwner = !s.histSearchProjectFilter && block && block.project === p.key;
+            const hitBadge = p.hitCount > 0
+              ? `<span class="hist-proj-hit-pill">命中 ${esc(p.hitCount)} 条</span>`
+              : `<span class="hist-proj-hit-pill is-semantic">⚡ 语义相关</span>`;
+            const readingBadge = isReadingOwner ? `<span class="hist-proj-reading-pill">当前阅读</span>` : "";
+            return `<button type="button" class="hist-proj-card ${isFacetAct ? "active" : (isReadingOwner ? "is-reading-owner" : "")}" data-act="hist-pick-proj" data-key="${esc(p.key)}" title="${esc(p.workspacePath || (p.originFolders || []).join(" · ") || p.title)}">
+              <div class="hist-proj-title">${esc(p.title)}</div>
+              <div class="hist-proj-hit-row">${hitBadge}${readingBadge}</div>
+              <div class="hist-proj-meta"><span class="mono">共 ${esc(p.blocks ?? 0)} 会话</span>${p.lastAt ? `<span>·</span><span class="mono">${esc(p.lastAt.slice(5, 16))}</span>` : ""}</div>
+            </button>`;
+          }).join("") || `<div class="muted" style="padding:14px 8px;font-size:12.4px;text-align:center">${s.histSearching ? "正在跨项目检索…" : `没有命中「${esc(q)}」的${unit}`}</div>`}
+          <div class="hist-proj-search-foot">
+            <span class="muted">仅展示命中「${esc(q)}」的 ${matchedFacets.length} / ${activeProjs.length} 个${unit}</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-act="hist-clear-search">清空搜索，看全部</button>
+          </div>
+        </div>
+      </aside>`
+      : `<aside class="history-proj-panel" aria-label="${unit}切换栏">
+        <div class="history-proj-head">
+          <input type="search" id="hist-side-proj-q" autocomplete="off" value="${esc(sideQ)}" placeholder="筛${unit} (${activeProjs.length})…" aria-label="筛选${unit}列表" />
+        </div>
+        <div id="history-proj-scroll" class="history-proj-scroll">
+          ${sideProjs.map(function (p) {
+            const isAct = s.histScope === "projects" && s.selectedProjectKey === p.key;
+            const cntTxt = s.histDateFrom || s.histDateTo
+              ? "匹配 " + esc(p.matchedBlocks ?? 0) + " / " + esc(p.blocks ?? "未知")
+              : esc(p.blocks ?? "未知") + " 会话";
+            const memTxt = isProjGrp && p.memoryCount > 0 ? " · " + esc(p.memoryCount) + " 记忆" : "";
+            const originBadge = isProjGrp && (p.originFolders || []).length > 1
+              ? `<div class="hist-proj-origin">聚合自 ${p.originFolders.length} 处来源${p.parentProject ? " · 子项目" : ""}</div>`
+              : (isProjGrp && p.parentProject ? `<div class="hist-proj-origin">子项目 · ${esc(p.parentProject)}</div>` : "");
+            return `<button type="button" class="hist-proj-card ${isAct ? "active" : ""}" data-act="hist-pick-proj" data-key="${esc(p.key)}" title="${esc(p.workspacePath || (p.originFolders || []).join(" · ") || p.title)}">
+              <div class="hist-proj-title">${esc(p.title)}</div>
+              <div class="hist-proj-meta"><span class="mono">${cntTxt}${memTxt}</span>${p.lastAt ? `<span>·</span><span class="mono">${esc(p.lastAt.slice(5, 16))}</span>` : ""}</div>
+              ${originBadge}
+            </button>`;
+          }).join("") || `<div class="muted" style="padding:14px 8px;font-size:12.4px;text-align:center">没有匹配的${unit}</div>`}
+          ${!sideQ.trim() ? `<button type="button" class="hist-proj-card ${s.histScope === "unassigned" ? "active" : ""}" data-act="hist-pick-unassigned">
+            <div class="hist-proj-title">未归属片段</div>
+            <div class="hist-proj-meta"><span class="mono">${unassigned === null ? "—" : unassigned + " 个会话"}</span></div>
+          </button>` : ""}
+        </div>
+      </aside>`;
 
     let provStrip = "";
     if (isProjGrp && selected && s.histScope === "projects" && (!q || s.histSearchRange !== "all")) {
@@ -545,13 +637,18 @@
     let searchStatusBar = "";
     if (q) {
       const meta = s.histSearchMeta;
-      const scopeTxt = s.histScope === "unassigned" ? "未归属片段" : (s.histSearchRange === "all" ? `跨全部${unit}` : `当前${unit}`);
+      const scopeTxt = s.histScope === "unassigned"
+        ? "未归属"
+        : (activeFacetProj ? activeFacetProj.title : (s.histSearchRange === "all" ? "跨全项目" : `当前${unit}`));
       if (s.histSearching) {
         searchStatusBar = `<div class="hist-search-status" role="status"><span class="hist-search-meta-pill is-loading">正在检索（${esc(scopeTxt)}）…</span></div>`;
       } else {
-        const modeLabel = meta && meta.vector_used ? "⚡ 向量语义 + 关键词" : "关键词检索";
+        const modeLabel = meta && meta.vector_used ? "⚡ 语义+关键词" : "关键词";
         const msTxt = meta && typeof meta.elapsed_ms === "number" ? ` · ${Math.round(meta.elapsed_ms)}ms` : "";
-        searchStatusBar = `<div class="hist-search-status" role="status"><span class="hist-search-meta-pill ${meta && meta.vector_used ? "is-vector" : ""}">${esc(scopeTxt)} · ${modeLabel}${esc(msTxt)}</span></div>`;
+        const clearFacetBtn = activeFacetProj
+          ? `<button type="button" class="hist-search-facet-reset" data-act="hist-clear-search-proj-filter" title="返回全部命中${unit}">全部</button>`
+          : "";
+        searchStatusBar = `<div class="hist-search-status" role="status"><span class="hist-search-meta-pill ${meta && meta.vector_used ? "is-vector" : ""}" title="${esc(scopeTxt)} · ${modeLabel}${esc(msTxt)}">${esc(scopeTxt)} · ${modeLabel}${esc(msTxt)}</span>${clearFacetBtn}</div>`;
       }
     }
     // Column 2: Sessions List (.list-panel & #history-list-scroll.list-scroll preserved for all tests)
@@ -645,16 +742,37 @@
         ? `<details class="hist-recall-noclock"><summary>另有 ${esc(placement.unplacedNoClock.length)} 条召回因原消息缺少独立时间戳，请点击上方「召回目录 (${esc(recalls.length)})」查看与校准</summary><div style="margin-top:8px">${placement.unplacedNoClock.map(function (r) { return renderHistoryInlineRecallGroup([r], s.histFocusRecallId); }).join("")}</div></details>`
         : "";
 
-      reader = `<div class="history-reader-head"><h2 class="prose-lead" title="${heading}">${heading}</h2><div class="history-reader-meta">${block.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${block.messageCount == null ? "消息数未记录" : esc(block.messageCount) + " 条消息"}</span><span>${block.timeBasis === "archive_fallback" ? "入库时间：" : "最近记录："}${esc(E.formatHistoryTime(block.lastAt))}</span>${E.renderHistoryRelations(block)}<button type="button" class="btn btn-ghost btn-sm" data-act="history-source-info" data-id="${esc(block.id)}">来源与记录信息</button></div></div>
+      const blockProjObj = block.project ? projByKey.get(block.project) : null;
+      const blockProjTitle = block.projectDisplayName || (blockProjObj && blockProjObj.title) || "";
+      const readerProjChip = isGlobalSearchMode && block.project && blockProjTitle
+        ? `<button type="button" class="hist-reader-proj-btn" data-act="hist-enter-project" data-key="${esc(block.project)}" title="清空搜索并进入该${unit}">所属${unit}：${esc(blockProjTitle)} →</button>`
+        : "";
+      reader = `<div class="history-reader-head"><h2 class="prose-lead" title="${heading}">${heading}</h2><div class="history-reader-meta">${readerProjChip}${block.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${block.messageCount == null ? "消息数未记录" : esc(block.messageCount) + " 条消息"}</span><span>${block.timeBasis === "archive_fallback" ? "入库时间：" : "最近记录："}${esc(E.formatHistoryTime(block.lastAt))}</span>${E.renderHistoryRelations(block)}<button type="button" class="btn btn-ghost btn-sm" data-act="history-source-info" data-id="${esc(block.id)}">来源与记录信息</button></div></div>
       ${recallToolbarHtml}${rawVersions}<div id="history-reader-scroll" class="history-reader-scroll" data-block-id="${esc(block.id)}"><div class="chat-feed">
       ${feedHtml || (block.threadKind === "fork" && block._turnsLoaded && !block._turnsError ? '<p class="history-empty">此分支还没有独立消息。</p>' : "")}
       </div>${laterBanner}${noClockNote}<div class="history-pagination" role="status"><span>已显示 ${count}${block.messageCount == null ? "" : " / " + esc(block.messageCount)} 条消息${block._hasMore === false ? " · 已到末尾" : ""}</span>${block._turnsError ? `<span class="history-load-error">${esc(block._turnsError)}</span>` : ""}${block._hasMore || !block._turnsLoaded ? `<button type="button" class="btn btn-sm" data-act="history-load-more" data-id="${esc(block.id)}" ${block._turnsLoading ? "disabled" : ""}>${block._turnsLoading ? "正在加载…" : block._turnsError ? "重试加载" : count ? "加载更多消息" : "加载消息"}</button>` : ""}</div></div>`;
     }
     const showProjModeBar = isProjGrp && selected && s.histScope === "projects";
-    const memMode = showProjModeBar && s.histProjectMode === "memories";
-    const projModeBar = showProjModeBar
-      ? `<div class="hist-proj-mode-bar">
+    const memMode = showProjModeBar && !isGlobalSearchMode && s.histProjectMode === "memories";
+    let projModeBar = "";
+    if (isGlobalSearchMode && !s.histSearchProjectFilter) {
+      const curHitProjTitle = block && block.project
+        ? (block.projectDisplayName || (projByKey.get(block.project)?.title) || block.project)
+        : "";
+      projModeBar = `<div class="hist-proj-mode-bar is-global-search">
+        <div class="hist-proj-mode-left">
+          <span class="hist-global-search-summary">🔍 跨全部${unit}检索「<strong>${esc(q)}</strong>」</span>
+          <span class="muted" style="font-size:12px">命中 ${matchedFacets.length} 个${unit} · ${blocks.length} 条会话</span>
+        </div>
+        <div class="hist-proj-mode-right">
+          ${curHitProjTitle ? `<span class="muted" style="font-size:12px">当前阅读：<strong>${esc(curHitProjTitle)}</strong></span><button type="button" class="btn btn-sm" data-act="hist-enter-project" data-key="${esc(block.project)}">进入该项目 →</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-sm" data-act="hist-clear-search">清空搜索</button>
+        </div>
+      </div>`;
+    } else if (showProjModeBar) {
+      projModeBar = `<div class="hist-proj-mode-bar">
           <div class="hist-proj-mode-left">
+            ${isGlobalSearchMode && s.histSearchProjectFilter ? `<button type="button" class="btn btn-sm" data-act="hist-clear-search-proj-filter">← 全部命中${unit} (${matchedFacets.length})</button>` : ""}
             <div class="attr-seg" role="group" aria-label="项目内容视角">
               <button type="button" class="attr-seg-btn ${!memMode ? "active" : ""}" data-act="hist-proj-mode" data-val="sessions">💬 会话原文 <span class="attr-seg-num">${blocks.length}</span></button>
               <button type="button" class="attr-seg-btn ${memMode ? "active" : ""}" data-act="hist-proj-mode" data-val="memories">🧭 演进记忆时间线 <span class="attr-seg-num">${esc(selected.memoryCount || 0)}</span></button>
@@ -662,10 +780,10 @@
             <span class="muted" style="font-size:12px">${esc(selected.title)}</span>
           </div>
           <div class="hist-proj-mode-right">
-            ${w ? `<button type="button" class="btn btn-ghost btn-sm" data-act="open-scattered-scan" data-key="${esc(selected.key)}">🔍 扫描散落会话</button>` : ""}
+            ${isGlobalSearchMode ? `<button type="button" class="btn btn-sm" data-act="hist-enter-project" data-key="${esc(selected.key)}">进入该项目 →</button><button type="button" class="btn btn-ghost btn-sm" data-act="hist-clear-search">清空搜索</button>` : (w ? `<button type="button" class="btn btn-ghost btn-sm" data-act="open-scattered-scan" data-key="${esc(selected.key)}">🔍 扫描散落会话</button>` : "")}
           </div>
-        </div>`
-      : "";
+        </div>`;
+    }
     if (memMode && typeof E.renderProjectMemoryTimeline === "function") {
       return header + filters + projModeBar + `<div class="split-workspace history-split history-3col">${projCol}${E.renderProjectMemoryTimeline(selected)}</div>`;
     }

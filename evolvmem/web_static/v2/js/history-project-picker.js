@@ -48,8 +48,13 @@
   }
   E.renderHistoryProjectPicker = function () {
     const s = E.state, current = (s.historyProjects || []).find(p => !p.deleted && p.key === s.selectedProjectKey), label = groupLabel();
+    const isCrossSearch = !!(s.histQuery || '').trim() && s.histScope === 'projects' && s.histSearchRange === 'all' && !s.histSearchProjectFilter;
+    const matchedProjCnt = Array.isArray(s.histGlobalSearchProjects) ? s.histGlobalSearchProjects.length : 0;
+    const toggleText = isCrossSearch
+      ? (matchedProjCnt ? '命中 ' + matchedProjCnt + ' 个' + label : '全部' + label)
+      : (current ? current.title + ' (' + countLabel(current) + ')' : '选择' + label);
     return '<div id="hist-project-picker" class="history-project-picker">' +
-      '<button type="button" id="hist-proj-toggle" class="project-picker-toggle" title="' + esc(current?.workspacePath || current?.title || '') + '" aria-label="选择' + label + '，可输入查找" aria-haspopup="listbox" aria-controls="hist-proj-options" aria-expanded="' + !!s.histProjectOpen + '"><span>' + esc(current ? current.title + ' (' + countLabel(current) + ')' : '选择' + label) + '</span><span aria-hidden="true">▾</span></button>' +
+      '<button type="button" id="hist-proj-toggle" class="project-picker-toggle" title="' + esc(isCrossSearch ? ('跨全部' + label + '检索结果') : (current?.workspacePath || current?.title || '')) + '" aria-label="选择' + label + '，可输入查找" aria-haspopup="listbox" aria-controls="hist-proj-options" aria-expanded="' + !!s.histProjectOpen + '"><span>' + esc(toggleText) + '</span><span aria-hidden="true">▾</span></button>' +
       '<div id="hist-proj-popover" class="project-picker-popover" ' + (s.histProjectOpen ? '' : 'hidden') + '><div class="project-picker-search"><input type="search" id="hist-proj-search" role="combobox" aria-label="查找' + label + '" aria-autocomplete="list" aria-controls="hist-proj-options" aria-expanded="' + !!s.histProjectOpen + '" autocomplete="off" value="' + esc(s.histProjectQuery || '') + '" placeholder="输入' + label + '名、别名或路径…" /><button type="button" id="hist-proj-clear" class="btn btn-sm">清空</button></div>' +
       '<div id="hist-proj-match-count" class="project-picker-count" role="status" aria-live="polite">找到 ' + matches().length + ' 个' + label + '</div>' +
       '<div id="hist-proj-options" class="project-picker-options" role="listbox" aria-label="' + label + '匹配结果">' + optionsHTML() + '</div></div></div>';

@@ -21,6 +21,7 @@ let searchDelayMs = 0;
 const allBlocks = [
   { block_id: 'b-cfg', title: 'TK每日发货同步配置核对', projects: ['tk-daily'], message_count: 6, turn_count: 3, observed_first_at: '2026-12-10T01:00:00Z', observed_last_at: '2026-12-10T06:00:00Z', workspace_path: 'D:\\Synthetic\\TK' },
   { block_id: 'b-int', title: '集成平台拉取订单异常排查', projects: ['tk-daily'], message_count: 8, turn_count: 4, observed_first_at: '2026-12-10T02:00:00Z', observed_last_at: '2026-12-10T07:00:00Z', workspace_path: 'D:\\Synthetic\\TK' },
+  { block_id: 'b-fin', title: '资金日报配置校验记录', projects: ['finance'], message_count: 5, turn_count: 2, observed_first_at: '2026-12-10T02:30:00Z', observed_last_at: '2026-12-10T07:30:00Z', workspace_path: 'D:\\Synthetic\\Finance' },
   { block_id: 'b-oth', title: 'TK Daily Dispatch Sync', projects: ['tk-daily'], message_count: 4, turn_count: 2, observed_first_at: '2026-12-10T03:00:00Z', observed_last_at: '2026-12-10T08:00:00Z', workspace_path: 'D:\\Synthetic\\TK' },
 ];
 
@@ -63,15 +64,17 @@ const server = http.createServer((req, res) => {
         data = {
           ok: true,
           projects: [
-            { project: 'tk-daily', display_name: 'TK每日发货同步', workspace_path: 'D:\\Synthetic\\TK', block_count: allBlocks.length },
+            { project: 'tk-daily', display_name: 'TK每日发货同步', workspace_path: 'D:\\Synthetic\\TK', block_count: 3 },
             { project: 'finance', display_name: '资金日报自动化', workspace_path: 'D:\\Synthetic\\Finance', block_count: 2 },
+            { project: 'unrelated', display_name: '无关归档项目', workspace_path: 'D:\\Synthetic\\Other', block_count: 9 },
           ],
           unassigned_count: 0,
         };
       } else if (view === 'trash') {
         data = { ok: true, items: [] };
       } else if (view === 'project') {
-        data = { ok: true, blocks: allBlocks };
+        const pid = url.searchParams.get('project_id') || 'tk-daily';
+        data = { ok: true, blocks: allBlocks.filter((b) => (b.projects || []).includes(pid)) };
       } else if (view === 'search') {
         const q = (url.searchParams.get('q') || '').trim();
         const proj = url.searchParams.get('project') || '';
@@ -84,12 +87,25 @@ const server = http.createServer((req, res) => {
             vector_score: 0.62,
             snippet: '命中摘要：' + b.title,
           }));
+        const matchedMap = new Map();
+        for (const h of hits) {
+          const k = h.projects[0];
+          const cur = matchedMap.get(k) || { key: k, title: h.project_display_name, hit_count: 0, best_score: 0.8, vector_score: 0.62, project_matched: false };
+          cur.hit_count += 1;
+          matchedMap.set(k, cur);
+        }
         data = {
           ok: true,
           items: hits,
           total: hits.length,
           query: q,
-          search_meta: { mode: 'hybrid', vector_used: true, elapsed_ms: 42.5, embed_ms: 18.2 },
+          search_meta: {
+            mode: 'hybrid',
+            vector_used: true,
+            elapsed_ms: 42.5,
+            embed_ms: 18.2,
+            matched_projects: proj ? undefined : Array.from(matchedMap.values()),
+          },
         };
         if (searchDelayMs > 0) {
           res.setHeader('Content-Type', 'application/json');
@@ -195,9 +211,9 @@ async function closeBrowserSafely() {
     const searchCountMidIme = historyRequests.filter((q) => q.includes('view=search')).length;
     check('no raw pinyin search requests sent while composing', searchCountMidIme === searchCountBefore, { searchCountBefore, searchCountMidIme });
 
-    // Commit Chinese text "配置"
+    // Commit Chinese text "配置" -> hits b-cfg (tk-daily) + b-fin (finance), excludes unrelated project in Column 1!
     await cdp.send('Input.insertText', { text: '配置' });
-    await page.waitForFunction(() => EvolvMemV2.state.historyBlocks.length === 1 && EvolvMemV2.state.historyBlocks[0].id === 'b-cfg');
+    await page.waitForFunction(() => EvolvMemV2.state.historyBlocks.length === 2 && EvolvMemV2.state.historyBlocks[0].id === 'b-cfg');
     const afterCommit = await page.evaluate(() => ({
       sameNode: document.getElementById('hist-q') === window.__histRef,
       focused: document.activeElement === window.__histRef,
@@ -215,16 +231,48 @@ async function closeBrowserSafely() {
       projPill: document.querySelector('.hist-search-proj-pill')?.textContent?.trim() || '',
       matchPill: document.querySelector('.hist-match-pill')?.textContent?.trim() || '',
       snippet: document.querySelector('.hist-search-snippet')?.textContent?.trim() || '',
+      sidebarTitles: Array.from(document.querySelectorAll('#history-proj-scroll .hist-proj-title')).map((el) => el.textContent.trim()),
+      toggleText: document.getElementById('hist-proj-toggle')?.textContent?.trim() || '',
+      modeSummary: document.querySelector('.hist-global-search-summary')?.textContent?.trim() || '',
     }));
-    check('searchOnly skips redundant view=projects reload and defaults to cross-project vector UI',
+    check('searchOnly skips redundant view=projects reload, links Column 1 matched projects, and renders vector UI',
       projCountAfterSearch === projCountBeforeSearch && !lastSearchParams.has('project') &&
-      vecUi.statusText.includes('向量语义') && vecUi.projPill === 'TK每日发货同步' &&
-      vecUi.matchPill.includes('62%') && vecUi.snippet.includes('命中摘要'),
+      vecUi.statusText.includes('语义+关键词') && vecUi.projPill === 'TK每日发货同步' &&
+      vecUi.matchPill.includes('62%') && vecUi.snippet.includes('命中摘要') &&
+      vecUi.sidebarTitles.includes('全部命中业务项目') &&
+      vecUi.sidebarTitles.includes('TK每日发货同步') &&
+      vecUi.sidebarTitles.includes('资金日报自动化') &&
+      !vecUi.sidebarTitles.includes('无关归档项目') &&
+      vecUi.toggleText.includes('命中 2 个业务项目') &&
+      vecUi.modeSummary.includes('跨全部业务项目检索'),
       { projCountBeforeSearch, projCountAfterSearch, lastSearchParams: lastSearchParams.toString(), vecUi });
+
+    // Click matched project "资金日报自动化" in Column 1 -> filters Column 2 to that project while keeping Column 1 matched list!
+    await page.locator('#history-proj-scroll [data-act="hist-pick-proj"][data-key="finance"]').click();
+    await page.waitForFunction(() => EvolvMemV2.state.histSearchProjectFilter === 'finance' && EvolvMemV2.state.historyBlocks.length === 1 && EvolvMemV2.state.historyBlocks[0].id === 'b-fin');
+    const afterFacet = await page.evaluate(() => ({
+      sidebarTitles: Array.from(document.querySelectorAll('#history-proj-scroll .hist-proj-title')).map((el) => el.textContent.trim()),
+      firstBlockTitle: document.querySelector('.list-entry-title')?.textContent?.trim() || '',
+    }));
+    check('clicking a matched project in Column 1 narrows Column 2 while keeping matched projects in Column 1',
+      afterFacet.firstBlockTitle === '资金日报配置校验记录' &&
+      afterFacet.sidebarTitles.includes('全部命中业务项目') &&
+      afterFacet.sidebarTitles.includes('TK每日发货同步') &&
+      afterFacet.sidebarTitles.includes('资金日报自动化'),
+      afterFacet);
+
+    // Click "全部命中业务项目" -> instantly restores all cross-project hits!
+    await page.locator('#history-proj-scroll [data-act="hist-clear-search-proj-filter"]').click();
+    await page.waitForFunction(() => !EvolvMemV2.state.histSearchProjectFilter && EvolvMemV2.state.historyBlocks.length === 2);
+    await page.screenshot({ path: path.join(out, '01-history-chinese-ime.png'), fullPage: true });
 
     // Mid-flight async render race: slow search for "同步" arrives WHILE user is composing next Chinese word "核对"
     await page.locator('#hist-q').fill('');
-    await page.waitForFunction(() => EvolvMemV2.state.historyBlocks.length === 3);
+    await page.waitForFunction(() => !EvolvMemV2.state.histQuery && EvolvMemV2.state.historyBlocks.length === 1 && EvolvMemV2.state.selectedProjectKey === 'finance');
+    const restoredAllProjs = await page.evaluate(() => Array.from(document.querySelectorAll('#history-proj-scroll .hist-proj-title')).map((el) => el.textContent.trim()));
+    check('clearing search restores full project list in Column 1', restoredAllProjs.includes('无关归档项目'), restoredAllProjs);
+    await page.locator('#history-proj-scroll [data-act="hist-pick-proj"][data-key="tk-daily"]').click();
+    await page.waitForFunction(() => EvolvMemV2.state.selectedProjectKey === 'tk-daily' && EvolvMemV2.state.historyBlocks.length === 3);
     await page.evaluate(() => { window.__histRef2 = document.getElementById('hist-q'); });
     await page.locator('#hist-q').click();
     searchDelayMs = 400;
@@ -270,6 +318,8 @@ async function closeBrowserSafely() {
       historyRequests.some((q) => { const p = new URLSearchParams(q); return p.get('view') === 'search' && p.get('project') === 'tk-daily'; }) &&
       historyRequests.filter((q) => q.includes('view=projects')).length === projCountBeforeRange);
     await page.selectOption('#hist-search-range', 'all');
+    await page.locator('#hist-q').fill('');
+    await page.waitForFunction(() => !EvolvMemV2.state.histQuery);
 
     // 2. History side project filter (#hist-side-proj-q) & picker (#hist-proj-search)
     await page.locator('#hist-side-proj-q').click();

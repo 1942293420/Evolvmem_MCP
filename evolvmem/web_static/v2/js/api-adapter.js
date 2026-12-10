@@ -24,7 +24,7 @@
   let inboxEpoch = 0;
   let recallEpoch = 0, recallTimer = null;
   const reviewSubmissions = new Map();
-  function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histGrouping,s.histIncludeChildren,s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histDateFrom,s.histDateTo]);}
+  function historySignature(){const s=E.state;return JSON.stringify([viewKey(),s.histGrouping,s.histIncludeChildren,s.histScope,s.histQuery,s.selectedProjectKey,s.histSearchRange,s.histSearchProjectFilter || "",s.histDateFrom,s.histDateTo]);}
   function historyDateQuery(){return {date_from:E.state.histDateFrom || "",date_to:E.state.histDateTo || ""};}
   function experienceSignature() { return JSON.stringify([viewKey(), E.state.expFilters, E.state.expOffset || 0]); }
   function clearLiveData() {
@@ -41,7 +41,8 @@
     E.state.overviewHoveredStarId = null; E.state.overviewNotes = []; E.state.overviewReputation = []; E.state.overviewCircuits = [];
     E.state.histAttributionRules = null; E.state.attrSelectedKeys = []; E.state.attrPendingDrop = null;
     E.state.attrScanData = null; E.state.histMemoriesData = null; E.state.teamAccess = null;
-    E.state.histSearchMeta = null; E.state.histSearching = false; lastHistoryProjectsKey = "";
+    E.state.histSearchMeta = null; E.state.histSearching = false; E.state.histSearchProjectFilter = "";
+    E.state.histGlobalSearchBlocks = null; E.state.histGlobalSearchProjects = null; lastHistoryProjectsKey = "";
     if (typeof E.clearLiveData === "function") { E.clearLiveData(); return; }
     Object.keys(E.state).forEach(function (key) { if (Array.isArray(E.state[key]) && key !== "availableLibraries") E.state[key] = []; });
     ["liveMetrics", "liveEvolution", "livePipeline", "liveHistory", "liveControl"].forEach(function (key) { E.state[key] = null; });
@@ -669,6 +670,9 @@
         s.histCurrentProjectMeta = null;
         s.histSearchMeta = null;
         s.histSearching = false;
+        s.histSearchProjectFilter = "";
+        s.histGlobalSearchBlocks = null;
+        s.histGlobalSearchProjects = null;
         const uRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "unassigned", grouping: grp, include_children: incCh, owner_id: oid }), undefined, valid);
         if (!valid() || view !== viewKey() || uRes.status !== 200 || !uRes.data.ok) return;
         if (uRes.status === 200 && uRes.data.ok) {
@@ -681,14 +685,20 @@
           });
         }
       } else if (q && s.histScope !== "trash") {
-        if(s.histScope === "projects" && s.histSearchRange !== "all" && !s.selectedProjectKey){s.historyBlocks=[];s.selectedBlockId=null;s.histSearchMeta=null;s.histSearching=false;return;}
+        const isFacetedAll = s.histScope === "projects" && s.histSearchRange === "all" && !!s.histSearchProjectFilter;
+        const effectiveProject = s.histScope !== "projects"
+          ? ""
+          : (s.histSearchRange !== "all" ? s.selectedProjectKey : (s.histSearchProjectFilter || ""));
+        if (s.histScope === "projects" && s.histSearchRange !== "all" && !effectiveProject) {
+          s.historyBlocks = []; s.selectedBlockId = null; s.histSearchMeta = null; s.histSearching = false; return;
+        }
         s.histSearching = true;
-        const sRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "search", grouping: grp, include_children: incCh, scope: s.histScope === "unassigned" ? "unassigned" : "", project: s.histScope === "projects" && s.histSearchRange !== "all" ? s.selectedProjectKey : "", q: q, owner_id: oid }), undefined, valid);
+        const sRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "search", grouping: grp, include_children: incCh, scope: s.histScope === "unassigned" ? "unassigned" : "", project: effectiveProject, q: q, owner_id: oid }), undefined, valid);
         if (epoch === historyEpoch) s.histSearching = false;
         if (!valid() || view !== viewKey() || sRes.status !== 200 || !sRes.data.ok) return;
         if (sRes.status === 200 && sRes.data.ok) {
           s.histSearchMeta = sRes.data.search_meta || null;
-          s.historyBlocks = (sRes.data.items || []).map(function (it) {
+          const mappedBlocks = (sRes.data.items || []).map(function (it) {
             return {
               id: it.block_id, project: (it.projects && it.projects[0]) || null,
               projectDisplayName: it.project_display_name || "",
@@ -701,10 +711,45 @@
               hasAttachment: false, attachmentBytes: 0, transcript: it.snippet ? ["摘要：" + it.snippet] : []
             };
           });
+          s.historyBlocks = mappedBlocks;
+          if (s.histScope === "projects" && s.histSearchRange === "all" && !isFacetedAll) {
+            s.histGlobalSearchBlocks = mappedBlocks.slice();
+            const serverProjs = sRes.data.search_meta && Array.isArray(sRes.data.search_meta.matched_projects)
+              ? sRes.data.search_meta.matched_projects : null;
+            if (serverProjs) {
+              s.histGlobalSearchProjects = serverProjs;
+            } else {
+              const map = new Map();
+              mappedBlocks.forEach(function (b) {
+                if (!b.project) return;
+                let entry = map.get(b.project);
+                if (!entry) {
+                  const found = projs.find(function (p) { return p.key === b.project; });
+                  entry = {
+                    key: b.project,
+                    title: b.projectDisplayName || (found && found.title) || b.project,
+                    hit_count: 0, best_score: 0, vector_score: null, project_matched: false,
+                  };
+                  map.set(b.project, entry);
+                }
+                entry.hit_count += 1;
+                entry.best_score = Math.max(entry.best_score, b.rrf || 0);
+                if (typeof b.vectorScore === "number" && (entry.vector_score == null || b.vectorScore > entry.vector_score)) {
+                  entry.vector_score = b.vectorScore;
+                }
+              });
+              s.histGlobalSearchProjects = Array.from(map.values()).sort(function (a, b) {
+                return (b.hit_count - a.hit_count) || (b.best_score - a.best_score);
+              });
+            }
+          }
         }
       } else if (s.histScope !== "trash") {
         s.histSearchMeta = null;
         s.histSearching = false;
+        s.histSearchProjectFilter = "";
+        s.histGlobalSearchBlocks = null;
+        s.histGlobalSearchProjects = null;
         const activeProjs = projs.filter(function (p) { return !p.deleted; });
         const curKey = activeProjs.some(function (p) { return p.key === s.selectedProjectKey; })
           ? s.selectedProjectKey : (activeProjs[0] && activeProjs[0].key);

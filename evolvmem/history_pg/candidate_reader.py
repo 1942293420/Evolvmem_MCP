@@ -92,6 +92,7 @@ class PgHistoryCandidateReader:
         self._dbname = dbname or self._cfg.resolve_user_history_db(user_id)
         self._embedder = embedder
         self._last_search_meta: dict[str, Any] = {}
+        self._last_query_vec: list[float] | None = None
         env_att = os.environ.get("EVOLVMEM_HISTORY_ATTACHMENTS_DIR", "").strip()
         raw_att = attachments_dir or (Path(env_att) if env_att else (self._cfg.cas_root / "attachments"))
         self._attachments_dir = Path(raw_att).expanduser()
@@ -461,8 +462,10 @@ class PgHistoryCandidateReader:
                 query_vec = None
             embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 1)
         if not q and not query_vec and order != "latest":
+            self._last_query_vec = None
             self._last_search_meta = {"mode": "empty", "vector_used": False, "elapsed_ms": 0.0}
             return []
+        self._last_query_vec = list(query_vec) if query_vec else None
         top_n = max(1, min(100, int(limit)))
         scores: dict[str, dict[str, Any]] = {}
         terms = [t for t in q.split() if t][:4] if q else []

@@ -362,12 +362,13 @@ class UnifiedProjectHistoryReader(
             )
             if not hits:
                 return []
-            blocks, state, _ = self._attributed_blocks(
+            blocks, state, trashed = self._attributed_blocks(
                 apply_dates=False,
                 only_block_ids=[h["block_id"] for h in hits],
             )
             by_id = {b["block_id"]: b for b in blocks}
             enriched = []
+            proj_facets: dict[str, dict[str, Any]] = {}
             for hit in hits:
                 block = by_id.get(hit["block_id"])
                 if block is None:
@@ -380,10 +381,76 @@ class UnifiedProjectHistoryReader(
                 })
                 cprojs = block.get("canonical_projects") or []
                 if cprojs:
-                    hit["project_display_name"] = display_name_for(cprojs[0], state)
+                    pkey = cprojs[0]
+                    ptitle = display_name_for(pkey, state)
+                    hit["project_display_name"] = ptitle
+                    facet = proj_facets.setdefault(pkey, {
+                        "key": pkey, "title": ptitle, "hit_count": 0,
+                        "best_score": 0.0, "vector_score": None, "project_matched": False,
+                    })
+                    facet["hit_count"] += 1
+                    facet["best_score"] = max(facet["best_score"], float(hit.get("score") or 0.0))
+                    hv = hit.get("vector_score")
+                    if isinstance(hv, (int, float)) and (facet["vector_score"] is None or hv > facet["vector_score"]):
+                        facet["vector_score"] = round(float(hv), 3)
                 enriched.append(hit)
                 if len(enriched) >= limit:
                     break
+
+            # Also match business projects directly by title/summary or 768d HNSW project vector (~1-2ms).
+            q_clean = (query or "").strip()
+            q_vec = self._last_query_vec
+            if q_clean or q_vec:
+                try:
+                    from evolvmem.history_pg.candidate_reader import _escape_like, _vec_literal
+                    with self._cfg.connect(self._dbname, role_kind="reader") as conn:
+                        if q_clean:
+                            like_p = f"%{_escape_like(q_clean)}%"
+                            for raw_p, raw_dn in conn.execute(
+                                "SELECT project, COALESCE(display_name, '') FROM em_history.projects "
+                                "WHERE project ILIKE %s ESCAPE '\\' OR COALESCE(display_name, '') ILIKE %s ESCAPE '\\' "
+                                "OR COALESCE(summary, '') ILIKE %s ESCAPE '\\' LIMIT 20",
+                                (like_p, like_p, like_p),
+                            ).fetchall():
+                                pkey = resolve_alias(str(raw_p or ""), state)
+                                if not pkey or pkey in trashed:
+                                    continue
+                                facet = proj_facets.setdefault(pkey, {
+                                    "key": pkey, "title": display_name_for(pkey, state) or str(raw_dn or pkey),
+                                    "hit_count": 0, "best_score": 0.0, "vector_score": None, "project_matched": True,
+                                })
+                                facet["project_matched"] = True
+                        if q_vec:
+                            vlit = _vec_literal(q_vec)
+                            pvec_rows = conn.execute(
+                                "SELECT project, COALESCE(display_name, ''), 1.0 - (embedding <=> %s::vector) AS vsim "
+                                "FROM em_history.projects WHERE embedding IS NOT NULL "
+                                "ORDER BY embedding <=> %s::vector LIMIT 12",
+                                (vlit, vlit),
+                            ).fetchall()
+                            for raw_p, raw_dn, vsim in pvec_rows:
+                                sim = float(vsim or 0.0)
+                                if sim < 0.38:
+                                    continue
+                                pkey = resolve_alias(str(raw_p or ""), state)
+                                if not pkey or pkey in trashed:
+                                    continue
+                                facet = proj_facets.setdefault(pkey, {
+                                    "key": pkey, "title": display_name_for(pkey, state) or str(raw_dn or pkey),
+                                    "hit_count": 0, "best_score": 0.0, "vector_score": None, "project_matched": True,
+                                })
+                                facet["project_matched"] = True
+                                if facet["vector_score"] is None or sim > facet["vector_score"]:
+                                    facet["vector_score"] = round(sim, 3)
+                except Exception:
+                    pass
+
+            ranked_projs = sorted(
+                proj_facets.values(),
+                key=lambda x: (x["hit_count"] > 0, x["hit_count"], x["best_score"], x["vector_score"] or 0.0),
+                reverse=True,
+            )
+            self._last_search_meta["matched_projects"] = ranked_projs
             return enriched
         blocks, state, _ = self._attributed_blocks(apply_dates=True)
         if scope == "unassigned":
