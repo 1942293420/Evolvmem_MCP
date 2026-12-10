@@ -79,8 +79,8 @@ const server=http.createServer(async(req,res)=>{
   await page.locator('[data-act="history-load-more"]').click();await page.waitForFunction(()=>document.querySelectorAll('.chat-bubble').length===80);await page.locator('[data-act="history-load-more"]').click();await page.waitForFunction(()=>document.querySelectorAll('.chat-bubble').length===116);
   check('last page reachable',await page.locator('[data-message-index="115"]').count()===1 && await page.locator('[data-act="history-load-more"]').count()===0);
   await page.locator('#hist-q').fill('正文');await page.waitForFunction(()=>EvolvMemV2.state.historyBlocks.length===2);check('folder remains during search',await page.locator('#hist-proj-toggle').isVisible());
-  check('folder-scoped request',requests.some(q=>new URLSearchParams(q).get('view')==='search' && new URLSearchParams(q).get('project')==='folder'));
-  await page.selectOption('#hist-search-range','all');await page.waitForFunction(()=>EvolvMemV2.state.historyBlocks.length===2);check('all-folder explicit request',requests.some(q=>new URLSearchParams(q).get('view')==='search' && !new URLSearchParams(q).has('project')));
+  check('all-folder default request',requests.some(q=>new URLSearchParams(q).get('view')==='search' && !new URLSearchParams(q).has('project')));
+  await page.selectOption('#hist-search-range','folder');await page.waitForFunction(()=>EvolvMemV2.state.historyBlocks.length===2);check('folder-scoped explicit request',requests.some(q=>new URLSearchParams(q).get('view')==='search' && new URLSearchParams(q).get('project')==='folder'));
   await page.locator('#hist-q').fill('');await page.waitForFunction(()=>EvolvMemV2.state.historyBlocks.length===45);
   await page.locator('[data-act="toggle-proj-del"]').click();check('delete needs confirmation',posts.length===0 && (await page.locator('#modal-body').innerText()).includes('45 个会话片段'));
   await page.locator('#modal-body [data-act="close-modal"]').click();check('cancel leaves data intact',posts.length===0);

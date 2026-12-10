@@ -64,6 +64,7 @@ class UnifiedProjectHistoryReader(
         apply_dates: bool = True,
         include_all_trash: bool = False,
         focus_block: str | None = None,
+        only_block_ids: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], set[str]]:
         raw_blocks = self._blocks(
             include_workspace_trash=include_all_trash,
@@ -71,6 +72,7 @@ class UnifiedProjectHistoryReader(
             include_memberships=True,
             apply_dates=False,
             focus_block=focus_block,
+            only_block_ids=only_block_ids,
         )
         with self._cfg.connect(self._dbname, role_kind="reader") as conn:
             state, trashed = self._load_state_and_trashed(conn)
@@ -352,11 +354,40 @@ class UnifiedProjectHistoryReader(
         return result
 
     def hybrid_search(self, query: str, *, query_vec=None, project=None, limit=20, scope=""):
+        if scope not in ("", "projects", "unassigned"):
+            raise ValueError("invalid_project_search_scope")
+        if not project and scope == "" and not self._dates.enabled:
+            hits = super(WorkspaceHistoryReader, self).hybrid_search(
+                query, query_vec=query_vec, limit=max(limit * 2, 40), block_ids=None,
+            )
+            if not hits:
+                return []
+            blocks, state, _ = self._attributed_blocks(
+                apply_dates=False,
+                only_block_ids=[h["block_id"] for h in hits],
+            )
+            by_id = {b["block_id"]: b for b in blocks}
+            enriched = []
+            for hit in hits:
+                block = by_id.get(hit["block_id"])
+                if block is None:
+                    continue
+                hit.update({
+                    field: block[field]
+                    for field in (*_THREAD_FIELDS, "session_ids", "projects", "workspace_path", "workspace_reason",
+                                  "observed_first_at", "observed_last_at", "turn_count", "message_count", "time_basis",
+                                  "origin_workspace_key", "origin_workspace_name", "origin_workspace_path", "attribution_source")
+                })
+                cprojs = block.get("canonical_projects") or []
+                if cprojs:
+                    hit["project_display_name"] = display_name_for(cprojs[0], state)
+                enriched.append(hit)
+                if len(enriched) >= limit:
+                    break
+            return enriched
         blocks, state, _ = self._attributed_blocks(apply_dates=True)
         if scope == "unassigned":
             blocks = [b for b in blocks if not b["canonical_projects"]]
-        elif scope not in ("", "projects"):
-            raise ValueError("invalid_project_search_scope")
         if project:
             key = resolve_alias(unquote(str(project)), state)
             blocks = self._project_blocks_for(key, blocks, state)
@@ -370,6 +401,9 @@ class UnifiedProjectHistoryReader(
                               "observed_first_at", "observed_last_at", "turn_count", "message_count", "time_basis",
                               "origin_workspace_key", "origin_workspace_name", "origin_workspace_path", "attribution_source")
             })
+            cprojs = block.get("canonical_projects") or []
+            if cprojs:
+                hit["project_display_name"] = display_name_for(cprojs[0], state)
             if "via_child_project" in block:
                 hit["via_child_project"] = block["via_child_project"]
                 hit["via_child_display_name"] = block.get("via_child_display_name", "")

@@ -468,11 +468,15 @@
       <button type="button" class="hist-group-btn ${!isProjGrp ? "active" : ""}" aria-pressed="${!isProjGrp}" data-act="hist-grouping" data-val="workspace">按工作区文件夹</button>
     </div>`;
 
+    const searchAllScope = s.histScope === "projects" && s.histSearchRange === "all";
+    const searchPlaceholder = searchAllScope
+      ? `搜索所有${unit}标题或对话正文（支持语义向量召回）…`
+      : `搜索当前${unit}标题或对话正文（支持语义向量召回）…`;
     const filters = `<div class="history-filters"><div class="filter-bar">
       ${grpSwitch}
       ${s.histScope === "projects" && E.renderHistoryProjectPicker ? E.renderHistoryProjectPicker() : `<span class="history-scope-label">${s.histScope === "trash" ? "回收站" : "未归属片段"}</span>`}
-      <input type="search" id="hist-q" autocomplete="off" value="${esc(s.histQuery)}" aria-label="搜索历史会话" placeholder="搜索标题或对话正文…" ${s.histScope === "trash" ? "disabled" : ""}/>
-      ${s.histScope === "projects" ? `<select id="hist-search-range" aria-label="搜索范围"><option value="folder" ${s.histSearchRange !== "all" ? "selected" : ""}>当前${unit}</option><option value="all" ${s.histSearchRange === "all" ? "selected" : ""}>所有${unit}</option></select>` : ""}
+      <input type="search" id="hist-q" autocomplete="off" value="${esc(s.histQuery)}" aria-label="搜索历史会话" placeholder="${esc(searchPlaceholder)}" ${s.histScope === "trash" ? "disabled" : ""}/>
+      ${s.histScope === "projects" ? `<select id="hist-search-range" aria-label="搜索范围"><option value="all" ${s.histSearchRange === "all" ? "selected" : ""}>所有${unit}</option><option value="folder" ${s.histSearchRange !== "all" ? "selected" : ""}>当前${unit}</option></select>` : ""}
       ${E.renderHistoryDateFilter ? E.renderHistoryDateFilter() : ""}
       ${isProjGrp ? `<button type="button" class="cat-pill ${s.histIncludeChildren ? "active" : ""}" aria-pressed="${!!s.histIncludeChildren}" data-act="hist-toggle-children" title="展开并合并下属子业务任务包的会话"><span>含子项目</span></button>` : ""}
       ${w ? `<button type="button" class="btn btn-sm" data-act="open-attribution-workbench">项目归属编排</button>` : ""}
@@ -538,16 +542,42 @@
     const recalledToggle = recalledCount > 0
       ? `<button type="button" class="btn btn-sm ${onlyRecalled ? "btn-primary" : "btn-ghost"}" data-act="hist-toggle-recalled" aria-pressed="${onlyRecalled}" title="仅筛选本次对话中召回过经验的会话">✦ 有召回 (${recalledCount})</button>`
       : "";
+    let searchStatusBar = "";
+    if (q) {
+      const meta = s.histSearchMeta;
+      const scopeTxt = s.histScope === "unassigned" ? "未归属片段" : (s.histSearchRange === "all" ? `跨全部${unit}` : `当前${unit}`);
+      if (s.histSearching) {
+        searchStatusBar = `<div class="hist-search-status" role="status"><span class="hist-search-meta-pill is-loading">正在检索（${esc(scopeTxt)}）…</span></div>`;
+      } else {
+        const modeLabel = meta && meta.vector_used ? "⚡ 向量语义 + 关键词" : "关键词检索";
+        const msTxt = meta && typeof meta.elapsed_ms === "number" ? ` · ${Math.round(meta.elapsed_ms)}ms` : "";
+        searchStatusBar = `<div class="hist-search-status" role="status"><span class="hist-search-meta-pill ${meta && meta.vector_used ? "is-vector" : ""}">${esc(scopeTxt)} · ${modeLabel}${esc(msTxt)}</span></div>`;
+      }
+    }
     // Column 2: Sessions List (.list-panel & #history-list-scroll.list-scroll preserved for all tests)
-    const list = `<div class="list-panel"><div class="list-head"><strong>会话 (${blocks.length})</strong>${recalledToggle}${headActions}</div>${provStrip}<div id="history-list-scroll" class="list-scroll">
+    const list = `<div class="list-panel"><div class="list-head"><strong>会话 (${blocks.length})</strong>${recalledToggle}${headActions}</div>${searchStatusBar}${provStrip}<div id="history-list-scroll" class="list-scroll">
       ${blocks.map(function (b) {
         const originTag = isProjGrp && b.originWorkspaceName
           ? `<span class="hist-origin-pill" title="${esc(b.originWorkspacePath || b.originWorkspaceName)}">来自: ${esc(b.originWorkspaceName)}</span>` : "";
         const childTag = isProjGrp && b.viaChildProject
           ? `<span class="hist-child-pill">子项目: ${esc(b.viaChildDisplayName || b.viaChildProject)}</span>` : "";
         const recallTag = renderRecallSessionPill(b.recallSummary);
-        return `<button type="button" class="list-entry ${block?.id === b.id ? "active" : ""}" data-act="select-block" data-id="${esc(b.id)}"><div class="list-entry-title">${title(b)}</div><div class="list-entry-meta">${b.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${b.turns == null ? "轮次未记录" : esc(b.turns) + " 轮对话"}</span><span>${b.timeBasis === "archive_fallback" ? "入库：" : ""}${esc(E.formatHistoryTime(b.lastAt))}</span></div>${recallTag || originTag || childTag ? `<div class="hist-entry-tags">${recallTag}${originTag}${childTag}</div>` : ""}${q && s.histSearchRange === "all" ? `<span class="muted">${esc(projects.find(function (p) { return p.key === b.project; })?.title || "未归属")}</span>` : ""}</button>`;
-      }).join("") || '<p class="history-empty">' + (s.histDateLoading ? "正在按日期读取会话…" : `没有找到匹配的会话，可调整日期、搜索词或${unit}。`) + "</p>"}
+        const projHitTag = q && s.histSearchRange === "all"
+          ? `<span class="hist-search-proj-pill" title="所属${unit}">${esc(b.projectDisplayName || projects.find(function (p) { return p.key === b.project; })?.title || "未归属")}</span>`
+          : "";
+        let matchTag = "";
+        if (q && Array.isArray(b.matchModes) && b.matchModes.length) {
+          const hasVec = b.matchModes.indexOf("vector") >= 0;
+          const hasLex = b.matchModes.indexOf("lexical") >= 0;
+          const pct = typeof b.vectorScore === "number" ? " " + Math.round(b.vectorScore * 100) + "%" : "";
+          if (hasVec && hasLex) matchTag = `<span class="hist-match-pill is-hybrid">语义+关键词${esc(pct)}</span>`;
+          else if (hasVec) matchTag = `<span class="hist-match-pill is-vector">⚡ 语义召回${esc(pct)}</span>`;
+          else if (hasLex) matchTag = `<span class="hist-match-pill is-lexical">关键词</span>`;
+        }
+        const rawSnip = q && b.searchSnippet && b.searchSnippet !== b.title ? b.searchSnippet : "";
+        const snipHtml = rawSnip ? `<div class="hist-search-snippet">${esc(rawSnip)}</div>` : "";
+        return `<button type="button" class="list-entry ${block?.id === b.id ? "active" : ""}" data-act="select-block" data-id="${esc(b.id)}"><div class="list-entry-title">${title(b)}</div><div class="list-entry-meta">${b.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${b.turns == null ? "轮次未记录" : esc(b.turns) + " 轮对话"}</span><span>${b.timeBasis === "archive_fallback" ? "入库：" : ""}${esc(E.formatHistoryTime(b.lastAt))}</span></div>${projHitTag || matchTag || recallTag || originTag || childTag ? `<div class="hist-entry-tags">${projHitTag}${matchTag}${recallTag}${originTag}${childTag}</div>` : ""}${snipHtml}</button>`;
+      }).join("") || '<p class="history-empty">' + (s.histSearching ? "正在跨项目检索会话…" : s.histDateLoading ? "正在按日期读取会话…" : `没有找到匹配的会话，可调整日期、搜索词或${unit}。`) + "</p>"}
     </div></div>`;
 
     // Column 3: Conversational Transcript Reader (100% preserving commit 5298599 images, titles & fork lineage)

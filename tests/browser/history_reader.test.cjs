@@ -51,12 +51,12 @@ test('116 messages load in contiguous pages without duplicates and retry preserv
   assert.equal(E.state.historyBlocks[0].transcript.length,116);assert.equal(new Set(E.state.historyBlocks[0].transcript).size,116);
   assert.equal(E.state.historyBlocks[0]._hasMore,false);assert.match(urls.at(-1),/offset=80/);
 });
-test('current folder scopes search, all-folders mode removes only that filter',async()=>{
+test('all-folders default searches globally, current-folder mode restricts to selected folder',async()=>{
   const searches=[];const E=client(async url=>{const p=new URL(url,'http://fixture').searchParams;let data={ok:true};
     if(p.get('view')==='projects')data.projects=[{project:'folder',display_name:'Synthetic folder',block_count:11}];
     if(p.get('view')==='search'){searches.push(p);data.items=[];}return {status:200,json:async()=>data};});
-  E.state.histQuery='word';await E.api.loadHistory();assert.equal(searches[0].get('project'),'folder');
-  E.state.histSearchRange='all';await E.api.loadHistory();assert.equal(searches[1].has('project'),false);
+  E.state.histQuery='word';await E.api.loadHistory();assert.equal(searches[0].has('project'),false);
+  E.state.histSearchRange='folder';await E.api.loadHistory();assert.equal(searches[1].get('project'),'folder');
 });
 test('HTTP 200 database fallback remains retryable without declaring the conversation complete',async()=>{
   let unavailable=false;const offsets=[];

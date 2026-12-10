@@ -1685,7 +1685,16 @@
       else if (t.id === "bf-scope-mode") { s.backfillScopeMode = t.value; s.backfillScopeVal = t.value === "month" ? "2026-10" : "evolvmem-pg-prod"; E.renderAll({ keepHead: true }); }
       else if (t.id === "bf-scope-val") { s.backfillScopeVal = t.value; E.renderAll({ keepHead: true }); }
       else if (t.id === "hist-proj-sel") { s.selectedProjectKey = t.value; if (s.apiMode === "live" && E.api) E.api.loadHistory().then(function () { E.renderAll(); }); else E.renderAll(); }
-      else if (t.id === "hist-search-range") { s.histSearchRange = t.value; s.historyBlocks = []; s.selectedBlockId = null; E.renderAll(); if (s.apiMode === "live" && E.api) E.api.loadHistory().then(function () { E.renderAll(); }); }
+      else if (t.id === "hist-search-range") {
+        s.histSearchRange = t.value;
+        s.histSearching = !!(s.histQuery || "").trim();
+        E.renderAll();
+        if (s.apiMode === "live" && E.api) {
+          E.api.loadHistory({ searchOnly: true }).then(function () {
+            if (E.state.route === "history") E.renderAll();
+          });
+        }
+      }
       else if (t.id === "hist-db-sel") { s.histDb = t.value; E.renderAll(); }
       else if (t.id === "hb-target") { s.handbookTarget = t.value; E.renderAll({ keepHead: true }); }
       else if (t.id === "hb-project-live" || t.id === "hb-file-live") E.handbook.select(t.id === "hb-project-live" ? "project" : "filename", t.value);
@@ -1718,7 +1727,11 @@
       _histTimer = null;
       const s = E.state;
       if (s.apiMode === "live" && E.api) {
-        E.api.loadHistory().then(function () {
+        if ((s.histQuery || "").trim()) {
+          s.histSearching = true;
+          E.renderAll();
+        }
+        E.api.loadHistory({ searchOnly: true }).then(function () {
           if (E.state.route === "history") E.renderAll();
         });
       } else {

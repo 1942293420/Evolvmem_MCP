@@ -207,6 +207,20 @@ class EmbeddingClient:
         _require(out.get("contract_id") == self.legacy_contract_id, "embedding_contract_mismatch")
         return validate_vector(out.get("vector"), 768)
 
+    def encode_legacy_query(self, text, *, deadline=None):
+        _require(isinstance(text, str) and 0 < len(text) <= 32768, "invalid_embedding_input")
+        until = deadline if deadline is not None else time.monotonic() + self.config.request_timeout_seconds
+        try:
+            out = self._post(dict(kind="legacy_query", text=text), until)
+        except EmbeddingFailure as exc:
+            if exc.code != "invalid_embedding_input":
+                raise
+            # Backwards-compatible fallback if an older resident daemon is still running.
+            prefix = self.config.legacy.query_prefix or ""
+            return self.encode_legacy_document(prefix + text, deadline=until)
+        _require(out.get("contract_id") == self.legacy_contract_id, "embedding_contract_mismatch")
+        return validate_vector(out.get("vector"), 768)
+
     def encode_note(self, note: dict, *, deadline=None) -> EmbeddingProjection:
         text = note_text(note)
         _require(0 < len(text) <= 32768, "invalid_embedding_input")

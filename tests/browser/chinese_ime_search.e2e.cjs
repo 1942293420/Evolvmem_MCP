@@ -74,8 +74,23 @@ const server = http.createServer((req, res) => {
         data = { ok: true, blocks: allBlocks };
       } else if (view === 'search') {
         const q = (url.searchParams.get('q') || '').trim();
-        const hits = allBlocks.filter((b) => b.title.includes(q));
-        data = { ok: true, items: hits, total: hits.length, query: q };
+        const proj = url.searchParams.get('project') || '';
+        const hits = allBlocks
+          .filter((b) => (!proj || (b.projects || []).includes(proj)) && (b.title.includes(q) || q === '退款'))
+          .map((b) => ({
+            ...b,
+            project_display_name: b.projects[0] === 'finance' ? '资金日报自动化' : 'TK每日发货同步',
+            match_modes: b.title.includes(q) ? ['lexical', 'vector'] : ['vector'],
+            vector_score: 0.62,
+            snippet: '命中摘要：' + b.title,
+          }));
+        data = {
+          ok: true,
+          items: hits,
+          total: hits.length,
+          query: q,
+          search_meta: { mode: 'hybrid', vector_used: true, elapsed_ms: 42.5, embed_ms: 18.2 },
+        };
         if (searchDelayMs > 0) {
           res.setHeader('Content-Type', 'application/json');
           return setTimeout(() => res.end(JSON.stringify(data)), searchDelayMs);
@@ -160,11 +175,13 @@ async function closeBrowserSafely() {
     await page.waitForFunction(() => EvolvMemV2.state.historyBlocks.length === 3);
 
     check('hist-q has autocomplete=off', await page.locator('#hist-q').getAttribute('autocomplete') === 'off');
+    check('hist-search-range defaults to all projects', await page.locator('#hist-search-range').inputValue() === 'all');
 
     await page.evaluate(() => { window.__histRef = document.getElementById('hist-q'); });
     await page.locator('#hist-q').click();
 
     const searchCountBefore = historyRequests.filter((q) => q.includes('view=search')).length;
+    const projCountBeforeSearch = historyRequests.filter((q) => q.includes('view=projects')).length;
     for (const py of ['p', 'pe', 'pei', 'peiz', 'peizh', 'peizhi']) {
       await cdp.send('Input.imeSetComposition', { text: py, selectionStart: py.length, selectionEnd: py.length });
       const snap = await page.evaluate(() => ({
@@ -191,6 +208,19 @@ async function closeBrowserSafely() {
     check('hist-q commits Chinese, searches, renders result, and preserves DOM node',
       afterCommit.sameNode && afterCommit.focused && afterCommit.val === '配置' && afterCommit.stateQ === '配置' && afterCommit.firstTitle === 'TK每日发货同步配置核对',
       afterCommit);
+    const projCountAfterSearch = historyRequests.filter((q) => q.includes('view=projects')).length;
+    const lastSearchParams = new URLSearchParams(historyRequests.filter((q) => q.includes('view=search')).at(-1) || '');
+    const vecUi = await page.evaluate(() => ({
+      statusText: document.querySelector('.hist-search-meta-pill')?.textContent?.trim() || '',
+      projPill: document.querySelector('.hist-search-proj-pill')?.textContent?.trim() || '',
+      matchPill: document.querySelector('.hist-match-pill')?.textContent?.trim() || '',
+      snippet: document.querySelector('.hist-search-snippet')?.textContent?.trim() || '',
+    }));
+    check('searchOnly skips redundant view=projects reload and defaults to cross-project vector UI',
+      projCountAfterSearch === projCountBeforeSearch && !lastSearchParams.has('project') &&
+      vecUi.statusText.includes('向量语义') && vecUi.projPill === 'TK每日发货同步' &&
+      vecUi.matchPill.includes('62%') && vecUi.snippet.includes('命中摘要'),
+      { projCountBeforeSearch, projCountAfterSearch, lastSearchParams: lastSearchParams.toString(), vecUi });
 
     // Mid-flight async render race: slow search for "同步" arrives WHILE user is composing next Chinese word "核对"
     await page.locator('#hist-q').fill('');
@@ -228,6 +258,18 @@ async function closeBrowserSafely() {
       historyRequests.some((q) => new URLSearchParams(q).get('q') === '同步配置') && elapsed < 250,
       { elapsed, queries: historyRequests.filter((q) => q.includes('view=search')) });
     await page.screenshot({ path: path.join(out, '01-history-chinese-ime.png'), fullPage: true });
+    // Verify switching range to single folder adds project param cleanly without reloading projects
+    const projCountBeforeRange = historyRequests.filter((q) => q.includes('view=projects')).length;
+    await page.selectOption('#hist-search-range', 'folder');
+    await page.waitForFunction(() => EvolvMemV2.state.histSearchRange === 'folder');
+    const deadline2 = Date.now() + 2000;
+    while (Date.now() < deadline2 && !historyRequests.some((q) => { const p = new URLSearchParams(q); return p.get('view') === 'search' && p.get('project') === 'tk-daily'; })) {
+      await page.waitForTimeout(20);
+    }
+    check('switching range to folder filters by project without redundant projects reload',
+      historyRequests.some((q) => { const p = new URLSearchParams(q); return p.get('view') === 'search' && p.get('project') === 'tk-daily'; }) &&
+      historyRequests.filter((q) => q.includes('view=projects')).length === projCountBeforeRange);
+    await page.selectOption('#hist-search-range', 'all');
 
     // 2. History side project filter (#hist-side-proj-q) & picker (#hist-proj-search)
     await page.locator('#hist-side-proj-q').click();

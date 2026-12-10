@@ -371,10 +371,12 @@ class UnifiedMcpHost(_UnifiedMcpSupportMixin):
             except (manual_experience_mcp.ManualMcpError, manual_experiences.ManualExperienceError) as exc:
                 raise LanError(getattr(exc, "code", str(exc))) from exc
         if name in ("history_projects", "history_search", "history_block"):
+            from evolvmem.history_pg.query_embedder import get_history_query_embedder
             with PgHistoryCandidateReader(
                 self.pg_config,
                 dbname=self.pg_config.resolve_user_history_db(user_id),
                 user_id=user_id,
+                embedder=get_history_query_embedder() if name == "history_search" else None,
             ) as reader:
                 if name == "history_projects":
                     return {"projects": reader.projects()}

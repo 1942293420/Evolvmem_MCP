@@ -41,11 +41,16 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
         self._dates = HistoryDateRange(date_from, date_to)
         super().__init__(*args, **kwargs)
 
-    def _blocks(self, *, include_workspace_trash: bool = False, include_all_trash: bool = False, include_memberships: bool = False, apply_dates: bool = True, focus_block: str | None = None) -> list[dict[str, Any]]:
+    def _blocks(self, *, include_workspace_trash: bool = False, include_all_trash: bool = False, include_memberships: bool = False, apply_dates: bool = True, focus_block: str | None = None, only_block_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        if only_block_ids is not None and not only_block_ids:
+            return []
         visibility = 'TRUE' if include_all_trash else _LEGACY_VISIBLE_BLOCK_SQL if include_workspace_trash else _VISIBLE_BLOCK_SQL
         with self._cfg.connect(self._dbname, role_kind='reader') as conn:
             focus_filter = ''
             params = [BLOCK_INDEX_PREFIX, FOLDER_INDEX_PREFIX]
+            if only_block_ids is not None:
+                focus_filter += ' AND b.block_id = ANY(%s)'
+                params.append(list(only_block_ids))
             if focus_block is not None:
                 focus = conn.execute(
                     'SELECT b.native_session_id,m.value FROM em_history.blocks b '
@@ -247,11 +252,27 @@ class WorkspaceHistoryReader(PgHistoryCandidateReader):
         return result
 
     def hybrid_search(self, query: str, *, query_vec=None, project=None, limit=20, scope=''):
+        if scope not in ('', 'projects', 'unassigned'):
+            raise ValueError('invalid_workspace_search_scope')
+        if not project and scope == '' and not self._dates.enabled:
+            hits = super().hybrid_search(query, query_vec=query_vec, limit=max(limit * 2, 40), block_ids=None)
+            if not hits:
+                return []
+            by_id = {b['block_id']: b for b in self._blocks(apply_dates=False, only_block_ids=[h['block_id'] for h in hits])}
+            enriched = []
+            for hit in hits:
+                block = by_id.get(hit['block_id'])
+                if block is None:
+                    continue
+                hit.update({field: block[field] for field in (*_THREAD_FIELDS, 'session_ids', 'projects', 'workspace_path', 'workspace_reason',
+                    'observed_first_at', 'observed_last_at', 'turn_count', 'message_count', 'time_basis')})
+                enriched.append(hit)
+                if len(enriched) >= limit:
+                    break
+            return enriched
         blocks = self._blocks()
         if scope == 'unassigned':
             blocks = [b for b in blocks if not b['projects']]
-        elif scope not in ('', 'projects'):
-            raise ValueError('invalid_workspace_search_scope')
         if project:
             blocks = [b for b in blocks if b['projects'] == [project]]
         by_id = {b['block_id']: b for b in blocks}

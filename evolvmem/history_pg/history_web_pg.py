@@ -10,6 +10,7 @@ from typing import Any
 
 from evolvmem.history_pg.candidate_reader import PgHistoryCandidateReader
 from evolvmem.history_pg.config import PgHistoryConfig, load_pg_history_config
+from evolvmem.history_pg.query_embedder import get_history_query_embedder
 
 _PROJ_RE = re.compile(r"^/api/history-candidate/project/([^/]+)/?$")
 _PROJ_MEM_RE = re.compile(r"^/api/history-candidate/project/([^/]+)/memories/?$")
@@ -49,7 +50,7 @@ def _authorize_personal_get(hdr_lc: dict[str, Any], environ: dict[str, Any] | No
     return None
 
 
-def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig | None, *, grouping: str = '', date_from: str = '', date_to: str = '', include_children: bool = False) -> PgHistoryCandidateReader:
+def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig | None, *, grouping: str = '', date_from: str = '', date_to: str = '', include_children: bool = False, embedder: Any = None) -> PgHistoryCandidateReader:
     env = os.environ if environ is None else environ
     cfg = pg_config if pg_config is not None else load_pg_history_config()
     dbname = str(env.get("EVOLVMEM_HISTORY_PG_DB") or "").strip() or None
@@ -76,7 +77,7 @@ def _reader_from_env(environ: dict[str, Any] | None, pg_config: PgHistoryConfig 
         from evolvmem.history_pg.project_views import UnifiedProjectHistoryReader
         reader_class = UnifiedProjectHistoryReader
         extra = {'date_from': date_from, 'date_to': date_to, 'include_children': bool(include_children)}
-    return reader_class(cfg, dbname=dbname, user_id=user_id, attachments_dir=att_dir, **extra)
+    return reader_class(cfg, dbname=dbname, user_id=user_id, embedder=embedder, attachments_dir=att_dir, **extra)
 
 
 def dispatch_pg_history_api(
@@ -122,7 +123,8 @@ def dispatch_pg_history_api(
         if any(dates.values()) and grouping not in ('workspace', 'project'):
             return 400, {'ok': False, 'error': 'invalid_history_date_grouping'}
         include_children = str(params.get('include_children') or '').strip().lower() in ('1', 'true')
-        with _reader_from_env(environ, pg_config, grouping=grouping, include_children=include_children, **dates) as reader:
+        search_embedder = get_history_query_embedder() if (upper == "GET" and clean == "/api/history-candidate/search") else None
+        with _reader_from_env(environ, pg_config, grouping=grouping, include_children=include_children, embedder=search_embedder, **dates) as reader:
             if upper == "POST":
                 if clean == "/api/history-candidate/management/attribution":
                     return 200, reader.mutate_attribution(str(params.get("action") or ""), params)
@@ -151,7 +153,13 @@ def dispatch_pg_history_api(
                 limit = int(params.get("limit") or 20)
                 extra = {'scope': str(params.get('scope') or '')} if grouping in ('workspace', 'project') else {}
                 items = reader.hybrid_search(q, project=proj, limit=limit, **extra)
-                return 200, {"ok": True, "items": items, "total": len(items), "query": q}
+                return 200, {
+                    "ok": True,
+                    "items": items,
+                    "total": len(items),
+                    "query": q,
+                    "search_meta": reader.last_search_meta,
+                }
             if m := _PROJ_MEM_RE.match(clean):
                 from urllib.parse import unquote
                 res = reader.project_memories(

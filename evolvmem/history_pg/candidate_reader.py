@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import time
 from typing import Any
 from urllib.parse import unquote
 import uuid
@@ -45,6 +46,36 @@ def _escape_like(q: str) -> str:
     return q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_SMALL_BLOCK_FILTER_LIMIT = 100
+_BLOCK_VEC_MIN_SIM = 0.33
+_MSG_VEC_MIN_SIM = 0.36
+_VEC_RELATIVE_MARGIN = 0.14
+
+
+def _extract_snippet(text: str, terms: list[str], *, max_len: int = 200) -> str:
+    raw = " ".join(str(text or "").split()).strip()
+    if not raw or len(raw) <= max_len:
+        return raw[:max_len]
+    low = raw.lower()
+    pos = -1
+    for term in terms:
+        if not term:
+            continue
+        idx = low.find(term.lower())
+        if idx >= 0 and (pos < 0 or idx < pos):
+            pos = idx
+    if pos < 0:
+        return raw[:max_len]
+    half = max(32, (max_len - 20) // 2)
+    start = max(0, pos - half)
+    end = min(len(raw), start + max_len)
+    if end - start < max_len:
+        start = max(0, end - max_len)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(raw) else ""
+    return f"{prefix}{raw[start:end]}{suffix}"
+
+
 class PgHistoryCandidateReader:
     """Drop-in PostgreSQL replacement for SQLite HistoryCandidateReader & ManagedReader."""
 
@@ -60,6 +91,7 @@ class PgHistoryCandidateReader:
         self._cfg = pg_config if pg_config is not None else load_pg_history_config()
         self._dbname = dbname or self._cfg.resolve_user_history_db(user_id)
         self._embedder = embedder
+        self._last_search_meta: dict[str, Any] = {}
         env_att = os.environ.get("EVOLVMEM_HISTORY_ATTACHMENTS_DIR", "").strip()
         raw_att = attachments_dir or (Path(env_att) if env_att else (self._cfg.cas_root / "attachments"))
         self._attachments_dir = Path(raw_att).expanduser()
@@ -400,6 +432,10 @@ class PgHistoryCandidateReader:
         payload = row[0] if isinstance(row[0], dict) else json.loads(str(row[0]))
         return {"ok": True, **payload} if "ok" not in payload else payload
 
+    @property
+    def last_search_meta(self) -> dict[str, Any]:
+        return dict(self._last_search_meta)
+
     def hybrid_search(
         self,
         query: str,
@@ -410,43 +446,78 @@ class PgHistoryCandidateReader:
         block_ids: list[str] | None = None,
         order: str = "relevance", since: datetime | None = None, until: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """Hybrid search fusing PG tsvector + pg_trgm + pgvector cosine via RRF."""
+        """Hybrid search fusing fast indexed lexical + PG HNSW pgvector cosine via RRF."""
+        t0 = time.perf_counter()
         q = (query or "").strip()
         if block_ids is not None and not block_ids:
+            self._last_search_meta = {"mode": "empty", "vector_used": False, "elapsed_ms": 0.0}
             return []
-        if query_vec is None and q and self._embedder is not None:
-            query_vec = self._embedder.encode_query(q)
+        embed_ms = 0.0
+        if query_vec is None and q and self._embedder is not None and order != "latest":
+            t_emb = time.perf_counter()
+            try:
+                query_vec = self._embedder.encode_query(q)
+            except Exception:
+                query_vec = None
+            embed_ms = round((time.perf_counter() - t_emb) * 1000.0, 1)
         if not q and not query_vec and order != "latest":
+            self._last_search_meta = {"mode": "empty", "vector_used": False, "elapsed_ms": 0.0}
             return []
         top_n = max(1, min(100, int(limit)))
         scores: dict[str, dict[str, Any]] = {}
+        terms = [t for t in q.split() if t][:4] if q else []
+        allowed_ids = set(block_ids) if block_ids is not None else None
+        use_sql_block_filter = block_ids is not None and len(block_ids) <= _SMALL_BLOCK_FILTER_LIMIT
+        lex_hit_count = 0
+        vec_hit_count = 0
 
-        def _acc(bid: str, title: str, snippet: str, projects_json: str, rank_idx: int, weight: float = 1.0) -> None:
+        def _acc(
+            bid: str,
+            title: str,
+            snippet: str,
+            projects_json: str,
+            rank_idx: int,
+            *,
+            weight: float = 1.0,
+            mode: str = "lexical",
+            vsim: float | None = None,
+        ) -> None:
             entry = scores.setdefault(bid, {
                 "block_id": bid, "title": title, "snippet": snippet,
                 "projects": json.loads(projects_json or "[]"), "score": 0.0,
+                "_modes": set(), "vector_score": None,
             })
             entry["score"] += weight / (60.0 + rank_idx)
+            entry["_modes"].add(mode)
+            if vsim is not None:
+                prev = entry["vector_score"]
+                if prev is None or vsim > prev:
+                    entry["vector_score"] = round(float(vsim), 3)
             if snippet and not entry["snippet"]:
                 entry["snippet"] = snippet
 
         with self._cfg.connect(self._dbname, role_kind="reader") as conn:
-            block_sql = "AND b.block_id = ANY(%s) " if block_ids is not None else ""
-            block_params = (block_ids,) if block_ids is not None else ()
+            full_block_sql = "AND b.block_id = ANY(%s) " if block_ids is not None else ""
+            full_block_params: tuple[Any, ...] = (block_ids,) if block_ids is not None else ()
+            scoped_block_sql = "AND b.block_id = ANY(%s) " if use_sql_block_filter else ""
+            scoped_block_params: tuple[Any, ...] = (block_ids,) if use_sql_block_filter else ()
             proj_sql = (
                 "AND EXISTS (SELECT 1 FROM em_history.block_projects bp WHERE bp.block_id = b.block_id AND bp.project = %s "
                 f"AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind = 'project' AND {_TRASH_PROJ_SQL} = bp.project) "
                 "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tpb WHERE tpb.kind = 'project_block' AND tpb.project = bp.project AND tpb.key = b.block_id)) "
                 if project else ""
             )
+            proj_params: tuple[Any, ...] = (project,) if project else ()
             # Legacy imports may have unknown or invalid timestamps. They sort last
             # and cannot qualify for a bounded interval. PostgreSQL 17 validates the cast.
             activity = ("CASE WHEN pg_input_is_valid(b.observed_last_at, 'timestamptz') "
                         "THEN b.observed_last_at::timestamptz END")
+            date_sql = ""
+            date_params: tuple[Any, ...] = ()
             for operator, bound in ((">=", since), ("<", until)):
                 if bound is not None:
-                    block_sql += f"AND ({activity}) {operator} %s "
-                    block_params += (bound,)
+                    date_sql += f"AND ({activity}) {operator} %s "
+                    date_params += (bound,)
             if order == "latest":
                 # Pick the most recent matching message for the excerpt; rank all
                 # qualifying blocks by activity before applying the result limit.
@@ -458,73 +529,182 @@ class PgHistoryCandidateReader:
                     "ORDER BY m.ordinal DESC LIMIT 1) sample ON true "
                     f"WHERE {_VISIBLE_BLOCK_SQL} AND (%s='' OR sample.content IS NOT NULL OR "
                     "b.title ILIKE %s OR b.search_tsv @@ plainto_tsquery('simple',%s)) "
-                    + proj_sql + block_sql + f"ORDER BY ({activity}) DESC NULLS LAST, b.block_id LIMIT %s",
-                    (q, f"%{_escape_like(q)}%", q) * 2 + ((project,) if project else ()) + block_params + (top_n,),
+                    + proj_sql + full_block_sql + date_sql + f"ORDER BY ({activity}) DESC NULLS LAST, b.block_id LIMIT %s",
+                    (q, f"%{_escape_like(q)}%", q) * 2 + proj_params + full_block_params + date_params + (top_n,),
                 ).fetchall()
+                self._last_search_meta = {
+                    "mode": "latest", "vector_used": False,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
                 return [{"block_id": bid, "title": title, "projects": json.loads(projects or "[]"),
                          "last_at": stamp, "snippet": (snippet or title or "")[:200]}
                         for bid, title, projects, stamp, snippet in rows]
+
             if q:
                 like_pat = f"%{_escape_like(q)}%"
-                lex_params: tuple[Any, ...] = (q, q, like_pat, like_pat, q, q, like_pat, like_pat, q, q, q, q)
-                if project:
-                    lex_params += (project,)
-                lex_params += block_params
-                lex_params += (top_n * 3,)
-                lex_rows = conn.execute(
-                    "SELECT sub.block_id, sub.title, sub.snip, sub.projects, sub.lex_score FROM ("
-                    "SELECT DISTINCT ON (b.block_id) b.block_id, b.title, COALESCE(m.content, b.title) AS snip, b.projects, "
-                    "GREATEST(similarity(b.title, %s), COALESCE(similarity(m.content, %s), 0)) "
-                    "+ CASE WHEN b.title ILIKE %s ESCAPE '\\' OR COALESCE(m.content, '') ILIKE %s ESCAPE '\\' THEN 1.0 ELSE 0.0 END "
-                    "+ ts_rank(b.search_tsv, plainto_tsquery('simple', %s)) "
-                    "+ COALESCE(ts_rank(m.search_tsv, plainto_tsquery('simple', %s)), 0) AS lex_score "
+                # 1. Fast block-title lexical search (~2ms on em_history.blocks)
+                if len(terms) > 1:
+                    title_and = " AND ".join("b.title ILIKE %s ESCAPE '\\'" for _ in terms)
+                    title_cond = f"({title_and} OR b.search_tsv @@ plainto_tsquery('simple', %s))"
+                    title_cond_params: tuple[Any, ...] = tuple(f"%{_escape_like(t)}%" for t in terms) + (q,)
+                else:
+                    title_cond = "(b.title ILIKE %s ESCAPE '\\' OR b.title %% %s OR b.search_tsv @@ plainto_tsquery('simple', %s))"
+                    title_cond_params = (like_pat, q, q)
+                title_limit = max(top_n * 3, 60)
+                title_rows = conn.execute(
+                    "SELECT b.block_id, b.title, b.projects, "
+                    "CASE WHEN b.title ILIKE %s ESCAPE '\\' THEN 2.0 ELSE 0.0 END "
+                    "+ similarity(b.title, %s) + ts_rank(b.search_tsv, plainto_tsquery('simple', %s)) AS tscore "
                     "FROM em_history.blocks b "
-                    "LEFT JOIN em_history.messages m ON m.block_id = b.block_id "
-                    f"WHERE {_VISIBLE_BLOCK_SQL} "
-                    "AND (b.title ILIKE %s ESCAPE '\\' OR m.content ILIKE %s ESCAPE '\\' "
-                    "OR b.title %% %s OR m.content %% %s "
-                    "OR b.search_tsv @@ plainto_tsquery('simple', %s) "
-                    "OR m.search_tsv @@ plainto_tsquery('simple', %s)) "
-                    + proj_sql
-                    + block_sql
-                    + "ORDER BY b.block_id, lex_score DESC"
-                    ") sub ORDER BY sub.lex_score DESC LIMIT %s",
-                    lex_params,
+                    f"WHERE {_VISIBLE_BLOCK_SQL} AND {title_cond} "
+                    + proj_sql + scoped_block_sql + date_sql
+                    + "ORDER BY tscore DESC, b.observed_last_at DESC NULLS LAST LIMIT %s",
+                    (like_pat, q, q) + title_cond_params + proj_params + scoped_block_params + date_params + (title_limit,),
                 ).fetchall()
-                for r_idx, (bid, title, snip, pjson, _) in enumerate(lex_rows, start=1):
-                    _acc(str(bid), str(title or ""), str(snip or "")[:200], str(pjson or "[]"), r_idx, weight=1.2)
+                r_idx = 0
+                for bid, title, pjson, _ in title_rows:
+                    bid_s = str(bid)
+                    if allowed_ids is not None and bid_s not in allowed_ids:
+                        continue
+                    r_idx += 1
+                    lex_hit_count += 1
+                    _acc(bid_s, str(title or ""), str(title or "")[:200], str(pjson or "[]"), r_idx, weight=1.35, mode="lexical")
+
+                # 2. Fast GIN-indexed message content lexical search (no full-table similarity() scan!)
+                if len(terms) > 1:
+                    msg_cond = " AND ".join("m.content ILIKE %s ESCAPE '\\'" for _ in terms)
+                    msg_cond_params: tuple[Any, ...] = tuple(f"%{_escape_like(t)}%" for t in terms)
+                else:
+                    msg_cond = "m.content ILIKE %s ESCAPE '\\'"
+                    msg_cond_params = (like_pat,)
+                msg_block_sql = "AND m.block_id = ANY(%s) " if use_sql_block_filter else ""
+                msg_limit = max(top_n * 3, 60)
+                msg_rows = conn.execute(
+                    "WITH hit_blocks AS ("
+                    "  SELECT DISTINCT ON (m.block_id) m.block_id, m.content "
+                    "  FROM em_history.messages m "
+                    f"  WHERE {msg_cond} {msg_block_sql}"
+                    "  ORDER BY m.block_id, m.ordinal DESC"
+                    ") "
+                    "SELECT b.block_id, b.title, h.content, b.projects "
+                    "FROM hit_blocks h JOIN em_history.blocks b ON b.block_id = h.block_id "
+                    f"WHERE {_VISIBLE_BLOCK_SQL} "
+                    + proj_sql + date_sql
+                    + f"ORDER BY ({activity}) DESC NULLS LAST, b.block_id LIMIT %s",
+                    msg_cond_params + scoped_block_params + proj_params + date_params + (msg_limit,),
+                ).fetchall()
+                r_idx = 0
+                for bid, title, content, pjson in msg_rows:
+                    bid_s = str(bid)
+                    if allowed_ids is not None and bid_s not in allowed_ids:
+                        continue
+                    r_idx += 1
+                    lex_hit_count += 1
+                    snip = _extract_snippet(str(content or ""), terms or [q], max_len=200)
+                    _acc(bid_s, str(title or ""), snip, str(pjson or "[]"), r_idx, weight=1.15, mode="lexical")
 
             if query_vec:
                 vlit = _vec_literal(query_vec)
-                vec_params: tuple[Any, ...] = (vlit,) + ((project,) if project else ()) + block_params + (vlit, top_n * 3)
+                has_filters = bool(project or use_sql_block_filter or date_sql)
+                # 3. Block-level HNSW vector search (~3-5ms via idx_em_hist_blocks_hnsw)
+                bvec_limit = max(top_n * 4, 80) if (allowed_ids is not None and not use_sql_block_filter) else max(top_n * 3, 60)
+                vec_params: tuple[Any, ...] = (vlit,) + proj_params + scoped_block_params + date_params + (vlit, bvec_limit)
                 vec_rows = conn.execute(
                     "SELECT b.block_id, b.title, b.projects, 1.0 - (b.embedding <=> %s::vector) AS vsim "
                     "FROM em_history.blocks b "
                     f"WHERE b.embedding IS NOT NULL AND {_VISIBLE_BLOCK_SQL} "
-                    + proj_sql
-                    + block_sql
+                    + proj_sql + scoped_block_sql + date_sql
                     + "ORDER BY b.embedding <=> %s::vector LIMIT %s",
                     vec_params,
                 ).fetchall()
-                for r_idx, (bid, title, pjson, _) in enumerate(vec_rows, start=1):
-                    _acc(str(bid), str(title or ""), "", str(pjson or "[]"), r_idx, weight=1.0)
-                mvec_params: tuple[Any, ...] = (vlit,) + ((project,) if project else ()) + block_params + (vlit, top_n * 3)
-                mvec_rows = conn.execute(
-                    "SELECT sub.block_id, sub.title, sub.content, sub.projects, sub.vsim FROM ("
-                    "SELECT DISTINCT ON (b.block_id) b.block_id, b.title, m.content, b.projects, 1.0 - (m.embedding <=> %s::vector) AS vsim "
-                    "FROM em_history.messages m JOIN em_history.blocks b ON b.block_id = m.block_id "
-                    f"WHERE m.embedding IS NOT NULL AND {_VISIBLE_BLOCK_SQL} "
-                    + proj_sql
-                    + block_sql
-                    + "ORDER BY b.block_id, m.embedding <=> %s::vector"
-                    ") sub ORDER BY sub.vsim DESC LIMIT %s",
-                    mvec_params,
-                ).fetchall()
-                for r_idx, (bid, title, content, pjson, _) in enumerate(mvec_rows, start=1):
-                    _acc(str(bid), str(title or ""), str(content or "")[:200], str(pjson or "[]"), r_idx, weight=0.9)
+                filtered_bvec: list[tuple[str, str, str, float]] = []
+                for bid, title, pjson, vsim in vec_rows:
+                    bid_s = str(bid)
+                    if allowed_ids is not None and bid_s not in allowed_ids:
+                        continue
+                    filtered_bvec.append((bid_s, str(title or ""), str(pjson or "[]"), float(vsim or 0.0)))
+                top_bsim = filtered_bvec[0][3] if filtered_bvec else 0.0
+                b_floor = max(_BLOCK_VEC_MIN_SIM, top_bsim - _VEC_RELATIVE_MARGIN) if q else 0.0
+                r_idx = 0
+                for bid_s, title, pjson, sim in filtered_bvec:
+                    if sim < b_floor and bid_s not in scores:
+                        continue
+                    if sim <= 0.0 and not q:
+                        continue
+                    r_idx += 1
+                    vec_hit_count += 1
+                    w = 1.45 if sim >= 0.45 else 1.2
+                    _acc(bid_s, title, "", pjson, r_idx, weight=w, mode="vector", vsim=sim)
 
-        ranked = sorted(scores.values(), key=lambda x: (-x["score"], x["block_id"]))
-        return ranked[:top_n]
+                # 4. Message-level HNSW vector search (~4ms via inner ORDER BY HNSW CTE!)
+                if not has_filters:
+                    mvec_inner_limit = max(top_n * 8, 160)
+                    mvec_rows = conn.execute(
+                        "WITH top_m AS ("
+                        "  SELECT m.block_id, m.content, 1.0 - (m.embedding <=> %s::vector) AS vsim "
+                        "  FROM em_history.messages m "
+                        "  WHERE m.embedding IS NOT NULL "
+                        "  ORDER BY m.embedding <=> %s::vector "
+                        "  LIMIT %s"
+                        ") "
+                        "SELECT t.block_id, b.title, t.content, b.projects, t.vsim "
+                        "FROM top_m t JOIN em_history.blocks b ON b.block_id = t.block_id "
+                        f"WHERE {_VISIBLE_BLOCK_SQL} "
+                        "ORDER BY t.vsim DESC",
+                        (vlit, vlit, mvec_inner_limit),
+                    ).fetchall()
+                else:
+                    mvec_limit = max(top_n * 3, 60)
+                    mvec_params: tuple[Any, ...] = (vlit,) + proj_params + scoped_block_params + date_params + (vlit, mvec_limit)
+                    mvec_rows = conn.execute(
+                        "SELECT sub.block_id, sub.title, sub.content, sub.projects, sub.vsim FROM ("
+                        "SELECT DISTINCT ON (b.block_id) b.block_id, b.title, m.content, b.projects, 1.0 - (m.embedding <=> %s::vector) AS vsim "
+                        "FROM em_history.messages m JOIN em_history.blocks b ON b.block_id = m.block_id "
+                        f"WHERE m.embedding IS NOT NULL AND {_VISIBLE_BLOCK_SQL} "
+                        + proj_sql + scoped_block_sql + date_sql
+                        + "ORDER BY b.block_id, m.embedding <=> %s::vector"
+                        ") sub ORDER BY sub.vsim DESC LIMIT %s",
+                        mvec_params,
+                    ).fetchall()
+                seen_mvec_blocks: set[str] = set()
+                filtered_mvec: list[tuple[str, str, str, str, float]] = []
+                for bid, title, content, pjson, vsim in mvec_rows:
+                    bid_s = str(bid)
+                    if bid_s in seen_mvec_blocks:
+                        continue
+                    if allowed_ids is not None and bid_s not in allowed_ids:
+                        continue
+                    seen_mvec_blocks.add(bid_s)
+                    filtered_mvec.append((bid_s, str(title or ""), str(content or ""), str(pjson or "[]"), float(vsim or 0.0)))
+                top_msim = filtered_mvec[0][4] if filtered_mvec else 0.0
+                m_floor = max(_MSG_VEC_MIN_SIM, top_msim - _VEC_RELATIVE_MARGIN) if q else 0.0
+                r_idx = 0
+                for bid_s, title, content, pjson, sim in filtered_mvec:
+                    if sim < m_floor and bid_s not in scores:
+                        continue
+                    if sim <= 0.0 and not q:
+                        continue
+                    r_idx += 1
+                    vec_hit_count += 1
+                    snip = _extract_snippet(content, terms or [q], max_len=200)
+                    _acc(bid_s, title, snip, pjson, r_idx, weight=1.1, mode="vector", vsim=sim)
+
+        ranked = sorted(scores.values(), key=lambda x: (-x["score"], x["block_id"]))[:top_n]
+        for entry in ranked:
+            modes = sorted(entry.pop("_modes", set()))
+            entry["match_modes"] = modes
+            if entry.get("vector_score") is None:
+                entry.pop("vector_score", None)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        self._last_search_meta = {
+            "mode": "hybrid" if (q and query_vec) else ("vector" if query_vec else "lexical_only"),
+            "vector_used": bool(query_vec),
+            "embed_ms": embed_ms,
+            "elapsed_ms": elapsed_ms,
+            "lexical_hits": lex_hit_count,
+            "vector_hits": vec_hit_count,
+        }
+        return ranked
 
     def manage(
         self,

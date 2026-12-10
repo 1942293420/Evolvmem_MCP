@@ -20,6 +20,7 @@
 
   function viewKey() { return E.state.libraryCtx + ":" + (E.state.libraryEpoch || 0); }
   let experienceEpoch = 0, experienceTimer = null, historyEpoch = 0, evolutionEpoch = 0;
+  let lastHistoryProjectsKey = "";
   let inboxEpoch = 0;
   let recallEpoch = 0, recallTimer = null;
   const reviewSubmissions = new Map();
@@ -40,6 +41,7 @@
     E.state.overviewHoveredStarId = null; E.state.overviewNotes = []; E.state.overviewReputation = []; E.state.overviewCircuits = [];
     E.state.histAttributionRules = null; E.state.attrSelectedKeys = []; E.state.attrPendingDrop = null;
     E.state.attrScanData = null; E.state.histMemoriesData = null; E.state.teamAccess = null;
+    E.state.histSearchMeta = null; E.state.histSearching = false; lastHistoryProjectsKey = "";
     if (typeof E.clearLiveData === "function") { E.clearLiveData(); return; }
     Object.keys(E.state).forEach(function (key) { if (Array.isArray(E.state[key]) && key !== "availableLibraries") E.state[key] = []; });
     ["liveMetrics", "liveEvolution", "livePipeline", "liveHistory", "liveControl"].forEach(function (key) { E.state[key] = null; });
@@ -596,7 +598,7 @@
       } finally {blk._turnsLoading=false;}
     },
 
-    async loadHistory() {
+    async loadHistory(opts) {
       const requestScope=requestContext();
       if (E.state.apiMode !== "live") return;
       const s = E.state;
@@ -606,43 +608,49 @@
       const valid=()=>currentRequest(requestScope) && epoch===historyEpoch && signature===historySignature();
       const view = viewKey();
       const oid = s.libraryCtx === s.ownerId ? "" : s.libraryCtx;
-      const res = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "projects", grouping: grp, include_children: incCh, owner_id: oid }), undefined, valid);
-      if (!valid() || view !== viewKey() || res.status !== 200 || !res.data.ok) return;
-      s.liveHistory = res.data;
-      const seen = {};
-      const projs = (res.data.projects || []).map(function (p) {
-        const key = p.project;
-        seen[grp + ":" + key] = true;
-        return {
-          key: key, title: p.display_name || key, sessions: p.block_count || 0,
-          blocks: p.total_block_count ?? p.block_count ?? 0, matchedBlocks:p.block_count || 0, deleted: p.status === "deleted", kind: grp, workspacePath: p.workspace_path || "",
-          memoryCount: p.memory_count || 0,
-          boundWorkspaces: Array.isArray(p.bound_workspaces) ? p.bound_workspaces : [],
-          aliases: Array.isArray(p.aliases) ? p.aliases : [],
-          childProjects: Array.isArray(p.child_projects) ? p.child_projects : [],
-          parentProject: p.parent_project || "",
-          originFolders: Array.isArray(p.origin_folders) ? p.origin_folders : [],
-          lastAt: (p.last_at || "").slice(0, 16)
-        };
-      });
-      if (E.canWrite()) {
-        const tRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "trash", owner_id: oid }), undefined, valid);
-        if (!valid() || view !== viewKey() || tRes.status !== 200 || !tRes.data.ok) return;
-        if (tRes.status === 200 && tRes.data.ok) {
-          (tRes.data.items || []).forEach(function (it) {
-            if (it.kind === "project" || it.kind === "workspace") {
-              const k = it.project || it.key;
-              const hit = projs.find(function (p) { return p.key === k && p.kind === it.kind; });
-              if (hit) hit.deleted = true;
-              else if (k && !seen[it.kind + ":" + k]) {
-                seen[it.kind + ":" + k] = true;
-                projs.push({ key: k, title: it.title || k, sessions: it.block_count || 0, blocks: it.total_block_count ?? it.block_count ?? 0, matchedBlocks:it.block_count || 0, deleted: true, kind: it.kind, workspacePath: it.workspace_path || "", memoryCount: 0, boundWorkspaces: [], aliases: [], childProjects: [], originFolders: [], lastAt: (it.deleted_at || "").slice(0, 16) });
+      const projListKey = JSON.stringify([view, grp, incCh, s.histDateFrom || "", s.histDateTo || ""]);
+      const skipProjectsReload = !!(opts && opts.searchOnly && Array.isArray(s.historyProjects) && s.historyProjects.length > 0 && lastHistoryProjectsKey === projListKey);
+      let projs = s.historyProjects || [];
+      if (!skipProjectsReload) {
+        const res = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "projects", grouping: grp, include_children: incCh, owner_id: oid }), undefined, valid);
+        if (!valid() || view !== viewKey() || res.status !== 200 || !res.data.ok) return;
+        s.liveHistory = res.data;
+        const seen = {};
+        projs = (res.data.projects || []).map(function (p) {
+          const key = p.project;
+          seen[grp + ":" + key] = true;
+          return {
+            key: key, title: p.display_name || key, sessions: p.block_count || 0,
+            blocks: p.total_block_count ?? p.block_count ?? 0, matchedBlocks:p.block_count || 0, deleted: p.status === "deleted", kind: grp, workspacePath: p.workspace_path || "",
+            memoryCount: p.memory_count || 0,
+            boundWorkspaces: Array.isArray(p.bound_workspaces) ? p.bound_workspaces : [],
+            aliases: Array.isArray(p.aliases) ? p.aliases : [],
+            childProjects: Array.isArray(p.child_projects) ? p.child_projects : [],
+            parentProject: p.parent_project || "",
+            originFolders: Array.isArray(p.origin_folders) ? p.origin_folders : [],
+            lastAt: (p.last_at || "").slice(0, 16)
+          };
+        });
+        if (E.canWrite()) {
+          const tRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "trash", owner_id: oid }), undefined, valid);
+          if (!valid() || view !== viewKey() || tRes.status !== 200 || !tRes.data.ok) return;
+          if (tRes.status === 200 && tRes.data.ok) {
+            (tRes.data.items || []).forEach(function (it) {
+              if (it.kind === "project" || it.kind === "workspace") {
+                const k = it.project || it.key;
+                const hit = projs.find(function (p) { return p.key === k && p.kind === it.kind; });
+                if (hit) hit.deleted = true;
+                else if (k && !seen[it.kind + ":" + k]) {
+                  seen[it.kind + ":" + k] = true;
+                  projs.push({ key: k, title: it.title || k, sessions: it.block_count || 0, blocks: it.total_block_count ?? it.block_count ?? 0, matchedBlocks:it.block_count || 0, deleted: true, kind: it.kind, workspacePath: it.workspace_path || "", memoryCount: 0, boundWorkspaces: [], aliases: [], childProjects: [], originFolders: [], lastAt: (it.deleted_at || "").slice(0, 16) });
+                }
               }
-            }
-          });
+            });
+          }
         }
+        s.historyProjects = projs;
+        lastHistoryProjectsKey = projListKey;
       }
-      s.historyProjects = projs;
       const active=projs.filter(p=>!p.deleted);
       if(!active.some(p=>p.key===s.selectedProjectKey))s.selectedProjectKey=active[0]?.key || null;
       signature=historySignature();
@@ -659,6 +667,8 @@
       };
       if (s.histScope === "unassigned" && !q) {
         s.histCurrentProjectMeta = null;
+        s.histSearchMeta = null;
+        s.histSearching = false;
         const uRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "unassigned", grouping: grp, include_children: incCh, owner_id: oid }), undefined, valid);
         if (!valid() || view !== viewKey() || uRes.status !== 200 || !uRes.data.ok) return;
         if (uRes.status === 200 && uRes.data.ok) {
@@ -671,20 +681,30 @@
           });
         }
       } else if (q && s.histScope !== "trash") {
-        if(s.histScope === "projects" && s.histSearchRange !== "all" && !s.selectedProjectKey){s.historyBlocks=[];s.selectedBlockId=null;return;}
+        if(s.histScope === "projects" && s.histSearchRange !== "all" && !s.selectedProjectKey){s.historyBlocks=[];s.selectedBlockId=null;s.histSearchMeta=null;s.histSearching=false;return;}
+        s.histSearching = true;
         const sRes = await req("GET", "/history" + qs({ ...historyDateQuery(), view: "search", grouping: grp, include_children: incCh, scope: s.histScope === "unassigned" ? "unassigned" : "", project: s.histScope === "projects" && s.histSearchRange !== "all" ? s.selectedProjectKey : "", q: q, owner_id: oid }), undefined, valid);
+        if (epoch === historyEpoch) s.histSearching = false;
         if (!valid() || view !== viewKey() || sRes.status !== 200 || !sRes.data.ok) return;
         if (sRes.status === 200 && sRes.data.ok) {
+          s.histSearchMeta = sRes.data.search_meta || null;
           s.historyBlocks = (sRes.data.items || []).map(function (it) {
             return {
-              id: it.block_id, project: (it.projects && it.projects[0]) || null, workspacePath: it.workspace_path || "", workspaceReason: it.reason || "",
+              id: it.block_id, project: (it.projects && it.projects[0]) || null,
+              projectDisplayName: it.project_display_name || "",
+              workspacePath: it.workspace_path || "", workspaceReason: it.reason || "",
               title: it.title || it.block_id, sourceRef: "pg:" + it.block_id, ...historyMetadata(it), ...mapOrigin(it),
-              bm25: 0, trgm: 0, vector: 0, rrf: Math.min(1, Number(it.score || 0.5)),
+              matchModes: Array.isArray(it.match_modes) ? it.match_modes : [],
+              vectorScore: typeof it.vector_score === "number" ? it.vector_score : null,
+              searchSnippet: it.snippet || "",
+              bm25: 0, trgm: 0, vector: typeof it.vector_score === "number" ? it.vector_score : 0, rrf: Math.min(1, Number(it.score || 0.5)),
               hasAttachment: false, attachmentBytes: 0, transcript: it.snippet ? ["摘要：" + it.snippet] : []
             };
           });
         }
       } else if (s.histScope !== "trash") {
+        s.histSearchMeta = null;
+        s.histSearching = false;
         const activeProjs = projs.filter(function (p) { return !p.deleted; });
         const curKey = activeProjs.some(function (p) { return p.key === s.selectedProjectKey; })
           ? s.selectedProjectKey : (activeProjs[0] && activeProjs[0].key);
