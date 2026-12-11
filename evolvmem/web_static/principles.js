@@ -32,6 +32,14 @@
       <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，一键跳入历史对话并聚焦到当时召回位置</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对实际使用</strong><small>支持 Agent 显式回报（含不适用与说明）、零 token 归档规则、本人一键校准，以及对主动召回与展开通道独立计量的轻量 AI 语义复核（思考线索默认走零成本规则与显式回报，避免无效复核开销）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
+    <h3>Windows 上的 Codex 如何调用记忆</h3>
+    <div class="diagram-flow" role="img" aria-label="客户端维护命令，Codex 核对信任，PowerShell 启动程序，按事件返回结果">
+      <div class="diagram-node"><strong>维护命令</strong><small>客户端每分钟检查一次，配置相同时跳过写入</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>核对信任</strong><small>命令变更后，逐项核对程序路径和动作，再更新信任记录</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>启动程序</strong><small>PowerShell 用 <code>&amp;</code> 调用带引号的路径，保留空格和特殊字符</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>检查结果</strong><small>分别查看会话启动、提问、工具调用和回复结束时的 Hook 执行结果</small></div>
+    </div>
+    <p class="muted">聊天能正常回复时，自动召回仍可能失败。后台同步和对话中的 Hook 各自运行，需要分开核验。</p>
     <h3>从客户端召回到实际效果</h3>
     <p>Antigravity 在会话启动时仅注入 L0 导航、分类目录与受上限保护的置顶铁律；首轮提问触发 <code>prompt-submit</code>，之后 AI 每次新的思考前（<code>PreInvocation</code>）均自动从最新思考与工具调用提取上下文触发零 token 混合检索（<code>context-trigger</code>），报错时补充 <code>instant-trigger</code> 避坑提醒（支持父目录识别单子项目 <code>.evolvmem.json</code> 锚点），仅对高相关命中注入 L1 极简线索，由 AI 通过 <code>experience_get</code> 按需展开 L2 完整解法或主动调用 <code>experience_recall</code>，并在回复首行显式提示本次召回或补充情况。服务端优先使用当次请求的客户端和模型标识，再补充会话初始化信息；所有「按需展开 (L2)」「提问线索 (L1)」「思考/上下文触发 (L1)」「AI 主动查询」「报错即时避坑」交付均纳入召回实效统计。旧流水可在有历史读取权限时按归档格式识别客户端，页面会标明推断来源。</p>
     <div class="diagram-flow" role="img" aria-label="召回实效的五个阶段">
