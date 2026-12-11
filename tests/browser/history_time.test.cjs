@@ -3,7 +3,7 @@ const assert = require('node:assert/strict'), fs = require('node:fs'), path = re
 const assets = process.env.CONSOLE_V2_ROOT || path.resolve(__dirname, '../../evolvmem/web_static/v2');
 function client(fetch) {
   const context = vm.createContext({ console, setTimeout, clearTimeout, fetch, location: { protocol: 'http:', hash: '' } });
-  for (const [, file] of fs.readFileSync(path.join(assets, 'index.html'), 'utf8').matchAll(/<script src="([^"]+)"/g)) {
+  for (const [, file] of fs.readFileSync(path.join(assets, 'index.html'), 'utf8').matchAll(/<script src="([^"?]+)(?:\?[^"]+)?"/g)) {
     if (!file.endsWith('sso-session.js')) vm.runInContext(fs.readFileSync(path.join(assets, file), 'utf8'), context, { filename: file });
   }
   const E = context.EvolvMemV2; E.state.apiMode = 'live'; E.state.ownerId = E.state.libraryCtx = 'owner'; E.canWrite = () => false;

@@ -238,7 +238,7 @@ def v2_live_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(pg_stage1_harness, 'TEST_PG_CONTAINER', STAGE5_PG_CONTAINER)
     monkeypatch.setattr(pg_stage1_harness, 'TEST_PG_PW_FILE', STAGE5_PW_FILE)
 
-    ctrl_env = pg_stage1_harness.create_isolated_control_db(tmp_path, up_to_version=7)
+    ctrl_env = pg_stage1_harness.create_isolated_control_db(tmp_path, up_to_version=10)
     base_dsn = _pg_dsn()
     exp_schema = f's5v2_{uuid.uuid4().hex[:10]}'
     with psycopg.connect(base_dsn, autocommit=True) as admin:
@@ -378,7 +378,7 @@ def test_web_console_v2_static_api_interceptions_rescue_shadow_and_acl(v2_live_s
     for static_path in ('/', '/v2'):
         st, hdrs, raw = _http_req(port, 'GET', static_path, cookie='tok-owner-v2')
         html = raw.decode('utf-8')
-        assert st == 200 and '<base href="/v2/">' in html and '<script src="./js/review-gates.js">' in html
+        assert st == 200 and '<base href="/v2/">' in html and '<script src="./js/review-gates.js?v=' in html
         assert hdrs.get('cache-control') == 'no-store' and hdrs.get('x-content-type-options') == 'nosniff'
 
     st_v1, _, raw_v1 = _http_req(port, 'GET', '/v1', cookie='tok-owner-v2')

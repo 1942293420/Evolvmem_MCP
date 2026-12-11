@@ -259,6 +259,7 @@ def test_unified_recall_attribution(monkeypatch):
     host = module.UnifiedMcpHost.__new__(module.UnifiedMcpHost)
     host._lock = threading.Lock()
     host._session_clients = {}
+    host.control_store = None  # Default recall tuning in this attribution-only fixture.
     host.request_timeout_seconds = 3
     host.allow_sleep_probe = False
     host._exp_settings = lambda: object()

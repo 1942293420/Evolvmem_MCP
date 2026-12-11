@@ -382,6 +382,9 @@
     if (!container.contains || !container.contains(liveNode)) return false;
     const tpl = doc.createElement("template");
     tpl.innerHTML = nextHtml;
+    if (container.id === "workspace-main" && E.prepareWorkspaceFragment) {
+      E.prepareWorkspaceFragment(tpl.content, liveNode);
+    }
     const nextNode = findByIdInFragment(tpl.content, liveNode.id);
     if (!nextNode || nextNode.tagName !== liveNode.tagName) return false;
     const livePath = [];

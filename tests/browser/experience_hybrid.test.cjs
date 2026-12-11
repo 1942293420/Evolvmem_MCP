@@ -5,10 +5,10 @@ function harness(fetch){
   const timers=new Map(),listeners={};let seq=0;
   const ctx=vm.createContext({console,fetch,location:{protocol:'http:',hash:''},
     setTimeout:fn=>{timers.set(++seq,fn);return seq;},clearTimeout:id=>timers.delete(id)});
-  for(const [,file] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"]+)"/g))
+  for(const [,file] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"?]+)(?:\?[^"]+)?"/g))
     if(!file.endsWith('sso-session.js'))vm.runInContext(fs.readFileSync(path.join(assets,file),'utf8'),ctx);
   const E=ctx.EvolvMemV2;E.state.apiMode='live';E.state.ownerId=E.state.libraryCtx='alice';E.canWrite=()=>true;
-  E.state.expSubtab='list';E.renderAll=()=>{};ctx.document={addEventListener:(name,fn)=>listeners[name]=fn};E.bindEvents();
+  E.state.expSubtab='list';E.renderAll=()=>{};ctx.document={addEventListener:(name,fn)=>{const prev=listeners[name];listeners[name]=event=>{if(prev)prev(event);fn(event);}}};E.bindEvents();
   return {E,ctx,listeners,timers,flush:async()=>{for(const [id,fn] of [...timers]){timers.delete(id);fn();}await new Promise(setImmediate);}};
 }
 const response=items=>({status:200,json:async()=>({ok:true,total:items.length,items})});

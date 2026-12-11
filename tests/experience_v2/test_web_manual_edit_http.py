@@ -66,10 +66,17 @@ def test_web_edit_updates_both_projections_and_keeps_draft_safe_on_failures(conf
     assert note['revision']==2 and after[7]==note_content_sha256(note)
     assert after[8:]==before[8:]
     assert conn.execute('SELECT vector_dims(embedding),vector_dims(retrieval_embedding) FROM experience_notes WHERE id=%s',(body['note_id'],)).fetchone()==(768,1024)
-    assert len(runtime.retrieval.calls)==calls+1
+    calls_after_edit = list(runtime.retrieval.calls)
+    # One full document update. Additional query embeddings belong to the saved variants.
+    new_calls = calls_after_edit[calls:]
+    assert [kind for kind, *_ in new_calls].count("document") == 1
+    variant_count = conn.execute("SELECT count(*) FROM experience_query_variants WHERE note_id=%s", (body['note_id'],)).fetchone()[0]
+    assert variant_count > 0
+    assert [kind for kind, *_ in new_calls].count("query") == variant_count
+    assert len(new_calls) == 1 + variant_count
     status,replay=post(web,body)
     assert status==200 and replay['replayed']
-    assert len(runtime.retrieval.calls)==calls+1
+    assert runtime.retrieval.calls == calls_after_edit
     status,stale=post(web,{**body,'request_id':'web-http-stale-001'})
     assert status==409 and stale['error']=='experience_revision_conflict'
     assert state(conn,body['note_id'])==after
@@ -77,7 +84,7 @@ def test_web_edit_updates_both_projections_and_keeps_draft_safe_on_failures(conf
     assert status==403
     status,_=post(web,{**body,'expected_revision':2,'request_id':'web-http-csrf-001'},csrf='')
     assert status==403
-    assert len(runtime.retrieval.calls)==calls+1
+    assert runtime.retrieval.calls == calls_after_edit
     runtime._ready=False
     status,failed=post(web,{**body,'expected_revision':2,'request_id':'web-http-outage-001','problem':'编码失败的正文不能保存'})
     assert status==503 and failed['error']=='embedding_not_ready'

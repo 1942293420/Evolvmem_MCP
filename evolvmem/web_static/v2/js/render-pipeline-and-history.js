@@ -445,7 +445,7 @@
     const title = function (entry) { return esc(E.historyBlockTitle(entry)); };
     const unassigned = Number.isInteger(s.liveHistory?.unassigned_count) ? s.liveHistory.unassigned_count : null;
 
-    const help = `<details class="history-help"><summary>阅读说明</summary><div class="history-help-body"><p>支持在「按业务项目」与「按工作区文件夹」两种视角间切换：业务项目视图将同一平台分散在不同目录、别名和早期快照的会话聚合呈现，且不修改底层原始物理目录记录。</p><p>有明确时区的时间统一显示北京时间（UTC+8）；来源时区未注明时保留原值。入库时间不代表原对话发生时间。</p>${prod ? "<p>当前读取所选用户历史库；设备库切换未接入。完整归档覆盖和检索分项评分需另行核验。</p>" : ""}</div></details>`;
+    const help = `<details class="history-help"><summary>阅读说明</summary><div class="history-help-body"><p>支持在「按业务项目」与「按工作区文件夹」两种视角间切换：业务项目视图将同一平台分散在不同目录、别名和早期快照的会话聚合呈现，且不修改底层原始物理目录记录。</p><p>按工作区文件夹查看时，以 Codex 实际工作文件夹等原始路径区分同名目录。无可靠工作文件夹的会话可在未归属片段里查找。</p><p>有明确时区的时间统一显示北京时间（UTC+8）；来源时区未注明时保留原值。入库时间不代表原对话发生时间。</p>${prod ? "<p>当前读取所选用户历史库；设备库切换未接入。完整归档覆盖和检索分项评分需另行核验。</p>" : ""}</div></details>`;
     const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
     const histTitle = prod ? (foreign ? ("历史会话 · " + esc(E.currentLibraryLabel())) : "历史会话") : "历史会话 · 离线演示";
     const readonlyNote = foreign

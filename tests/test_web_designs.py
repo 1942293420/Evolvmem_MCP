@@ -43,18 +43,18 @@ def test_knowledge_management_shares_the_main_workbench(http_server):
     assert 'data-page-panel="memories"' in html
     assert 'data-page-panel="experiences"' in html
     assert 'data-page-panel="progress"' in html
-    assert '>项目历史</a>' in html
-    assert '>经验知识</a>' in html
-    assert '>存量资料</a>' in html
+    for section, label in [('archives', '项目库'), ('capabilities', '经验库'), ('organization', '资料整理')]:
+        anchor = html.split(f'<a href="#knowledge/{section}"', 1)[1].split('</a>', 1)[0]
+        assert f'<span class="nav-label">{label}</span>' in anchor
     assert 'src="/workflow-overview.js"' in html
     assert 'href="/workflow.css"' in html
     assert 'href="/organize"' not in html
     assert 'href="#principles"' in html
     assert 'data-page-panel="principles"' in html
-    assert 'src="/knowledge.js"' in html
+    assert 'src="/knowledge.js?v=' in html
     assert 'href="/knowledge"' not in html
     assert 'href="/legacy"' not in html
-    assert 'src="/designs/app.js"' in html
+    assert 'src="/designs/app.js?v=' in html
     assert '设计预览' not in html
 
 

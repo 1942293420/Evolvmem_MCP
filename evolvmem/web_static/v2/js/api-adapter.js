@@ -202,6 +202,32 @@
   }
 
   E.api = {
+    // Small, library-scoped panels use the same request tickets and auth handling as the main routes.
+    async readWorkspacePanel(part, args, valid) {
+      const s = E.state;
+      const owner = s.libraryCtx;
+      if (s.apiMode !== "live" || !s.ownerId || !owner || s.apiError || s.pageLoading ||
+          (E.session && (!E.session.isReady() || !E.session.dataReady))) return null;
+      const lib = E.currentLibrary();
+      const params = owner === s.ownerId ? {} : {owner_id: owner};
+      const isHistory = part === "projects";
+      if (owner !== s.ownerId && !lib?.[isHistory ? "can_read_history" : "can_read_experience"]) return null;
+      let path;
+      if (isHistory) {
+        path = "/history";
+        Object.assign(params, {view: "projects", grouping: "project", include_children: false});
+      } else if (part === "trend") {
+        path = "/recall-analytics";
+        Object.assign(params, {scope: "library", days: args.days, limit: 1});
+      } else if (part === "stars") {
+        path = "/overview/stars";
+        Object.assign(params, {q: args.q, note_id: args.note_id});
+      } else throw new Error("unknown workspace panel");
+      const result = await req("GET", path + qs(params), undefined, valid, {preserveOnError: true});
+      if (result.status !== 200 || !result.data.ok ||
+          (result.data.owner_id && result.data.owner_id !== owner)) return null;
+      return result.data;
+    },
     async bootstrap(options) {
       if (!canProbeServer()) return false;
       let current = () => true;
@@ -246,7 +272,7 @@
         this.syncLibrarySelect();
         await this.loadOverview();
         if(!current())return true;
-        if (!s.apiError && s.simMode !== "sso_login") await this.loadTab(s.route);
+        if (!s.apiError && s.simMode !== "sso_login" && s.route !== "overview") await this.loadTab(s.route);
         if(!current())return true;
         if (s.apiError || s.simMode === "sso_login") {
           if (E.session && E.session.isReady()) E.session.block('unavailable');
@@ -293,7 +319,7 @@
       E.closeDrawer();
       await this.loadOverview();
       if (!currentRequest(scope)) return false;
-      if (!s.apiError && s.simMode !== "sso_login") await this.loadTab(s.route);
+      if (!s.apiError && s.simMode !== "sso_login" && s.route !== "overview") await this.loadTab(s.route);
       if (!currentRequest(scope)) return false;
       s.pageLoading = false;
       if (s.apiError || s.simMode === "sso_login") {
@@ -968,7 +994,8 @@
         if (Array.isArray(cat.rows)) {
           s.skills = cat.rows.map(function (r) {
             const pTitle = (r.presentation && r.presentation.title) || r.name;
-            const cName = (r.categories && r.categories[0]) || r.origin || "官方技能";
+            const category = r.categories && r.categories[0];
+            const cName = (typeof category === "string" ? category : category?.label || category?.id) || r.origin || "官方技能";
             return {
               id: r.id || r.name, name: r.name, title: pTitle, category: cName,
               lifecycle: "catalog", tokenCost: null,
@@ -1503,7 +1530,9 @@
       const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
       const res = await req("GET", "/experiences/" + encodeURIComponent(noteId) + "/trace" + qs({ owner_id: oid }));
       if(!currentRequest(requestScope))return null;
-      return res.status === 200 && res.data.ok ? res.data : null;
+      if (res.status !== 200 || !res.data.ok) return null;
+      if (res.data.note && res.data.note.id === noteId) res.data.normalizedNote = normalizeExp(res.data.note);
+      return res.data;
     },
 
     async fetchEvidenceContext(ref) {

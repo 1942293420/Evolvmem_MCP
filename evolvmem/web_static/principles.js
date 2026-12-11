@@ -10,6 +10,17 @@
   <div class="diagram-node"><strong>3 · 检查访问权限</strong><small>普通浏览逐方向授权；管理员查看为只读</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
   <div class="diagram-node"><strong>4 · 历史 / 经验</strong><small>列表、详情和图片均检查权限；仅本人可管理</small></div>
 </div>
+<section class="panel" aria-labelledby="celestial-workflow">
+  <h2 id="celestial-workflow">记忆星云如何连接经验和会话</h2>
+  <p>顶部的天体帮助识别九个页面。首页星图中的亮星可以点开，背景星尘只提供视觉参照。位置和亮度不代表相关性或经验质量。</p>
+  <div class="diagram-flow" role="img" aria-label="选择知识库，核对权限，读取生效经验，查看详情或追溯来源">
+    <div class="diagram-node"><strong>选择知识库</strong><small>按登录账号核对当前库的经验和历史权限</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <div class="diagram-node"><strong>读取经验</strong><small>统计全部生效记录，按更新时间为最近的 1600 条绘制亮星</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <div class="diagram-node"><strong>点开亮星</strong><small>重新核对访问权和生效状态，再读取解决办法和复用原则</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <div class="diagram-node"><strong>核实来源</strong><small>按原权限查看证据，切库或退出时清空星图和搜索结果</small></div>
+  </div>
+  <p>收起星云可以查看当前库的召回趋势、项目和变更记录。项目入口按历史权限开放。搜索支持当前库的生效经验和跨项目会话。审阅、编辑和设备接入仍由各自的正式流程处理。</p>
+</section>
 <div class="principle-grid">
   <section class="panel"><h2>历史</h2><ol><li><b>项目摘要：</b>项目用途、环境与必要信息。</li><li><b>简短历史：</b>按时间查看做过的事项。</li><li><b>事项详情：</b>用户的问题、AI 的回答、解决方法和结果。</li></ol><p class="muted">未归属会话先按块保存。缺失原文会明确显示；图片只有能读取时才展示。删除进入回收站，原始资料保留。</p>
     <h3>原文阅读与跨项目语义检索</h3><p>选择用户库后默认支持跨所有业务项目/文件夹快速搜索（也可切回仅搜当前项目）：后端结合常驻 768 维 BGE 语义向量 HNSW 召回与索引关键词混搜（RRF 融合，忘记项目名也能直接按意思找回历史对话，并标注所属业务项目与命中方式），向量服务不可用时自动降级关键词检索。日期筛选按北京时间的会话最近记录日，包含起止日；打开匹配项后仍可读取完整会话。消息按真实角色显示，保留段落与代码；系统注入默认折叠，可展开核对原文。有经验阅读权限时，会话列表显示本会话的经验召回与采纳标记（支持一键只看有召回会话）；阅读器首行直接从对话第一条消息开始，不堆砌顶部列表，仅在标题下保留紧凑的一行导航条（支持「上一处 / 下一处」跳转、「只看召回对照」以及右侧「召回目录」抽屉）。每次调用 EvolvMem 都会按时间穿插到用户提问与助手回答之间，同轮命中的经验合并展示其实际召回内容（解决办法、可复用经验、顺位与匹配度）、采纳结果与原地校准按钮。长对话分批加载并显示已读数量，读取失败保留已显示内容。宽屏上列表与正文分别滚动。</p>
