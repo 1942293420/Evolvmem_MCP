@@ -1226,3 +1226,92 @@ body[data-attr-drag-kind="block"] .attr-target-card .attr-drop-block-slot {
   }
 }
 
+
+/* Keep source rows dense and use the same drop targets when details are collapsed. */
+.atelier .attr-wb { color: var(--ink); gap: 14px; }
+.atelier .attr-wb-head { padding: 4px 0; background: none; border: none; box-shadow: none; }
+.atelier .attr-wb-title-row h2 { font-size: 16px; color: var(--ink); }
+.atelier .attr-wb .attr-stat-pill,
+.atelier .attr-wb .attr-kpi-tag,
+.atelier .attr-wb .attr-mini-badge:not([class*=" is-"]) {
+  background: none;
+  border: 0;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 450;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+.atelier .attr-wb-stats, .atelier .attr-target-kpis { gap: 4px 14px; }
+.atelier .attr-wb-tip { font-size: 13px; line-height: 1.65; color: var(--ink-muted); }
+.atelier .attr-wb-grid { grid-template-columns: minmax(375px, 34%) minmax(0, 1fr); }
+.atelier .attr-pane { background: var(--surface); border-radius: 14px; box-shadow: none; }
+.atelier .attr-pane-head { background: var(--surface); gap: 10px; padding: 14px 16px; }
+.atelier .attr-pane-title { color: var(--ink); font-weight: 680; font-size: 16px; }
+.atelier .attr-pane-count { color: var(--ink-muted); background: none; border: 0; padding: 0; }
+.atelier .attr-pane-left .attr-filter-pills { flex: 1 1 220px; }
+.atelier .attr-wb .attr-pill {
+  font-size: 13px;
+  line-height: 1.6;
+  border-radius: 6px;
+  background: none;
+  color: var(--ink-secondary);
+  border: 0;
+  padding: 4px 7px;
+}
+.atelier .attr-wb .attr-pill:is(.active,:hover) { color: var(--brand); background: var(--brand-soft); }
+.atelier .attr-wb .attr-pill.active { font-weight: 650; }
+.atelier .attr-pane-scroll { background: var(--bg-subtle); padding: 12px; }
+.atelier .attr-pane-left .attr-pane-scroll { padding: 0 10px; background: var(--surface); }
+.atelier .attr-source-list { gap: 0; }
+.atelier .attr-source-list .attr-drag-card:not(.is-selected) {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--surface);
+  box-shadow: none;
+  padding-block: 13px;
+}
+.atelier .attr-source-list .attr-drag-card[draggable="true"]:hover { background: var(--bg-subtle); }
+.atelier .attr-drag-name, .atelier .attr-target-name { font-size: 15px; color: var(--ink); }
+.atelier .attr-drag-count { border: 0; color: var(--brand); background: none; font-size: 13px; }
+.atelier .attr-drag-sub, .atelier .attr-target-meta { font-size: 12.5px; color: var(--ink-muted); }
+.atelier .attr-target-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr));
+  align-items: start;
+}
+.atelier .attr-target-card {
+  gap: 10px;
+  min-width: 0;
+  background: var(--surface);
+  padding: 16px;
+  box-shadow: none;
+}
+.atelier:not([data-attr-drag-kind]) .attr-target-card.is-active-target {
+  border-color: var(--brand);
+  box-shadow: inset 3px 0 var(--brand);
+}
+.atelier .attr-target-head { flex-wrap: wrap; }
+.atelier .attr-target-ident { flex: 1 1 160px; }
+.atelier .attr-target-meta code { overflow-wrap: anywhere; }
+.atelier .attr-target-btns { gap: 2px; flex-wrap: wrap; }
+.atelier .attr-wb .attr-target-btns .btn { padding: 4px 7px; font-size: 13px; }
+.atelier .attr-drop-create { background: var(--surface); border: 1px dashed var(--line-strong); }
+.atelier:not([data-attr-drag-kind]) .attr-drop-dock,
+.atelier .attr-drop-mode[hidden] { display: none; }
+.atelier .attr-relations { border-top: 1px solid var(--line); padding-top: 10px; }
+.atelier .attr-relations summary { font-size: 13px; font-weight: 600; cursor: pointer; color: var(--brand); }
+.atelier .attr-relations .attr-rule-group { margin-top: 12px; }
+.atelier .attr-relations .attr-chip { max-width: 100%; }
+.atelier .attr-wb :is(.attr-filter-bar,.attr-pane-head-row,.attr-seg,.attr-wb-head) { flex-wrap: wrap; }
+@media (max-width: 960px), (max-height: 625px) {
+  .atelier #workspace-main[data-page="history"]:has(.attr-wb) { overflow: auto; }
+  .atelier .attr-wb, .atelier .attr-wb-grid { flex: none; height: auto; overflow: visible; }
+  .atelier .attr-wb-grid { grid-template-columns: minmax(0, 1fr); }
+  .atelier .attr-pane-scroll { flex: 0 0 auto; min-height: 145px; max-height: 52dvh; }
+}
+@media (max-width: 600px) {
+  .atelier .attr-wb :is(.attr-pane-head,.attr-target-card) { padding: 12px; }
+  .atelier .attr-wb .attr-seg-btn { font-size: 13px; padding-inline: 6px; }
+  .atelier .attr-wb .attr-drop-create { flex-wrap: wrap; }
+}

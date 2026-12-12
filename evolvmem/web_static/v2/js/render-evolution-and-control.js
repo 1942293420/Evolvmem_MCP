@@ -480,13 +480,13 @@
           </div>
         </section>
         <section class="panel">
-          <div class="panel-head"><h2>该成员 LAN MCP 设备凭据（只读）</h2><span class="badge">${esc(creds.length)} 个凭据</span></div>
+          <div class="panel-head"><h2>该成员 MCP 设备凭据（只读）</h2><span class="badge">${esc(creds.length)} 个凭据</span></div>
           ${creds.length
             ? `<div class="table-wrap"><table><thead><tr><th>设备标识</th><th>凭据号</th><th>备注</th><th>签发时间</th></tr></thead><tbody>` +
               creds.map(function (c) {
                 return `<tr><td class="mono">${esc(c.device_id)}</td><td class="mono">${esc(c.token_id)}</td><td>${esc(c.label || "—")}</td><td class="mono">${esc((c.created_at || "").slice(0, 16))}</td></tr>`;
               }).join("") + `</tbody></table></div>`
-            : `<p class="muted" style="margin:0">该成员当前未登记 LAN MCP 设备凭据。</p>`}
+            : `<p class="muted" style="margin:0">该成员当前未登记 MCP 设备凭据。</p>`}
         </section>
         <section class="panel">
           <div class="panel-head"><h2>涉及该成员的跨库只读授权</h2><span class="badge">${esc(scopedGrants.length)} 条</span></div>
@@ -499,7 +499,16 @@
       </div>`;
     }
 
-    return `${head}<div class="stage-scroll">
+    const panes = [["members", "成员接入"], ["grants", "跨库授权"]];
+    if (isAdmin && typeof E.renderClientFleetSection === "function") panes.push(["fleet", "客户端管理"]);
+    const selected = panes.some(([id]) => id === s.teamPane) ? s.teamPane : "members";
+    const pane = (id) => `class="team-content" id="team-${id}" ${id === selected ? "" : "hidden"}`;
+    return `${head}<div class="stage-scroll team-console">
+      <div class="team-sections" role="group" aria-label="成员与授权管理">
+        ${panes.map(([id, name]) => `<button type="button" data-act="team-pane" data-team-pane="${id}"
+          aria-controls="team-${id}" aria-pressed="${id === selected}">${name}${id === "members" && s.pendingRegCount ? " · " + Number(s.pendingRegCount) + " 待审批" : ""}</button>`).join("")}
+      </div>
+      <div ${pane("members")}>
       <section class="panel team-endpoint-bar">
         <div class="team-endpoint-list">
           <div class="team-endpoint-item">
@@ -578,20 +587,20 @@
 
       <section class="panel">
         <div class="panel-head">
-          <h2>成员账号、独立库与 MCP 凭据</h2>
+          <h2>成员账号 <span class="muted">${s.controlUsers.length}</span></h2>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-            <span class="muted" style="font-size:12px">每位成员独享个人历史库；Token 仅存 SHA-256 哈希，签发或吊销即时生效</span>
+            <span class="muted" style="font-size:12px">每位成员使用独立历史库，设备凭据可按需展开。</span>
             <button type="button" class="btn btn-sm" data-act="team-refresh-status">↻ 刷新状态</button>
           </div>
         </div>
         <div class="table-wrap">
-          <table>
+          <table class="team-members">
             <thead>
               <tr>
                 <th>成员</th>
                 <th>接入状态</th>
                 <th>独立历史库 (PG)</th>
-                <th>LAN MCP 设备凭据</th>
+                <th>MCP 设备凭据</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -710,10 +719,13 @@
                           </div>`}
                   </td>
                   <td>
-                    <div class="team-cred-list">
-                      ${credHtml}
-                      <button type="button" class="btn btn-sm btn-ghost" data-act="team-open-issue" data-id="${esc(u.id)}" ${canAdminWrite ? "" : "disabled"}>+ 签发</button>
-                    </div>
+                    <details class="team-devices">
+                      <summary>${creds.length ? creds.length + " 个凭据" : "未签发"}</summary>
+                      <div class="team-cred-list">
+                        ${creds.length ? credHtml : ""}
+                        <button type="button" class="btn btn-sm btn-ghost" data-act="team-open-issue" data-id="${esc(u.id)}" ${canAdminWrite ? "" : "disabled"}>+ 签发</button>
+                      </div>
+                    </details>
                   </td>
                   <td>
                     <div class="team-row-ops">
@@ -721,13 +733,14 @@
                         ? `<button type="button" class="btn btn-sm btn-primary" data-act="team-view-lib" data-id="${esc(u.id)}">查看库</button>`
                         : ""}
                       <button type="button" class="btn btn-sm" data-act="team-open-guide" data-id="${esc(u.id)}">接入命令</button>
-                      ${u.isAdmin
-                        ? ""
-                        : `<button type="button" class="btn btn-sm btn-ghost" data-act="team-open-edit" data-id="${esc(u.id)}" ${canAdminWrite ? "" : "disabled"}>编辑</button>`}
-                      <button type="button" class="btn btn-sm ${u.enabled ? "btn-ok" : "btn-danger"}" data-act="toggle-user" data-id="${esc(u.id)}" ${canAdminWrite && !u.isAdmin ? "" : "disabled"}>${u.enabled ? "启用中" : "已停用"}</button>
-                      ${u.isAdmin
-                        ? ""
-                        : `<button type="button" class="btn btn-sm btn-danger-ghost" data-act="team-open-cleanup" data-id="${esc(u.id)}" ${canAdminWrite ? "" : "disabled"}>清理 / 删除</button>`}
+                      ${u.isAdmin ? `<span class="badge">${u.enabled ? "启用中" : "已停用"}</span>` : `<details class="team-manage">
+                        <summary>管理 · ${u.enabled ? "启用中" : "已停用"}</summary>
+                        <div>
+                          <button type="button" class="btn btn-sm" data-act="team-open-edit" data-id="${esc(u.id)}" ${canAdminWrite ? "" : "disabled"}>编辑</button>
+                          <button type="button" class="btn btn-sm" data-act="toggle-user" data-id="${esc(u.id)}" ${canAdminWrite ? "" : "disabled"}>${u.enabled ? "停用账号" : "启用账号"}</button>
+                          <button type="button" class="btn btn-sm btn-danger-ghost" data-act="team-open-cleanup" data-id="${esc(u.id)}" ${canAdminWrite ? "" : "disabled"}>清理 / 删除</button>
+                        </div>
+                      </details>`}
                     </div>
                   </td>
                 </tr>`;
@@ -737,10 +750,12 @@
         </div>
       </section>
 
+      </div>
+      <div ${pane("grants")}>
       <section class="panel">
         <div class="panel-head">
-          <h2>定向跨库只读授权</h2>
-          <span class="muted" style="font-size:12px">勾选「我看同事」的允许权限后，右上角库切换下拉框会立即出现该同事的库（只读）</span>
+          <h2>跨库只读授权</h2>
+          <span class="muted" style="font-size:12px">箭头从查看人指向被查看的库。经验和历史分别授权，反向访问需单独设置。</span>
         </div>
         <div class="team-grant-list">
           ${grantRows.length
@@ -762,7 +777,7 @@
                       data-act="team-toggle-grant"
                       data-viewer="${esc(g.viewer)}"
                       data-owner="${esc(g.owner)}"
-                      data-field="experienceRead"
+                      data-field="experienceRead" aria-pressed="${!!g.experienceRead}"
                       data-hist="${g.historyRead ? "1" : "0"}"
                       data-exp="${g.experienceRead ? "1" : "0"}"
                       data-rev="${g.revision}"
@@ -771,7 +786,7 @@
                       data-act="team-toggle-grant"
                       data-viewer="${esc(g.viewer)}"
                       data-owner="${esc(g.owner)}"
-                      data-field="historyRead"
+                      data-field="historyRead" aria-pressed="${!!g.historyRead}"
                       data-hist="${g.historyRead ? "1" : "0"}"
                       data-exp="${g.experienceRead ? "1" : "0"}"
                       data-rev="${g.revision}"
@@ -785,7 +800,9 @@
             : `<p class="muted" style="margin:0">暂无其他成员，点击右上角「+ 开通同事接入」添加同事后即可在此分配只读权限。</p>`}
         </div>
       </section>
-      ${typeof E.renderClientFleetSection === "function" ? E.renderClientFleetSection() : ""}
+      </div>
+      ${isAdmin && typeof E.renderClientFleetSection === "function"
+        ? `<div ${pane("fleet")}>${E.renderClientFleetSection()}</div>` : ""}
     </div>`;
   };
 

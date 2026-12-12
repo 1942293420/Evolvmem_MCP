@@ -165,6 +165,65 @@
     return touched;
   }
 
+  // The server binds translations to an exact SKILL.md. For entries without one,
+  // show a short UI label, never a previous version's translated instructions.
+  const skillLabels = new Map([
+    ["Microsoft Playwright CLI", ["Playwright 浏览器自动化", "Automate browser interactions", "自动操作浏览器、测试网页并运行 Playwright 用例。"]],
+    ["Vercel React Best Practices", ["Vercel React 性能指南", "React and Next.js performance", "用于编写和审查 React、Next.js 代码，改善加载与渲染性能。"]],
+    ["bluewhale-data-capture", ["蓝鲸竞品数据采集", "Capture and validate competitor", "采集并校验竞品列表和详情页数据。"]],
+    ["browser-lifecycle", ["浏览器生命周期管理", "Enforce strict lifecycle", "隔离自动化浏览器，结束任务后关闭并检查残留进程。"]],
+    ["eli5", ["通俗讲解", "Explain any topic", "根据读者的基础讲解概念、代码和报错。"]],
+    ["create-statusline", ["创建终端状态栏", "Build and enable a custom", "为 Codex 命令行配置底部状态栏。"]],
+    ["match-settings-to-the-task", ["按任务调整设置", "Adjust your own Codex", "根据任务对速度、深度和并行工作的需求调整 Codex 设置。"]],
+    ["openai-docs", ["OpenAI 开发文档", "API first-timers", "查询 OpenAI API 入门资料和 Codex 使用说明。"]],
+    ["dashboard-design", ["数据看板设计", "Clean, honest dashboard", "设计网页与 SwiftUI 的指标卡、图表和数据看板。"]],
+    ["impeccable", ["界面设计与优化", "Use when the user wants to design", "设计、评估并改进网页布局、交互和动效。"]],
+    ["logo-design", ["品牌标志设计", "Professional logo", "从品牌需求、图形构思到标志文件交付。"]],
+    ["reverse-engineer-anything", ["软件逆向分析", "Reverse engineer native", "分析程序、软件包与浏览器应用的结构和运行行为。"]],
+    ["unslop-ui", ["界面精简", "Strip AI-generated UI", "精简文案、冗余装饰和图表中的干扰元素。"]],
+    ["oil-ui", ["界面与交互设计", "UI/UX design skill", "辅助设计网页和应用的界面与交互。"]],
+    ["oil-motion-effect", ["界面动效设计"]],
+    ["evolvmem-memory", ["EvolvMem 记忆与续接"]],
+    ["mercado-ad-msku-allocation", ["美客多广告费分摊"]],
+    ["overseas-storage-fees", ["海外仓储费核算"]],
+    ["platform-inventory-orchestrator", ["多平台库存同步"]],
+    ["procurement-logistics-cost-nas", ["采购与物流成本核对"]],
+    ["ozon-api-daily-dispatch-profit", ["Ozon 日发货与利润核算（API）"]],
+    ["ziniao-temu-store-operations", ["紫鸟 · Temu 店铺运营", "Query and operate Temu stores", "通过官方接口查询和处理 Temu 订单、物流、库存与商品。"]],
+    ["ziniao-page", ["紫鸟 · 网页操作", "Use when a request concerns a webpage", "在已打开的紫鸟窗口中查看和操作网页。"]],
+  ]);
+  const storeTools = new Map([
+    ["access-policy","访问规则"], ["account","账号管理"], ["ai-agent-onboarding","智能体接入"],
+    ["amazon-ads-system","亚马逊广告"], ["amazon-selling-partner","亚马逊卖家服务"],
+    ["cross-border-platform-data-research","跨境平台数据调研"], ["cross-border-workflow","跨境业务流程"],
+    ["department","部门管理"], ["device","设备管理"], ["openapi-explorer","接口查询"],
+    ["role","角色管理"], ["shared","公共配置"], ["skill-maker","技能制作"], ["staff","员工管理"],
+    ["store","店铺管理"], ["workflow-batch-account","批量账号管理"], ["workflow-store-patrol","店铺巡检"],
+  ]);
+  const platforms = new Map([["amazon","亚马逊"], ["mercado","美客多"], ["mercado-libre","美客多"],
+      ["tiktok-shop","TikTok Shop"], ["tk","TikTok"], ["wb","WB"], ["ozon","Ozon"], ["temu","Temu"],
+      ["shopee","Shopee"], ["lazada","Lazada"], ["shein","SHEIN"]]);
+  function skillLabel(name, description) {
+    const [title, prefix, hint] = skillLabels.get(name) || [];
+    if (title) return [title, prefix && description.startsWith(prefix) ? hint : ""];
+    const task = /^([a-z]+)(-api)?-daily-dispatch-sync$/.exec(name);
+    if (task && platforms.has(task[1]))
+      return [platforms.get(task[1]) + " 日发货同步" + (task[2] ? "（API）" : "")];
+    const warehouse = /^([a-z0-9]+)-inventory-sync$/.exec(name);
+    if (warehouse) {
+      const label = /([一-鿿]{2,6})库存更新/.exec(description)?.[1]?.replace(/^.*要求/, "");
+      return [(label || warehouse[1].toUpperCase()) + " 库存同步"];
+    }
+    const store = /^ziniao-(.+)-operations$/.exec(name);
+    if (store) {
+      const channel = store[1].replace(/-store$/, "");
+      if (platforms.has(channel)) return ["紫鸟 · " + platforms.get(channel) + " 店铺运营"];
+    }
+    if (name.startsWith("ziniao-") && storeTools.has(name.slice(7)))
+      return ["紫鸟 · " + storeTools.get(name.slice(7))];
+    return [];
+  }
+
   function normalizeExp(n) {
     return {
       id: n.id, category: n.category, kind: n.kind || "pitfall",
@@ -225,7 +284,8 @@
       } else throw new Error("unknown workspace panel");
       const result = await req("GET", path + qs(params), undefined, valid, {preserveOnError: true});
       if (result.status !== 200 || !result.data.ok ||
-          (result.data.owner_id && result.data.owner_id !== owner)) return null;
+          (result.data.owner_id && result.data.owner_id !== owner) ||
+          (part === "stars" && owner !== s.ownerId && result.data.owner_id !== owner)) return null;
       return result.data;
     },
     async bootstrap(options) {
@@ -1002,13 +1062,17 @@
         s.skills = [];
         if (Array.isArray(cat.rows)) {
           s.skills = cat.rows.map(function (r) {
-            const pTitle = (r.presentation && r.presentation.title) || r.name;
+            const presentation = r.presentation || {};
+            const [label, hint] = skillLabel(String(r.name || ""), String(r.description || ""));
+            const pTitle = presentation.title_zh || label || presentation.title || r.name;
             const category = r.categories && r.categories[0];
             const cName = (typeof category === "string" ? category : category?.label || category?.id) || r.origin || "官方技能";
             return {
               id: r.id || r.name, name: r.name, title: pTitle, category: cName,
               lifecycle: "catalog", tokenCost: null,
-              summary: (r.presentation && r.presentation.description) || r.description || "", attachedPitfalls: [], linuxSynced: null,
+              summary: presentation.summary_zh || hint || presentation.description || r.description || "",
+              explanation: presentation.content_zh || "", originalSummary: r.description || "",
+              attachedPitfalls: [], linuxSynced: null,
               winMode: "安装与分发状态尚未核验", catalogSource: r.source || r.origin || "", fileCount: r.file_count,
               evalReport: null,
               mdPreview: null

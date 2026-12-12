@@ -1166,6 +1166,8 @@
       pendingRenderOpts = { keepHead: true };
       return true;
     }
+    // Native disclosure must not change the scan target of the surrounding card.
+    if (act === "attr-inspect") return false;
     if (act === "attr-select-target") {
       if (!ds.key || s.attrActiveTarget === ds.key) return false;
       s.attrActiveTarget = ds.key;
@@ -1314,6 +1316,17 @@
       s.evoSubtab = ds.sub;
       if (s.apiMode === "live" && (leavingWorkflows || ["metrics", "errsig", "workflows"].includes(ds.sub))) E.api.loadTab(s.route);
       pendingRenderOpts = { keepHead: true }; return true;
+    }
+    if (act === "team-pane") {
+      const box = root.document?.querySelector(".team-console");
+      if (!box || !["members", "grants", "fleet"].includes(ds.teamPane) ||
+          !box.querySelector("#team-" + ds.teamPane)) return false;
+      s.teamPane = ds.teamPane;
+      box.querySelectorAll("[data-team-pane]").forEach(b =>
+        b.setAttribute("aria-pressed", String(b.dataset.teamPane === s.teamPane)));
+      box.querySelectorAll(".team-content").forEach(p => { p.hidden = p.id !== "team-" + s.teamPane; });
+      box.scrollTop = 0;
+      return false;
     }
     if (act === "ctrl-subtab") { s.ctrlSubtab = ds.sub; pendingRenderOpts = { keepHead: true }; return true; }
     if (act === "open-skill-detail") { s.selectedSkillId = ds.id; return true; }

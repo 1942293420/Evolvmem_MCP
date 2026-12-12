@@ -63,8 +63,10 @@ if (
     let state = "ready",
       scope = "owner-fixture",
       writes = [];
-    const status = (route) =>
-      route.fulfill({
+    let disabledResponses = 0;
+    const status = (route) => {
+      if (state === "disabled") disabledResponses++;
+      return route.fulfill({
         status: 200,
         json: {
           central_sso: true,
@@ -75,6 +77,7 @@ if (
           csrf_token: scope === "owner-fixture" ? "csrf-owner-v2-token" : "csrf-peer-v2-token",
         },
       });
+    };
     await p.route("**/api/auth/me", status);
     await p.route("**/auth/ops/status", status);
     p.on("request", (r) => {
@@ -194,8 +197,11 @@ if (
       await p.selectOption("#ctx-lib-sel", "admin_owner");
       await waitFor(".foreign-lib-bar");
       await p.keyboard.press("Escape");
+      await waitFor("#sky");
+      await p.waitForFunction(() => document.querySelector("#feed-body")?.textContent.includes("PG RLS"));
       check(
-        (await p.locator("#sky").count()) === 0 && !(await p.evaluate(() => EvolvMemV2.canWrite())),
+        (await p.locator("#sky").count()) === 1 && !(await p.evaluate(() => EvolvMemV2.canWrite())) &&
+          !(await p.locator("#sky .at-add").count()),
         "authorized foreign library remains read-only",
       );
       await nav("experiences");
@@ -207,7 +213,14 @@ if (
       await nav("overview");
       await waitFor("#sky");
       state = "disabled";
+      // check() joins a five-second poll if one is in flight. In that case the
+      // fixture may already have replied "ready" before the simulated revocation.
       await p.evaluate(() => EvolvMemV2.session.check());
+      if (!disabledResponses) {
+        console.log("Joined a pre-revocation status check; requesting the disabled response");
+        await p.evaluate(() => EvolvMemV2.session.check());
+      }
+      assert.ok(disabledResponses, "the fixture delivered a disabled response");
       check(
         await p.evaluate(
           () =>

@@ -15,12 +15,15 @@
   <h2 id="celestial-workflow">记忆星云如何连接经验和会话</h2>
   <p>顶部的天体帮助识别九个页面。首页星图中的亮星可以点开，背景星尘只提供视觉参照。位置和亮度不代表相关性或经验质量。</p>
   <div class="diagram-flow" role="img" aria-label="选择知识库，核对权限，读取生效经验，查看详情或追溯来源">
-    <div class="diagram-node"><strong>选择知识库</strong><small>按登录账号核对当前库的经验和历史权限</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <div class="diagram-node"><strong>选择知识库</strong><small>主库和成员库使用同一星图，分别核对经验和历史权限</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
     <div class="diagram-node"><strong>读取经验</strong><small>统计全部生效记录，按更新时间为最近的 1600 条绘制亮星</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
     <div class="diagram-node"><strong>聚焦分类或点开亮星</strong><small>重新核对访问权和生效状态，再读取解决办法和复用原则</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
     <div class="diagram-node"><strong>核实来源</strong><small>按原权限查看证据，切库或退出时清空星图和搜索结果</small></div>
   </div>
   <p>浏览器分开绘制背景和亮星。背景只用画面尺寸、布局和配色生成。切换分类时，亮星在原位高亮，暂停动画仍可点开详情。</p>
+  <p>查看成员库时，先核对星图上方的成员名与只读范围。只有历史权限时，首页提供会话和项目入口。返回主库后重新读取自己的数据。</p>
+  <p>在归属编排中，先选待整理内容，再指定目标项目。展开归属明细可查看目录、别名、子项目和已认领会话。技能库优先显示已有中文说明，原名仍可搜索。</p>
+  <p>管理员在权限页分别查看成员接入、跨库授权和客户端管理。授权方向由查看人指向资料所属人，经验和历史可分别设置。</p>
   <p>收起星云可以查看当前库的召回趋势、项目和变更记录。项目入口按历史权限开放。搜索支持当前库的生效经验和跨项目会话。审阅、编辑和设备接入仍由各自的正式流程处理。</p>
 </section>
 <div class="principle-grid">
@@ -137,10 +140,11 @@
     <div class="diagram-flow" role="img" aria-label="召回实效的五个阶段">
       <div class="diagram-node"><strong>检索命中</strong><small>记录触发通道、顺位和匹配分数</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对交付</strong><small>客户端完整写出后回执，缺回执单列</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>归因核验</strong><small>关联反馈或当轮对话证据</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>归因核验</strong><small>按回执找到当轮答复，核对后续操作或反馈</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>实际采纳</strong><small>有依据确认 AI 使用了经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>真正帮到</strong><small>已采纳并取得成功结果</small></div>
     </div>
+    <p>Codex 有时会先记下提示，再记下提问。遇到这种情况，系统会在紧接着的问答里核对经验编号和投递编号。只有唯一匹配的原生提示才能用于关联。用户引用的文字、重复的回执都不能代替这项核对。答复已结束，但找不到操作结果或用户反馈时，效果仍然未知。</p>
     <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况，并通过「三层披露与召回系数动态调参」面板实时调整 L0 置顶上限以及各 L1/MCP 通道的向量/词匹配阈值、冷却与单会话上限（保存即生效，客户端随心跳同步）；全站所有项目下拉选择器（召回实效、经验库筛选、手工经验与个人习惯归属、项目管理上下级、归属设置抽屉、常驻手册与回填范围）均统一采用支持中文输入法与键盘导航的可搜索组合框，避免项目众多时难以定位或手打别名导致项目分裂。点击任一漏斗阶段、脚注、KPI 卡片或核验来源，即可进入全宽页内阶段明细表，明细表顶栏直接嵌入五阶段可视化漏斗卡片、脚注芯片与核验来源芯片，单击即可切换，无需返回总览；还可按客户端、通道筛选及搜索明细，返回时恢复总览。阶段明细或总览可打开居中宽屏双栏的单次召回五步全链路弹窗，对照经验、回执和有权读取的对话摘录，校准后关闭弹窗即返回原列表；全程不使用侧边抽屉。历史未回执单列，各项比率均可核对分子和分母。</p>
     <h3>可信反馈怎样影响主动推荐</h3>
     <div class="diagram-flow" role="img" aria-label="可核验的采用结果按会话计分，更新置信度与稳定度，达到条件暂停推荐，本人可检索并唤醒">

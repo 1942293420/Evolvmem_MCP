@@ -71,7 +71,10 @@
     E.state.simMode !== "sso_login" &&
     (!E.session || (E.session.isReady() && E.session.dataReady));
   const own = () => ready() && E.state.libraryCtx === E.state.ownerId;
-  const available = () => own() && E.state.liveMetrics && !E.state.liveMetrics.experience_restricted;
+  // A member's viewing rights are independent of the ability to edit a library.
+  const canRead = (scope) => ready() && (own() ||
+    (E.isForeignLibrary() && E.currentLibrary()?.["can_read_" + scope] === true));
+  const available = () => canRead("experience") && E.state.liveMetrics && !E.state.liveMetrics.experience_restricted;
   const classicOverview = E.views.overview;
   let mounted,
     chartObs,
@@ -104,16 +107,6 @@
     const slot = skyTiles[id];
     return `<span class="mini" aria-hidden="true" style="--cell:${(slot % 3) * 50}% ${Math.floor(slot / 3) * 50}%"></span>`;
   }
-  const brandMark = $(".brand-mark", brand);
-  if (brandMark)
-    brandMark.innerHTML = `<svg viewBox="0 0 40 40" fill="none" aria-hidden="true">
- <g stroke="currentColor" transform="rotate(-37 20 20)">
-  <ellipse cx="20" cy="20" rx="21" ry="6.9" stroke-width="1.45"/>
-  <path d="M6.2 16.3A14.3 14.3 0 0 1 33.8 16.3M33.8 23.7A14.3 14.3 0 0 1 6.2 23.7" stroke-width="1.55"/>
- </g>
- <path fill="currentColor" d="M20 8c1.3 9.4 2.7 10.9 11 12-8.3 1.1-9.7 2.6-11 12-1.3-9.4-2.7-10.9-11-12 8.3-1.1 9.7-2.6 11-12Z"/>
- <circle cx="32.3" cy="12.7" r="2" fill="currentColor"/>
-</svg>`;
   const side = D.createElement("div");
   side.id = "sidebar";
   oldNav.before(side);
@@ -468,6 +461,8 @@
   }
   const projectNames = ["Folder", "FolderClosed", "Folders", "Folder", "FolderOpen"];
   function projectMarkup() {
+    if (!canRead("history"))
+      return '<div class="at-head"><h2>最近项目</h2></div><p class="at-empty">当前授权仅可查看经验。</p>';
     const projects = cache.projects;
     return `<div class="at-head"><h2>最近项目${projects ? `<small>${projects.length}</small>` : ""}</h2><button class="text-btn" ${navAttr("projects")}>全部项目 ${icon("ChevronRight", 14)}</button></div>
  ${
@@ -535,6 +530,7 @@
       ["Zap", "自动晋升", "evolution", fmt(m.promoted_groups) + " / 8 组", "metrics"],
       ["Sparkles", "个人习惯", "evolution", fmt(m.active_habits) + " 项", "habits"],
     ]
+      .filter(([, , route]) => route !== "history" || canRead("history"))
       .map(
         ([ico, title, id, val, sub]) =>
           `<button ${navAttr(id)} data-sub="${sub || ""}">${icon(ico, 17)}<span>${title}</span><b>${val}</b>${icon("ChevronRight", 14)}</button>`,
@@ -542,6 +538,12 @@
       .join("")}</div>`;
   }
   E.views.overview = function () {
+    if (!available() && canRead("history") && E.isForeignLibrary() && E.state.liveMetrics) {
+      return '<section class="history-landing"><h1>' + x(E.currentLibraryLabel()) + ' 的记忆库</h1>' +
+        '<p>你可以只读浏览历史会话和项目。经验星图需要经验读取权限。</p>' +
+        '<div><button class="btn btn-primary" ' + navAttr("history") + '>浏览历史会话</button>' +
+        '<button class="btn" ' + navAttr("projects") + '>查看项目</button></div></section>';
+    }
     if (!available() || detailed) return classicOverview.call(this);
     return `<div class="dash">${skyMarkup()}
  <div class="split-at"><section class="sheet trend">${trendMarkup()}</section><section class="sheet projects-at">${projectMarkup()}</section></div>
@@ -741,13 +743,13 @@
     });
     const results = await Promise.allSettled([
       a,
-      loadProjects(),
+      canRead("history") && loadProjects(),
       loadTrend(),
       update ? E.api.loadOverview() : true,
     ]);
     if (batch !== epoch) return;
     cache.stamp =
-      cache.trend && cache.sky && cache.projects && results[3].value ? timeLabel() : "部分数据未加载";
+      cache.trend && cache.sky && (!canRead("history") || cache.projects) && results[3].value ? timeLabel() : "部分数据未加载";
     if (update && E.state.route === "overview") E.renderAll();
     if ($("#asof")) $("#asof").textContent = cache.stamp + (cache.stamp.includes(":") ? " 更新" : "");
     $(".sky-legend [data-at=sync]")?.classList.remove("spinning");
@@ -945,7 +947,7 @@
       (k) =>
         (!skcat || skcat === k.category) &&
         (!skq ||
-          [k.name, k.title, k.summary, k.category].join(" ").toLowerCase().includes(skq.trim().toLowerCase())),
+          [k.name, k.title, k.summary, k.explanation, k.category, k.originalSummary].join(" ").toLowerCase().includes(skq.trim().toLowerCase())),
     );
     return (
       shown
@@ -965,6 +967,7 @@
             icon("ArrowUpRight", 16) +
             "</div><strong>" +
             x(k.title) +
+            (k.name && k.title !== k.name ? '<small class="skill-original">' + x(k.name) + '</small>' : '') +
             "</strong><p>" +
             x(k.summary) +
             "</p><footer>" +
@@ -987,7 +990,7 @@
     return (
       '<div class="page-head"><div class="page-head-left"><h1>Skill 库</h1><span class="badge">' +
       s.skills.length +
-      ' 条</span></div><div class="sk-tools"><input type="search" id="skq" placeholder="搜索名称或用途" aria-label="搜索 Skill" value="' +
+      ' 条</span></div><div class="sk-tools"><input type="search" id="skq" placeholder="搜索中文用途或原名" aria-label="搜索 Skill" value="' +
       x(skq) +
       '"><select id="skcat" aria-label="Skill 分类"><option value="">全部分类</option>' +
       cats.map((c) => "<option " + (c === skcat ? "selected" : "") + ">" + x(c) + "</option>").join("") +
@@ -1136,7 +1139,8 @@
     const workspace = ready() && E.usesWorkspaceLayout?.();
     const keepFilters = workspace && main.dataset.page === id && !!$("details.extra-filters[open]", main);
     s.theme = activeTheme;
-    main.dataset.page = (!own() && !workspace) || (id === "overview" && (detailed || !available())) ? "standard" : id;
+    const libraryView = ready() && (own() || E.isForeignLibrary());
+    main.dataset.page = !libraryView || (id === "overview" && (detailed || !available())) ? "standard" : id;
     render.call(this, o);
     syncTools();
     setSceneState();

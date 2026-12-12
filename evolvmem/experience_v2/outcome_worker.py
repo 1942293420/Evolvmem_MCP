@@ -140,26 +140,37 @@ def refresh_cached_signatures(db, source, recipient, session, delivery_ids):
     return _process_session(db, source, recipient, session, refresh_ids=set(delivery_ids))
 
 
-def _process_session(db, source, recipient, session, *, llm_reviewer=None, refresh_ids=None):
+def refresh_prompt_receipts(db, source, owner, session, delivery_ids):
+    """Revisit named, unresolved private Codex receipts against the exact same archive."""
+    if not delivery_ids or not owner or not session:
+        return False
+    return _process_session(db, source, owner, session, refresh_ids=set(delivery_ids), prompts_only=True)
+
+
+def _process_session(db, source, recipient, session, *, llm_reviewer=None, refresh_ids=None, prompts_only=False):
     locked = db.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",
                         ('usage:'+recipient+'\x1f'+session,)).fetchone()[0]
     if not locked:
         return False
     records = db.execute("""SELECT i.delivery_id::text,i.item_uid,i.delivered_at,i.outcome_command_keys,i.usage_result,
                coalesce(n.problem,''),coalesce(n.solution,''),coalesce(n.reusable_experience,''),
-               i.owner_id,coalesce(n.category,''),coalesce(i.channel,'')
+               i.owner_id,coalesce(n.category,''),coalesce(i.channel,''),
+               i.delivery_evidence='hook_output_written',i.outcome_check_status
         FROM retrieval_impressions i
         LEFT JOIN experience_notes n ON n.id=i.item_uid AND n.owner_id=i.owner_id
         WHERE i.recipient_id=%s AND i.session_id=%s AND i.delivery_state='delivered' ORDER BY i.id""", (recipient,session)).fetchall()
     exposures = [
-        Exposure(t,n,at,tuple(keys),tuple(extract_experience_signatures(prob,sol,reusable)) if (prob or sol or reusable) else ())
-        for t,n,at,keys,_,prob,sol,reusable,_own,_cat,_ch in records
+        Exposure(t, n, at, tuple(keys),
+                 tuple(extract_experience_signatures(prob, sol, reusable)) if (prob or sol or reusable) else (),
+                 channel=channel if confirmed else '')
+        for t,n,at,keys,_,prob,sol,reusable,_own,_cat,channel,confirmed,_status in records
     ]
     rec_by_token = {
         r[0]: {
             'note_id': r[1], 'delivered_at': r[2], 'prior': r[4] if isinstance(r[4], dict) else None,
             'problem': r[5], 'solution': r[6], 'reusable_experience': r[7],
             'owner_id': r[8], 'category': r[9], 'channel': r[10],
+            'confirmed': r[11], 'status': r[12],
         }
         for r in records
     }
@@ -181,6 +192,16 @@ def _process_session(db, source, recipient, session, *, llm_reviewer=None, refre
             and prior.get('source') == ref and prior.get('reason') in _SIGNATURE_OUTCOMES
             and prior.get('signature_parser', 1) == 1
         }
+        if prompts_only:
+            stale = {
+                token for token, meta in rec_by_token.items()
+                if fmt == CODEX_FORMAT and meta['owner_id'] == recipient
+                and meta['confirmed'] and meta['channel'] == 'prompt-submit' and meta['status'] == 'checked'
+                and (prior := meta['prior']) and prior.get('source') == ref
+                and prior.get('reason') == 'awaiting_turn_end'
+                and prior.get('adoption') == prior.get('outcome') == 'unknown'
+                and not prior.get('llm_calls')
+            }
         if refresh_ids is not None:
             stale.intersection_update(refresh_ids)
             if not stale:
@@ -193,7 +214,7 @@ def _process_session(db, source, recipient, session, *, llm_reviewer=None, refre
                  and prior.get('reason') == 'insufficient_evidence'
                  and int(prior.get('llm_calls') or 0) == 0))
             and (not prior or prior.get('reason') not in _PROTECTED_REASONS)
-            for _, _, _, _, prior, _, _, _, _, _, ch in records
+            for _, _, _, _, prior, _, _, _, _, _, ch, _, _ in records
         )
         if needs_eval or stale:
             # Keep all exposures in the attribution competition but replace
@@ -230,12 +251,15 @@ def _process_session(db, source, recipient, session, *, llm_reviewer=None, refre
                 meta = rec_by_token.get(token) or {}
                 prior = meta.get('prior')
                 payload = {**outcome, 'source': ref, 'rules_version': RULES_VERSION}
-                if token in stale:
+                if prompts_only and 'prompt_receipt' not in outcome:
+                    continue
+                # Matching an early receipt does not authorize a new model review.
+                if token in stale or 'prompt_receipt' in outcome:
                     payload['local_recheck'] = True
                 if fmt == ANTIGRAVITY_FORMAT and (token in stale or outcome.get('reason') in _SIGNATURE_OUTCOMES):
                     payload['signature_parser'] = SIGNATURE_PARSER
                 if (
-                    llm_reviewer is not None and token not in stale
+                    llm_reviewer is not None and not payload.get('local_recheck')
                     and rows_cache is not None
                     and meta.get('channel') != 'context-trigger'
                     and outcome.get('adoption') == 'unknown'

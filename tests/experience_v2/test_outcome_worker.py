@@ -135,3 +135,108 @@ def test_targeted_refresh_does_not_change_other_receipts_or_schedules(db):
     assert not worker.refresh_cached_signatures(db,src,'alice','chat',{token})
     assert not worker.refresh_cached_signatures(db,src,'bob','chat',{sibling})
     assert snapshot() == after
+
+
+def codex_prompt_archive(db, *, evidence=True, has_execution=False, owner='alice'):
+    from tests.experience_v2.test_outcome_rules import prompt_receipt
+    token = insert(db)
+    db.execute("""UPDATE retrieval_impressions SET owner_id=%s,channel='prompt-submit',
+               outcome_due=now(),delivery_evidence=%s WHERE delivery_id=%s""",
+               (owner, 'hook_output_written' if evidence else None, token))
+    rows = [dict(type='session_meta', payload={'id':'chat'}), row(4, 'task_started'),
+            row(5, 'user_message', message='帮我再查一遍'), prompt_receipt(token=token)]
+    if has_execution:
+        rows.extend(command(7, 0))
+    rows.append(row(10, 'task_complete'))
+    raw = b''.join((json.dumps(r)+'\n').encode() for r in rows)
+    digest = hashlib.sha256(raw).hexdigest()
+    ref = dict(archive_id=81, device_id='device', sha256=digest, format=worker.CODEX_FORMAT)
+    source = SimpleNamespace(head=lambda *_: (81, 'device', worker.CODEX_FORMAT, digest, 'sample'),
+                             read=lambda _: raw)
+    return token, source, ref
+
+
+def prompt_snapshot(db):
+    return {r[0]:r[1:] for r in db.execute(
+        'SELECT delivery_id::text,outcome_check_status,outcome_due,usage_result FROM retrieval_impressions'
+    ).fetchall()}
+
+
+def test_worker_early_receipt_no_proof_preserves_unknown_without_model_retry(db):
+    token, source, _ = codex_prompt_archive(db)
+    def unexpected(*a, **kw):
+        raise AssertionError('receipt-only reassociation must not re-send or re-read this conversation')
+    assert worker.process_one(db, source, llm_reviewer=unexpected)
+    result = prompt_snapshot(db)[token][2]
+    assert result['reason'] == 'insufficient_evidence'
+    assert result['prompt_receipt'] == {'line':4,'start_line':2,'close_line':5}
+    assert result['llm_calls'] == 0 and result['outcome'] == 'unknown'
+    db.execute('UPDATE retrieval_impressions SET outcome_due=now()')
+    source.read = unexpected
+    assert worker.process_one(db, source, llm_reviewer=unexpected)
+
+
+def test_worker_early_receipt_needs_confirmed_hook(db):
+    token, source, _ = codex_prompt_archive(db, evidence=False, has_execution=True)
+    assert worker.process_one(db, source)
+    result = prompt_snapshot(db)[token][2]
+    assert result['reason'] == 'awaiting_turn_end' and result['outcome'] == 'unknown'
+
+
+def test_worker_early_receipt_verifies_actual_command(db):
+    token, source, _ = codex_prompt_archive(db, has_execution=True)
+    assert worker.process_one(db, source)
+    result = prompt_snapshot(db)[token][2]
+    assert result['reason'] == 'targeted_test_passed' and result['outcome'] == 'success'
+    assert result['prompt_receipt']['close_line'] == 7
+
+
+def awaiting_cache(db, token, ref):
+    prior = dict(source=ref, rules_version=worker.RULES_VERSION, reason='awaiting_turn_end',
+                 outcome='unknown', adoption='unknown', evidence=[], llm_calls=0,
+                 agent_report={'adoption':'not_used'})
+    db.execute("""UPDATE retrieval_impressions SET usage_result=%s::jsonb,
+                  outcome_check_status='checked', outcome_due=now()+interval '1 day'
+                  WHERE delivery_id=%s""", (json.dumps(prior), token))
+
+
+def test_prompt_receipt_refresh_preserves_other_receipts_and_schedule(db):
+    token, source, ref = codex_prompt_archive(db)
+    awaiting_cache(db, token, ref)
+    sibling = insert(db)
+    awaiting_cache(db, sibling, ref)
+    before = prompt_snapshot(db)
+    assert not worker.refresh_prompt_receipts(db,source,'bob','chat',{token})
+    assert not worker.refresh_cached_signatures(db,source,'alice','chat',{token})
+    assert not worker.refresh_prompt_receipts(db,source,'alice','chat',set())
+    assert worker.refresh_prompt_receipts(db,source,'alice','chat',{token})
+    after = prompt_snapshot(db)
+    assert before[sibling] == after[sibling] and before[token][:2] == after[token][:2]
+    result = after[token][2]
+    assert result['reason'] == 'insufficient_evidence' and result['outcome'] == 'unknown'
+    assert result['local_recheck'] and result['llm_calls'] == 0 and result['prompt_receipt']['line'] == 4
+    assert result['agent_report'] == before[token][2]['agent_report']
+    assert not worker.refresh_prompt_receipts(db,source,'alice','chat',{token})
+    assert after == prompt_snapshot(db)
+
+
+def test_prompt_receipt_refresh_cannot_replace_manual_changed_or_unproved_rows(db):
+    token, source, ref = codex_prompt_archive(db, has_execution=True)
+    awaiting_cache(db, token, ref)
+    for column, value in [('outcome_check_status','manual_verified'), ('outcome_check_status','reported'),
+                          ('owner_id','someone_else'), ('delivery_evidence',None), ('channel','mcp')]:
+        with db.transaction(force_rollback=True):
+            db.execute(f'UPDATE retrieval_impressions SET {column}=%s', (value,))
+            before = prompt_snapshot(db)
+            assert not worker.refresh_prompt_receipts(db,source,'alice','chat',{token})
+            assert before == prompt_snapshot(db)
+    with db.transaction(force_rollback=True):
+        awaiting_cache(db, token, {**ref, 'archive_id':999})
+        before = prompt_snapshot(db)
+        assert not worker.refresh_prompt_receipts(db,source,'alice','chat',{token})
+        assert before == prompt_snapshot(db)
+    with db.transaction(force_rollback=True):
+        db.execute("UPDATE retrieval_impressions SET item_uid='another-note'")
+        before = prompt_snapshot(db)
+        assert not worker.refresh_prompt_receipts(db,source,'alice','chat',{token})
+        assert before == prompt_snapshot(db)

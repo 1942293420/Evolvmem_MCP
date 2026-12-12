@@ -637,28 +637,38 @@
   padding: 24px clamp(20px, 2.5vw, 56px) 44px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
-  max-width: none;
-  margin: 0;
+  gap: 19px;
+  max-width: 1360px;
+  margin-inline: auto;
 }
 .atelier .history-reader .chat-bubble {
   align-self: flex-start;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  width: 100%;
-  max-width: 100%;
-  padding: 0;
-  box-shadow: none;
+  flex: none;
+  min-width: 0;
+  width: fit-content;
+  max-width: min(94%, 57em);
+  border: 1px solid #bcc6d0;
+  border-radius: 4px 17px 17px;
+  padding: 15px 20px;
+  background: #fff;
+  box-shadow: 0 2px 4px #16294409;
   color: var(--ink);
+  font-size: var(--reading-size);
 }
 .atelier .history-reader .chat-bubble.user {
   align-self: flex-end;
-  width: fit-content;
-  max-width: 88%;
-  padding: 14px 20px;
-  border-radius: 17px 17px 3px 17px;
-  background: var(--brand-soft);
+  max-width: min(88%, 48em);
+  border-radius: 17px 4px 17px 17px;
+  border-color: #98b2cd;
+  background: #dfebf7;
+}
+html[data-theme="dark"] .atelier .history-reader .chat-bubble {
+  background: #24272d;
+  border-color: #515966;
+}
+html[data-theme="dark"] .atelier .history-reader .chat-bubble.user {
+  background: #362f29;
+  border-color: #897155;
 }
 .atelier .chat-bubble .chat-meta,
 .atelier .chat-bubble .chat-role {
@@ -678,7 +688,7 @@
 }
 .atelier .chat-bubble .history-message {
   color: var(--ink);
-  font: 400 15px/1.9 var(--font-sans);
+  font: 460 var(--reading-size)/1.83 var(--font-sans);
   overflow-wrap: anywhere;
 }
 .atelier .history-reader .hist-recall-turn:not(.opened) {
@@ -1072,7 +1082,7 @@
 .atelier .doc-scroll .prose-section {
   padding: 0;
   border: 0;
-  font: 400 15px/1.95 var(--font-sans);
+  font: 460 var(--reading-size)/1.9 var(--font-sans);
   color: var(--ink);
 }
 .atelier .doc-scroll .prose-section h3 {
@@ -1322,12 +1332,6 @@
   flex: none;
 }
 @media (min-width: 1750px) {
-  .atelier .doc-scroll .prose-section,
-  .atelier .doc-scroll .prose-section p,
-  .atelier .doc-scroll .callout-box,
-  .atelier .history-reader .chat-bubble .history-message {
-    font-size: 16px;
-  }
   .atelier #workspace-main .split-workspace .list-entry-title {
     font-size: 15px;
   }
@@ -1632,12 +1636,9 @@
     padding: 16px;
     gap: 16px;
   }
-  .atelier #workspace-main .history-reader .chat-bubble.user {
+  .atelier #workspace-main .history-reader .chat-bubble {
     padding: 10px 14px;
     max-width: 96%;
-  }
-  .atelier #workspace-main .history-reader .history-message {
-    font-size: 14px;
   }
   .atelier #workspace-main .doc-scroll,
   .atelier #workspace-main .with-decision .decision-pane {
@@ -1646,10 +1647,6 @@
   }
   .atelier #workspace-main .doc-scroll .question .prose-lead {
     font-size: 18px;
-  }
-  .atelier #workspace-main .doc-scroll .prose-section,
-  .atelier #workspace-main .doc-scroll .callout-box {
-    font-size: 14px;
   }
   .atelier #workspace-main[data-page="review-inbox"] .topbar-actions {
     display: flex;
@@ -2038,5 +2035,195 @@
     width: 30px;
     padding: 0;
     justify-content: center;
+  }
+}
+
+/* Use the bundled variable Chinese face. Keep identifiers and code in their own font. */
+.atelier {
+  --reading-size: clamp(16px, .6vw + 8px, 18px);
+  --reading-compact: clamp(14px, .45vw + 8px, 16px);
+}
+.atelier .chat-bubble .chat-time { font-size: 13px; color: var(--ink-secondary); }
+.atelier .chat-bubble .chat-role { font-weight: 650; color: var(--brand); }
+.atelier #workspace-main .chat-bubble .chat-meta { margin-bottom: 7px; flex-wrap: wrap; }
+.atelier .history-reader .chat-bubble .history-prose :is(p,li) {
+  font-size: inherit;
+  line-height: 1.83;
+  overflow-wrap: anywhere;
+}
+.atelier .history-reader .chat-bubble :is(pre,table) { max-width: 100%; overflow: auto; }
+.atelier .doc-scroll .prose-section h3 {
+  color: var(--brand);
+  font-size: var(--reading-compact);
+  font-weight: 680;
+  letter-spacing: .045em;
+}
+.atelier #workspace-main .doc-scroll .question .prose-lead {
+  letter-spacing: .005em;
+  text-wrap: pretty;
+}
+.atelier .doc-scroll .prose-section p:not(.prose-lead),
+.atelier .doc-scroll .callout-box,
+.atelier .at-field p,
+.atelier .prose-body {
+  font: 460 var(--reading-size)/1.9 var(--font-sans);
+  letter-spacing: .012em;
+  max-inline-size: 54em;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  line-break: strict;
+}
+.atelier #workspace-main .doc-scroll .callout-box > div:first-child {
+  font-size: var(--reading-compact);
+  font-weight: 650;
+}
+.atelier .doc-scroll .prose-section { max-width: none; }
+.atelier #workspace-main .ra-drill-table :is(th,td) {
+  font-size: var(--reading-compact);
+  line-height: 1.65;
+}
+.atelier #workspace-main :is(.ra-stage-preview,.ra-stage-note,.ra-stage-basis,.ra-stage-preview p,.ra-stage-note p) {
+  font: 455 var(--reading-compact)/1.8 var(--font-sans);
+  color: var(--ink);
+  letter-spacing: .01em;
+}
+.atelier #workspace-main :is(.ra-stage-preview > small,.ra-stage-note > strong,.ra-stage-preview summary) {
+  font-size: max(13px, .92em);
+  color: var(--brand);
+  font-weight: 620;
+}
+.atelier #workspace-main .ra-drill-table .ra-status span { font-size: 12px; }
+
+/* Separate day-to-day library access from device and release settings. */
+.atelier #workspace-main[data-page="control"]:has(.team-console) > .page-head,
+.atelier .team-console {
+  width: 100%;
+  max-width: 1740px;
+  margin-inline: auto;
+}
+.atelier .team-console {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+.atelier .team-content:not([hidden]) { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+.atelier .team-content[hidden] { display: none; }
+.atelier .team-console .panel { min-width: 0; padding: clamp(14px, 1.5vw, 24px); }
+.atelier .team-console .panel-head { flex-wrap: wrap; }
+.atelier .team-console .panel-head h2 { font-size: 17px; }
+.atelier .team-sections {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  width: fit-content;
+  padding: 4px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.atelier .team-sections button {
+  padding: 8px 15px;
+  border: 0;
+  cursor: pointer;
+  font: 550 14px/1.5 var(--font-sans);
+  color: var(--ink-secondary);
+  background: transparent;
+  border-radius: 7px;
+}
+.atelier .team-sections button:hover { background: var(--bg-subtle); }
+.atelier .team-sections button[aria-pressed="true"] { color: var(--brand); background: var(--brand-soft); }
+.atelier .team-console .team-endpoint-bar {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  padding-block: 14px;
+}
+.atelier .team-console .team-members { table-layout: fixed; min-width: 0; width: 100%; }
+.atelier .team-members th:nth-child(3) { width: 22%; }
+.atelier .team-members th:nth-child(4) { width: 13%; }
+.atelier .team-members th:nth-child(5) { width: 25%; }
+.atelier .team-console :is(th, td) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: 15px 12px;
+  font-size: 14px;
+}
+.atelier .team-console .team-member-cell b { font-size: 16px; }
+.atelier .team-console :is(.team-conn-sub,.team-db-meta,.team-ep-url) { font-size: 13px; }
+.atelier .team-console .team-db-tag {
+  white-space: normal;
+  color: var(--ink-secondary);
+  border: none;
+  background: none;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+.atelier .team-console summary { color: var(--brand); font-weight: 600; cursor: pointer; }
+.atelier .team-manage { padding: 6px; }
+.atelier .team-manage[open] { flex-basis: 100%; }
+.atelier .team-manage > div, .atelier .team-devices .team-cred-list {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+  flex-wrap: wrap;
+}
+.atelier .team-devices .team-cred-chip { border-radius: 7px; padding: 7px; flex-wrap: wrap; }
+.atelier .team-devices .team-cred-dev { white-space: normal; overflow-wrap: anywhere; }
+.atelier .team-grant-list .team-grant-row {
+  padding: 18px;
+  background: transparent;
+  border-radius: 10px;
+  gap: 16px;
+}
+.atelier #team-grants .team-grant-who { font-size: 15px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.atelier #team-grants .team-grant-btns { flex-wrap: wrap; }
+.atelier #team-grants [aria-pressed="true"] {
+  background: var(--brand-soft);
+  color: var(--brand);
+  border: 1px solid var(--line-strong);
+}
+.atelier #team-fleet .table-wrap { overflow-x: auto; }
+.atelier #team-fleet table { min-width: 970px; }
+.atelier #team-fleet :is(input.input,select.input,textarea.input) {
+  border: 1px solid var(--line-strong);
+  padding: 7px;
+  color: var(--ink);
+  background: var(--surface);
+  border-radius: 7px;
+  font: 450 14px/1.5 var(--font-sans);
+}
+.atelier #team-fleet .panel-head > div { max-width: 100%; }
+.atelier #team-fleet .badge { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 1100px) {
+  .atelier .team-console .team-members, .atelier .team-members tbody { display: block; }
+  .atelier .team-members thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .atelier .team-members tr { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--line-strong); }
+  .atelier .team-members td { border: none; min-width: 0; display: block; }
+  .atelier .team-members td:last-child { grid-column: 1 / -1; }
+  .atelier .team-members td:nth-child(3)::before,
+  .atelier .team-members td:nth-child(4)::before { display: block; margin-bottom: 5px; color: var(--ink-muted); font-size: 13px; }
+  .atelier .team-members td:nth-child(3)::before { content: "独立历史库"; }
+  .atelier .team-members td:nth-child(4)::before { content: "MCP 设备凭据"; }
+}
+@media (max-width: 620px) {
+  .atelier .team-sections button { font-size: 13px; padding: 7px; }
+  .atelier .team-members tr { grid-template-columns: minmax(0,1fr); }
+  .atelier .team-members td { padding: 9px 12px; }
+  .atelier .team-endpoint-actions, .atelier .team-ep-url, .atelier .team-endpoint-item { max-width: 100%; min-width: 0; }
+  .atelier .team-endpoint-item { flex-wrap: wrap; }
+}
+
+.atelier .history-reader .chat-bubble .history-prose { max-inline-size: 54em; }
+.atelier #workspace-main .team-console .team-member-badges .badge { font-size: 12px; }
+.atelier #workspace-main .team-console .team-grant-btns { display: grid; grid-template-columns: repeat(3,minmax(108px, auto)); align-items: center; }
+.atelier #workspace-main .team-console .team-grant-btns [aria-pressed="false"] { background: var(--bg-subtle); }
+@media (max-width: 680px) {
+  .atelier #workspace-main .team-console .team-grant-btns { display: flex; flex-wrap: wrap; }
+  .atelier #workspace-main[data-page="control"] :is(.page-head,.page-head-left,.subtabs) {
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
   }
 }

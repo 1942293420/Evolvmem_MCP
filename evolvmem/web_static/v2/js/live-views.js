@@ -587,6 +587,9 @@
       if (!k) return head + '<div class="stage-scroll">' + back + E.unavailablePanel("未找到该 Skill", "目录已更新，请返回重新选择。") + '</div>';
       return head + '<div class="stage-scroll">' + back +
         '<section class="panel"><div class="panel-head"><h2>' + esc(k.title) + '</h2><span class="badge">已同步目录</span></div><p class="prose-body">' + esc(k.summary) + '</p>' +
+        (k.explanation ? '<p class="prose-body skill-explanation">' + esc(k.explanation) + '</p>' : '') +
+        (k.name && k.title !== k.name ? '<p class="secondary">原名 <code>' + esc(k.name) + '</code></p>' : '') +
+        (k.originalSummary && k.originalSummary !== k.summary ? '<details><summary>原文说明</summary><p class="prose-body">' + esc(k.originalSummary) + '</p></details>' : '') +
         '<div class="kv-grid"><div class="kv-cell"><span>来源</span><b>' + esc(k.catalogSource || "未提供") + '</b></div><div class="kv-cell"><span>文件数量</span><b>' + value(k.fileCount) + '</b></div></div>' +
         '<p class="secondary" style="font-size:13px">这里只展示目录说明，未加载 SKILL.md 原文；安装、分发和运行效果未核验。</p></section>' +
         E.unavailablePanel("自动 Skill 生命周期与评测", "当前目录条目不等于自动生成并评测通过的 Skill。没有真实评测报告时不显示节省比例。") +

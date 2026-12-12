@@ -250,3 +250,161 @@ def test_antigravity_compact_exit_requires_one_native_record_without_nested_stat
                  'Command exited with code 0.\nCreated At: 2026-11-18T08:00:05Z\n' + compact,
                  'Command exited with code 0.\nCommand output:\n3 passed'):
         assert run(text) == 'unknown'
+
+
+_PROMPT_HEADER = ('[EvolvMem L1 线索｜以本次要求和授权为准，相关时调 experience_get(ids, session_id) '
+                  '获取完整做法，采纳或跳过后调 experience_feedback_report 回报]')
+
+
+def prompt_receipt(sec=6, token=TOKEN, note=NOTE, role='developer', header=_PROMPT_HEADER):
+    return dict(timestamp=f'2026-11-18T08:00:{sec:02}Z', type='response_item',
+                payload=dict(type='message', role=role, content=[
+                    dict(type='input_text', text=f"{header}\n- [{note} | deliv:{token}] 验证指定操作")]))
+
+
+def early_request(*, token=TOKEN, channel='prompt-submit'):
+    from dataclasses import replace
+    return replace(exposure(token), channel=channel)
+
+
+def early_turn(marker=None, question='核对一下'):
+    return [row(0, 'task_started'), row(1, 'task_complete'), row(4, 'task_started'),
+            row(5, 'user_message', message=question), marker or prompt_receipt()]
+
+
+@pytest.mark.parametrize('legacy', [True, False])
+def test_early_receipt_identifies_turn_but_initial_question_and_receipt_are_not_feedback(legacy):
+    header = _PROMPT_HEADER.replace('以本次要求和授权为准，', '') if legacy else _PROMPT_HEADER
+    rows = early_turn(prompt_receipt(header=header), '这条经验解决了问题')
+    result = evaluate([*rows, row(9, 'task_complete')], [early_request()])
+    assert result['reason'] == 'insufficient_evidence'
+    assert result['adoption'] == result['outcome'] == 'unknown'
+    assert result['prompt_receipt'] == dict(start_line=3, line=5, close_line=6)
+    assert result['evidence'] == [{'kind': 'closed', 'line': 6}] and result['llm_calls'] == 0
+
+
+@pytest.mark.parametrize('rc,expected', [(0, 'success'), (1, 'failure')])
+def test_early_receipt_counts_only_verification_after_hint(rc, expected):
+    rows = [*early_turn(), *command(7, rc), row(9, 'task_complete')]
+    result = evaluate(rows, [early_request()])
+    assert result['outcome'] == expected and result['adoption'] == 'used'
+    assert result['prompt_receipt']['line'] == 5
+    assert [p['line'] for p in result['evidence']] == [6, 7, 8]
+
+
+def test_early_receipt_still_requires_unambiguous_evidence():
+    token2 = '17c5e267-a811-467a-aac3-64a3be24987f'
+    marker = prompt_receipt()
+    marker['payload']['content'][0]['text'] += f'\n- [{NOTE} | deliv:{token2}] 相同的提示'
+    rows = [*early_turn(marker), *command(7, 0), row(9, 'task_complete')]
+    exposures = [early_request(), early_request(token=token2)]
+    results = rules.attribute(rows, rules.CODEX_FORMAT, exposures)
+    assert all(r['outcome'] == 'unknown' and r['prompt_receipt']['line'] == 5 for r in results.values())
+    rows.append(row(10, 'user_message', message=f'经验 {token2} 解决了问题'))
+    results = rules.attribute(rows, rules.CODEX_FORMAT, exposures)
+    assert results[TOKEN]['outcome'] == 'unknown'
+    assert results[token2]['reason'] == 'user_reported_success'
+
+
+@pytest.mark.parametrize('invalid', [
+    'missing', 'other-receipt', 'other-note', 'user', 'assistant', 'quoted', 'no-header',
+    'repeat', 'different-channel', 'manual', 'before-start', 'before-user', 'no-user',
+    'after-operation', 'other-turn', 'long-delay', 'malformed', 'clock-regression',
+])
+def test_early_receipt_rejects_ambiguous_cross_turn_or_untrusted_markers(invalid):
+    rows = early_turn()
+    exp = early_request()
+    if invalid == 'missing':
+        rows.pop()
+    elif invalid == 'other-receipt':
+        rows[-1] = prompt_receipt(token='1'+TOKEN[1:])
+    elif invalid == 'other-note':
+        rows[-1] = prompt_receipt(note='other')
+    elif invalid in ('user', 'assistant'):
+        rows[-1] = prompt_receipt(role=invalid)
+    elif invalid == 'quoted':
+        rows[-1] = prompt_receipt(header='示例 '+_PROMPT_HEADER)
+    elif invalid == 'no-header':
+        rows[-1] = prompt_receipt(header='')
+    elif invalid == 'repeat':
+        rows.append(prompt_receipt())
+    elif invalid == 'different-channel':
+        exp = early_request(channel='context-trigger')
+    elif invalid == 'manual':
+        exp = exposure()
+    elif invalid == 'before-start':
+        rows.insert(2, rows.pop())
+    elif invalid == 'before-user':
+        rows[-2], rows[-1] = rows[-1], rows[-2]
+    elif invalid == 'no-user':
+        rows.pop(-2)
+    elif invalid == 'after-operation':
+        rows[-1:-1] = command(5, 0, cid='old')
+    elif invalid == 'other-turn':
+        rows[-1:-1] = [row(5, 'task_complete'), row(6, 'task_started'), row(6, 'user_message', message='另一个问题')]
+    elif invalid == 'long-delay':
+        rows[-1] = prompt_receipt(sec=14)
+    elif invalid == 'malformed':
+        rows[-1]['timestamp'] = 'bad'
+    elif invalid == 'clock-regression':
+        rows[-1]['timestamp'] = '2026-11-18T08:00:02Z'
+    rows += [*command(16, 0), row(20, 'task_complete')]
+    result = evaluate(rows, [exp])
+    assert result['outcome'] == 'unknown' and 'prompt_receipt' not in result
+
+
+def test_early_receipt_does_not_bridge_an_interruption_or_incomplete_turn():
+    rows = [*early_turn(), *command(7, 0)]
+    assert evaluate(rows, [early_request()])['reason'] == 'awaiting_turn_end'
+    rows += [row(10, 'turn_aborted'), row(11, 'task_started'), *command(12, 0), row(14, 'task_complete')]
+    result = evaluate(rows, [early_request()])
+    assert result['reason'] == 'turn_interrupted'
+    assert result['outcome'] == 'unknown' and 'prompt_receipt' not in result
+
+
+def test_early_receipt_on_first_turn_cannot_credit_next_turn():
+    rows = [*early_turn()[2:], row(7, 'task_complete'), row(9, 'task_started'),
+            *command(10, 0), row(12, 'task_complete')]
+    result = evaluate(rows, [early_request()])
+    assert result['reason'] == 'insufficient_evidence'
+    assert result['prompt_receipt'] == dict(start_line=1, line=3, close_line=4)
+
+
+@pytest.mark.parametrize('issue', ['close-precedes-hint', 'multiple-users', 'repeated-prompt-after-hint',
+                                   'prior-still-running', 'mixed-ordered', 'unknown-channel'])
+def test_early_receipt_conflicting_order_cannot_establish_success(issue):
+    rows = early_turn(question='这条经验解决了问题')
+    exp = early_request()
+    if issue == 'close-precedes-hint':
+        rows.append(row(5, 'task_complete'))
+    elif issue == 'multiple-users':
+        rows[-1:-1] = [row(5, 'user_message', message='换个任务再做')]
+    elif issue == 'repeated-prompt-after-hint':
+        rows.append(row(6, 'user_message', message='这条经验解决了问题'))
+    elif issue == 'prior-still-running':
+        rows.pop(1)
+    elif issue == 'mixed-ordered':
+        rows[-1] = prompt_receipt(sec=4)
+    elif issue == 'unknown-channel':
+        exp = early_request(channel='not-confirmed')
+    if issue != 'repeated-prompt-after-hint':
+        rows.extend(command(7, 0))
+    rows.append(row(10, 'task_complete'))
+    result = evaluate(rows, [exp])
+    assert result['outcome'] == 'unknown'
+    if issue != 'repeated-prompt-after-hint':
+        assert 'prompt_receipt' not in result
+
+
+def test_early_receipt_keeps_post_hint_user_feedback_and_coexists_with_ordinary_deliveries():
+    from dataclasses import replace
+    from datetime import timedelta
+    early = early_request()
+    ordinary = replace(exposure('ordinary', 'another'), at=AT+timedelta(seconds=3))
+    rows = [*early_turn(), *command(7, 0), row(10, 'task_complete')]
+    result = rules.attribute(rows, rules.CODEX_FORMAT, [early, ordinary])
+    assert all(r['outcome'] == 'unknown' for r in result.values())
+    rows.insert(-1, row(9, 'user_message', message=f'经验 {TOKEN} 还是失败'))
+    result = rules.attribute(rows, rules.CODEX_FORMAT, [early, ordinary])
+    assert result[TOKEN]['outcome'] == 'failure'
+    assert result['ordinary']['outcome'] == 'unknown'

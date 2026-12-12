@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import ntpath
@@ -130,6 +130,7 @@ class Exposure:
     at: datetime
     keys: tuple[str, ...]
     signatures: tuple[str, ...] = ()
+    channel: str = ""
 
 
 @dataclass(frozen=True)
@@ -455,9 +456,71 @@ def _make_antigravity_parser():
     return parse
 
 
+# Both supported clients emit the same receipt syntax. Only the newest
+# header also reminds the model to follow the current authorization.
+_L1_HEADER = re.compile(
+    r'\[EvolvMem L1 线索｜(?:以本次要求和授权为准，)?相关时调 experience_get\(ids, session_id\) '
+    r'获取完整做法，采纳或跳过后调 experience_feedback_report 回报\]'
+)
+_L1_ITEM = re.compile(r'^- \[([^\s\]|]+) \| deliv:([0-9a-f-]{36})\](?: |$)')
+
+
+def _codex_receipts(row, line, wanted, markers):
+    """Keep one line pointer per confirmed delivery. Never trust quoted user or tool text."""
+    data = row.get('payload')
+    if (row.get('type') != 'response_item' or not isinstance(data, dict)
+            or data.get('type') != 'message' or data.get('role') != 'developer'):
+        return
+    at = datetime.fromisoformat(str(row.get('timestamp') or '').replace('Z', '+00:00'))
+    if at.tzinfo is None:
+        return
+    in_list = False
+    for text in _parts(data).splitlines():
+        item = _L1_ITEM.match(text) if in_list else None
+        if item is None:
+            in_list = bool(_L1_HEADER.fullmatch(text))
+            continue
+        note, token = item.groups()
+        if token not in wanted:
+            continue
+        # Repeated or conflicting receipt lines are ambiguous, even across turns.
+        if token in markers or note != wanted[token]:
+            markers[token] = None
+        else:
+            markers[token] = Event(line, at, 'receipt')
+
+
+def _early_prompt(exp, slot, marker, boundaries, events) -> str | None:
+    """A hook may finish before Codex writes task_started. The receipt must be in that exact turn."""
+    if marker is None or slot >= len(boundaries):
+        return None
+    index, start = boundaries[slot]
+    if start.kind != 'start' or (slot and boundaries[slot-1][1].kind == 'start'):
+        return None
+    # This narrow guard alone never permits assignment to a different turn.
+    if not (exp.at < start.at <= marker.at <= exp.at + timedelta(seconds=5)):
+        return None
+    if marker.line <= start.line:
+        return None
+    if slot+1 < len(boundaries) and boundaries[slot+1][1].at < marker.at:
+        return None
+    prompts = set()
+    for pos in range(index+1, len(events)):
+        event = events[pos]
+        if event.line >= marker.line:
+            break
+        if event.kind != 'user' or not start.at <= event.at <= marker.at:
+            return None
+        prompts.add(event.text.strip())
+    return prompts.pop() if len(prompts) == 1 else None
+
+
 def attribute(rows, fmt, exposures):
     """Attribute within a closed native turn, plus its first genuine follow-up."""
     parser = {CODEX_FORMAT:_codex, DSH_FORMAT:_dsh, ANTIGRAVITY_FORMAT:_make_antigravity_parser()}[fmt]
+    exposures = list(exposures)
+    wanted = {x.token: x.note for x in exposures if x.channel == 'prompt-submit'} if fmt == CODEX_FORMAT else {}
+    markers = {}
     events = []
     cwd = None
     for line,row in enumerate(rows,1):
@@ -471,6 +534,8 @@ def attribute(rows, fmt, exposures):
         elif fmt == ANTIGRAVITY_FORMAT and row.get('type')=='antigravity_session':
             cwd=row.get('cwd') or cwd
         try:
+            if wanted:
+                _codex_receipts(row, line, wanted, markers)
             event=parser(row,line)
         except (ValueError,TypeError,OverflowError,OSError,AttributeError):
             continue
@@ -486,8 +551,15 @@ def attribute(rows, fmt, exposures):
     if stamps != sorted(stamps):
         return {e.token:_decision(reason='ambiguous_event_clock') for e in exposures}
     groups={}
+    anchored = {}
     for exp in exposures:
-        groups.setdefault(bisect_right(stamps,exp.at),[]).append(exp)
+        slot = bisect_right(stamps, exp.at)
+        marker = markers.get(exp.token)
+        if prompt := _early_prompt(exp, slot, marker, boundaries, events):
+            anchored[exp.token] = marker, prompt
+            exp = replace(exp, at=marker.at)
+            slot += 1
+        groups.setdefault(slot, []).append(exp)
     outcomes={}
     for slot, siblings in groups.items():
         stop, end = boundaries[slot] if slot<len(boundaries) else (len(events),None)
@@ -503,5 +575,16 @@ def attribute(rows, fmt, exposures):
             if end is None or end.kind != 'closed':
                 outcomes[exp.token]=_decision(reason='turn_interrupted' if end and end.kind=='interrupted' else 'awaiting_turn_end')
             else:
-                outcomes[exp.token]=_closed(exp,siblings,events[begin:stop],end,following)
+                marker, prompt = anchored.get(exp.token, (None, None))
+                turn = events[begin:stop]
+                if marker:
+                    # Codex may emit the original request twice, once on either side of the hint.
+                    turn = [e for e in turn if e.line > marker.line and not (
+                        e.kind == 'user' and e.text.strip() == prompt
+                        and e.at <= marker.at + timedelta(seconds=5))]
+                result = _closed(exp, siblings, turn, end, following)
+                if marker:
+                    result['prompt_receipt'] = dict(start_line=boundaries[slot-1][1].line,
+                                                    line=marker.line, close_line=end.line)
+                outcomes[exp.token] = result
     return outcomes
