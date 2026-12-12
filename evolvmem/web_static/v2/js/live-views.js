@@ -439,7 +439,7 @@
   }
 
   function categoryGates(data) {
-    const start = '<section class="panel" aria-label="按类别自动晋升与回退"><div class="panel-head"><h2>按类别自动晋升与回退</h2>' +
+    const start = '<section class="panel ' + (data?.enabled ? 'effect-gates' : 'effect-policy') + '" aria-label="按类别自动晋升与回退"><div class="panel-head"><h2>按类别自动晋升与回退</h2>' +
       (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">前往审阅箱</button>' : '') + '</div>';
     if (!data) return start + '<p>尚未取得校准记录。</p></section>';
     if (!data.enabled) return start + '<p>当前使用固定入库策略。</p></section>';
@@ -542,7 +542,7 @@
     if (s.evoSubtab === "habits") return head + '<div class="stage-scroll">' + personalHabits(s.liveEvolution?.personal_habits, canOps, isOwn) + '</div>';
     if (s.evoSubtab === "handbook") return head + '<div class="stage-scroll">' + E.handbook.render() + '</div>';
     if (s.evoSubtab === "errsig") return head + '<div class="stage-scroll">' + pitfallLog(s.liveEvolution?.pitfall_events, canOps, isOwn) + '</div>';
-    return head + '<div class="stage-scroll">' + categoryGates(s.liveEvolution?.category_gates) +
+    return head + '<div class="stage-scroll evolution-stage">' + categoryGates(s.liveEvolution?.category_gates) +
       E.effectMetrics.render() +
       renderEffectivenessBoard(s.liveEvolution?.experience_effectiveness) +
       '<div class="grid-2">' +

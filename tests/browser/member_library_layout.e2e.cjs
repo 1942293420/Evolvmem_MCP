@@ -14,6 +14,49 @@ const libraries = [
   { id: "historyonly", display_name: "仅历史", can_read_history: true, can_read_experience: false },
   { id: "notesonly", display_name: "仅经验", can_read_history: false, can_read_experience: true },
 ];
+function effectFixture() {
+  const measured = (n, d, observed = d) => ({
+    numerator: n, denominator: d, observed, value: d ? 100 * n / d : null,
+  });
+  const evidence = (delivered, known, failed) => ({
+    delivered, assessable: known, unknown: delivered - known, coverage_pct: 100 * known / delivered,
+    adopted: known, not_used: 0, signature_only: known, succeeded: known - failed, failed,
+    outcome_unknown: 0, user_confirmed: 0, owner_verdicts: 0, report_disagreements: 0, agent_reports: 0, inapplicable: 0,
+  });
+  const cost = (numerator, denominator, observed, missing_usage_calls) => ({
+    numerator, denominator, observed, missing_usage_calls, status: "unrecorded", value: null,
+  });
+  const total = evidence(1872, 15, 2);
+  const end = "2026-12-12T14:43:00Z";
+  const gap = { recent_sessions: 0, last_seen: "2026-12-03T14:36:00Z" };
+  return {
+    window: { days: 30, start: "2026-11-12T14:43:00Z", end },
+    delivery_evidence: {
+      total, tracks: { live: evidence(829, 11, 1), backfill: evidence(906, 4, 1), untracked: evidence(137, 0, 0) },
+      clients: { "测试客户端": total },
+    },
+    observation_health: { pitfall: { ...gap, archive_last_seen: end }, correction: gap },
+    rework_windows: {
+      split_at: "2026-11-27T14:43:00Z", days_per_period: 15,
+      repeat_correction: { previous: measured(0, 2), recent: measured(0, 0) },
+      repeat_pitfall: { previous: measured(0, 43), recent: measured(0, 1) },
+    },
+    metrics: [
+      ["repeat_correction", "重复纠正率", measured(0, 2), measured(0, 0)],
+      ["repeat_pitfall", "重复踩坑率", measured(0, 44), measured(4, 25)],
+      ["injection_use", "已核实样本采用率", measured(11, 11, 829), measured(4, 4, 906)],
+      ["tokens_per_entry", "单条入库成本", cost(4453214, 228, 3706, 23), cost(1894734, 36, 2444, 1)],
+      ["model_pass", "模型通过率", measured(232, 713, 880), measured(36, 127, 147)],
+    ].map(([key, label, live, backfill]) => ({
+      key, label, live, backfill, unit: key === "tokens_per_entry" ? "token/条" : "%",
+      numerator_label: "样例计数", denominator_label: "样本数", source: "example_source", basis: "按记录时间",
+    })),
+    untracked_injections: 137, meter_start: "2026-11-19T00:00:00Z",
+    models: [{ track: "live", client: "测试客户端", model: "模型甲", ...measured(232, 713) }],
+    gate_control: { force_review: false, revision: 0 },
+  };
+}
+
 function fixture(url, admin) {
   const q = url.searchParams,
     owner = q.get("owner_id") || "self";
@@ -90,6 +133,8 @@ function fixture(url, admin) {
     case "evolution-and-skills":
       return {
         ok: true,
+        owner_id: owner, is_owner: owner === "self", category_gates: { enabled: false }, experience_effectiveness: [],
+        effects: q.get("include_effects") === "1" && owner === "self" ? effectFixture() : null,
         skills_catalog:
           owner === "self" && admin
             ? {
@@ -469,6 +514,42 @@ async function run(browser, admin) {
           if (owner === "notesonly") assert.equal(await $(".projects-at [data-at=project]").count(), 0);
         }
       }
+      await nav("evolution", ".effect-summary");
+      const metrics = $(".effect-dashboard");
+      assert.match(await metrics.innerText(), /0\.8%/);
+      assert.match(await metrics.innerText(), /1,857/);
+      assert.match(await metrics.innerText(), /样本不足/);
+      assert.match(await metrics.innerText(), /未记录/);
+      for (const width of [2700, 1440, 1024, 768, 390, 320]) {
+        await p.setViewportSize({ width, height: width === 2700 ? 1360 : 950 });
+        await p.evaluate(() => document.fonts.ready);
+        const sizes = await metrics.evaluate((el) => {
+          const rect = (sel) => el.querySelector(sel).getBoundingClientRect();
+          const table = rect(".effect-comparison");
+          const header = document.querySelector("#workspace-main .page-head").getBoundingClientRect();
+          const aligned = Math.abs(header.x - el.getBoundingClientRect().x) <= 2;
+          const aside = rect(".effect-context");
+          const clipped = [el, el.parentElement, ...el.querySelectorAll("td, th, dt, dd, strong, .metric-value")]
+            .filter((n) => n.clientWidth && n.scrollWidth > n.clientWidth + 1)
+            .map((n) => [n.tagName, n.className, n.scrollWidth, n.clientWidth]);
+          return { clipped, aligned, side: table.right <= aside.left + 1, stacked: table.bottom <= aside.top + 1 };
+        });
+        check(sizes.aligned && !sizes.clipped.length && (width >= 1024 ? sizes.side : sizes.stacked), "metrics " + width, sizes);
+        console.log("metrics", width, JSON.stringify(sizes));
+        if ([2700, 1440, 390].includes(width)) await shot("evolution-" + width);
+      }
+      for (const item of await p.locator(".effect-details summary, .rework-comparison summary").all()) {
+        await item.click();
+        assert(await item.evaluate((el) => el.parentElement.open));
+        check(await metrics.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "metrics disclosure", await item.innerText());
+        await item.click();
+      }
+      await p.setViewportSize({ width: 1440, height: 900 });
+      await $(".effect-breakdown summary").click();
+      await p.getByText("测试客户端", { exact: true }).first().waitFor();
+      await shot("evolution-evidence");
+      await $(".effect-breakdown summary").click();
+      assert(await $("[data-act=force-gate-review]").isVisible());
       if (admin) {
         await nav("skills", ".at-skill");
         assert.match(await $(".at-skill").innerText(), /日报核对/);

@@ -197,3 +197,35 @@ test('overview opens the shared task and workflow diagrams without loading a pri
   assert.match(html,/未共享|不共享/);
   assert.doesNotMatch(html,/Agent 显式回报与本人人工校准计入可信票/);
 });
+
+test('the workshop keeps unmeasured samples, verified use and total coverage distinct', () => {
+  const E = page();
+  const data = JSON.parse(JSON.stringify(sample));
+  const effects = data.effects;
+  data.category_gates = {enabled:false};
+  E.state.liveEvolution = data;
+  effects.delivery_evidence = {total:{delivered:1872,assessable:15,coverage_pct:100*15/1872,unknown:1857,
+    adopted:15,signature_only:15,succeeded:13,failed:2,user_confirmed:0}};
+  effects.metrics[0].live = {value:100,numerator:11,denominator:11,observed:829};
+  const html = E.views.evolution();
+  assert.match(html,/固定入库策略/);
+  assert.match(html,/15 \/ 1,872/);
+  assert.match(html,/11 \/ 11/);
+  assert.match(html,/0.8%/);
+  assert.match(html,/1,857/);
+  assert.match(html,/采用率仅统计可核实的投递/);
+  assert.match(html,/aria-label="新会话与历史回填对比"/);
+  assert.equal((html.match(/class="metric-bar"/g)||[]).length,1);
+  assert.doesNotMatch(html,/0 \/ 0|NaN|Infinity/);
+  effects.delivery_evidence.total = {delivered:0,assessable:0,coverage_pct:null,unknown:0};
+  assert.match(E.effectMetrics.render(),/暂无投递/);
+  assert.doesNotMatch(E.effectMetrics.render(),/effect-ring|NaN|0 \/ 0/);
+  effects.delivery_evidence.total = {delivered:100000,assessable:1,coverage_pct:0.001};
+  assert.match(E.effectMetrics.render(),/&lt;0.01%/);
+  E.state.libraryCtx='peer';
+  E.state.liveEvolution = {...data,owner_id:'peer',is_owner:false};
+  assert.doesNotMatch(E.effectMetrics.render(),/effect-summary|metric-bar|force-gate-review/);
+  E.state.liveEvolution.can_inspect_owner_ops = true;
+  assert.match(E.effectMetrics.render(),/只读/);
+  assert.doesNotMatch(E.effectMetrics.render(),/force-gate-review/);
+});

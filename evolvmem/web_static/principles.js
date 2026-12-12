@@ -118,7 +118,7 @@
     <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
       <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，一键跳入历史对话并聚焦到当时召回位置</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对实际使用</strong><small>分开看助手自报、操作结果和用户确认。多次操作共用一个返回结果时，无法核实的记录保留为未知。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>在历史会话时间线、经验库详情与进化工坊排行同步呈现采用/不适用/成败与反馈说明，支持边看对话边校准</small></div></div>
+      <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>进化工坊先看全部投递的证据覆盖率，再对比新会话与历史回填的已核实样本。可从排行或历史会话核对每次交付并校准。</small></div></div>
     <h3>在 Windows 连接中心检查 Agent</h3>
     <div class="diagram-flow" role="img" aria-label="检查服务端、区分同步状态、筛选待处理项、确认配置后复查">
       <div class="diagram-node"><strong>检查服务端</strong><small>刷新连接，查看响应耗时和服务端返回的记忆、会话数量</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
@@ -168,7 +168,7 @@
       <div class="diagram-node"><strong>最多提醒一条</strong><small>匹配充分才发出，实际交付后按回执记录曝光</small></div></div>
     <h3>效果面板的数字从哪里来</h3>
     <p>“返工观察”比较前后两个 15 天的新会话。每条规则或同类报错在一个会话内只计一次。重复次数除以本期观察总数得到重复比例。分母为零时显示样本不足。比较时还要看任务是否相似、采集是否完整，以及用户是否确认结果。</p>
-    <p>进化工坊按新会话、历史回填分别统计最近 30 天的数据。展开指标可核对数据库来源、分子、分母和时间范围。展示内容包括重复纠正率、重复踩坑率、注入使用率、单条入库的 token 成本和模型通过率。</p>
+    <p>进化工坊按新会话、历史回填分别统计最近 30 天的数据。证据覆盖率按全部投递计算，采用率只看能核实采用情况的投递。近 7 天实时观测与归档记录分开显示。展开面板下方的明细可核对客户端、模型、数据来源和计算方法。展示内容包括重复纠正率、重复踩坑率、注入使用率、单条入库的 token 成本和模型通过率。</p>
     <p>本人可以把全部类别切到人工审核。恢复按规则评估后，从人工档重新累计晋升所需的新增样本。</p>
     <h3>桌面会话如何保存</h3><p>Codex、DSH、Kimi Code 与 Antigravity 在本机保存原文，后台定时上传；其中各 Agent 可通过本机安全代理（<code>evolvmem-bootstrap mcp-proxy --agent &lt;name&gt;</code>）免明文 Token 接入 MCP 工具与经验召回，Antigravity 与 Codex 并配有生命周期钩子自动注入会话上下文。新同事只需从控制台下载 <code>EvolvMem-Setup.exe</code> 并双击运行，发起设备码请求后在浏览器已登录的控制台点击「允许」，安装程序即自动换取设备专属 Token、拉取签名客户端并完成写配置、Credential Manager 凭据、开机自启、桌面与开始菜单快捷方式以及 Antigravity MCP/钩子/规则写入和自检，重启即可使用（亦支持 <code>evolvmem-agent.exe install --token-stdin</code>、<code>setup-agent &lt;antigravity|codex|claude|dsh|kimi|all&gt;</code> 与 <code>uninstall</code>）。启用增量归档的会话从服务器已确认的位置续传。Windows 客户端通过 GUI 托盘启动器（<code>evolvmem-tray.exe --ensure-daemon</code>）静默拉起并守护后台进程，点击托盘图标或桌面快捷方式可打开连接与各 Agent MCP 状态监控窗口（支持服务端实时探测、逐行一键接入/修复 Antigravity/Codex/Claude Code/DSH/Kimi Code、一键接入全部、立即同步与暂停/恢复），避免计划任务弹出控制台或终端窗口，并在升级后自动同步根目录启动器、自动重启托盘图标、自动清理过期旧版本目录及修复旧版守护任务。服务器按内容复用数据块，压缩并加密保存，核对完整长度和摘要后登记版本。断网后从已确认位置恢复；旧队列重试若遇项目归属或序号变化导致的元数据冲突，先经服务器按目标内容摘要只读核验是否已完整归档并支持项目/序号对账，确认落盘后才清理本地待传文件，避免误报积压。历史页按需加载消息和图片，本人可按版本导出原始记录，其中保留工具调用和返回。</p>
     <div class="diagram-flow" role="img" aria-label="桌面聊天先落盘，本机加密保存待传内容，后台上传并核对完整归档回执，再按需整理项目历史；自动整理暂停不影响原文上传">
