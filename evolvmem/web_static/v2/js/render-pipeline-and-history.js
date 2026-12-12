@@ -185,11 +185,11 @@
 
   function placeHistoryRecalls(messages, recalls, block) {
     const beforeMessage = Array.from({ length: (messages ? messages.length : 0) + 1 }, function () { return []; });
-    const unplacedLater = [];
+    const unplacedEarlier = [], unplacedLater = [];
     const unplacedNoClock = [];
     const placedIds = new Set();
     if (!Array.isArray(recalls) || !recalls.length) {
-      return { beforeMessage, unplacedLater, unplacedNoClock, placedIds };
+      return { beforeMessage, unplacedEarlier, unplacedLater, unplacedNoClock, placedIds };
     }
     const msgs = Array.isArray(messages) ? messages : [];
     const msgTs = msgs.map(function (m) { return parseRecallTs(m && m.recorded_at); });
@@ -202,6 +202,10 @@
       if (hasUsableClock) {
         const rts = parseRecallTs(r.delivered_at);
         if (rts != null) {
+          if (block?._startOffset > 0 && rts < validTs[0]) {
+            unplacedEarlier.push(r);
+            return;
+          }
           let targetIdx = -1;
           for (let i = 0; i < msgs.length; i++) {
             if (msgTs[i] != null && msgTs[i] >= rts) { targetIdx = i; break; }
@@ -222,6 +226,10 @@
       }
       if (Array.isArray(r.evidence_lines) && r.evidence_lines.length && msgs.length) {
         const ord = Number(r.evidence_lines[0]);
+        if (block?._startOffset > 0 && ord < msgs[0].ordinal) {
+          unplacedEarlier.push(r);
+          return;
+        }
         const idx = msgs.findIndex(function (m) { return Number.isInteger(m.ordinal) && m.ordinal >= ord; });
         if (idx >= 0) {
           beforeMessage[idx].push(r);
@@ -231,7 +239,7 @@
       }
       unplacedNoClock.push(r);
     });
-    return { beforeMessage, unplacedLater, unplacedNoClock, placedIds };
+    return { beforeMessage, unplacedEarlier, unplacedLater, unplacedNoClock, placedIds };
   }
   E.placeHistoryRecalls = placeHistoryRecalls;
 
@@ -445,7 +453,7 @@
     const title = function (entry) { return esc(E.historyBlockTitle(entry)); };
     const unassigned = Number.isInteger(s.liveHistory?.unassigned_count) ? s.liveHistory.unassigned_count : null;
 
-    const help = `<details class="history-help"><summary>阅读说明</summary><div class="history-help-body"><p>支持在「按业务项目」与「按工作区文件夹」两种视角间切换：业务项目视图将同一平台分散在不同目录、别名和早期快照的会话聚合呈现，且不修改底层原始物理目录记录。</p><p>按工作区文件夹查看时，以 Codex 实际工作文件夹等原始路径区分同名目录。无可靠工作文件夹的会话可在未归属片段里查找。</p><p>有明确时区的时间统一显示北京时间（UTC+8）；来源时区未注明时保留原值。入库时间不代表原对话发生时间。</p>${prod ? "<p>当前读取所选用户历史库；设备库切换未接入。完整归档覆盖和检索分项评分需另行核验。</p>" : ""}</div></details>`;
+    const help = `<details class="history-help"><summary>阅读说明</summary><div class="history-help-body"><p>打开会话时直接显示最新消息。向上翻到顶部可加载更早消息，点「回到最新」可返回最后一条。</p><p>支持在「按业务项目」与「按工作区文件夹」两种视角间切换：业务项目视图将同一平台分散在不同目录、别名和早期快照的会话聚合呈现，且不修改底层原始物理目录记录。</p><p>按工作区文件夹查看时，以 Codex 实际工作文件夹等原始路径区分同名目录。无可靠工作文件夹的会话可在未归属片段里查找。</p><p>有明确时区的时间统一显示北京时间（UTC+8）；来源时区未注明时保留原值。入库时间不代表原对话发生时间。</p>${prod ? "<p>当前读取所选用户历史库；设备库切换未接入。完整归档覆盖和检索分项评分需另行核验。</p>" : ""}</div></details>`;
     const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
     const histTitle = prod ? (foreign ? ("历史会话 · " + esc(E.currentLibraryLabel())) : "历史会话") : "历史会话 · 离线演示";
     const readonlyNote = foreign
@@ -681,6 +689,7 @@
     let reader = '<p class="history-empty">从左侧选择会话，阅读原文。</p>';
     if (block) {
       const messages = E.historyMessages(block), count = messages.length;
+      const start = block._startOffset || 0;
       const recalls = Array.isArray(block.experienceRecalls) ? block.experienceRecalls : [];
       const placement = placeHistoryRecalls(messages, recalls, block);
       const recallToolbarHtml = renderHistoryRecallToolbar(recalls, block);
@@ -728,13 +737,17 @@
         const role = m.role === "assistant" ? "助手" : m.role === "user" ? "用户" : m.role || "消息";
         const roleCls = m.role === "assistant" ? "assistant" : m.role === "user" ? "user" : "";
         const basis = m.time_basis || block.timeBasis;
-        feedHtml += `<div class="chat-bubble ${roleCls}" data-message-index="${i}"><div class="chat-meta"><div class="chat-role">${esc(role)}</div><span class="chat-time">${basis === "archive_fallback" ? "入库时间：" : "记录时间："}${esc(E.formatHistoryTime(m.recorded_at))}</span></div><div class="history-message">${E.renderHistoryMessage(m, block)}</div></div>`;
+        feedHtml += `<div class="chat-bubble ${roleCls}" data-message-index="${start + i}"><div class="chat-meta"><div class="chat-role">${esc(role)}</div><span class="chat-time">${basis === "archive_fallback" ? "入库时间：" : "记录时间："}${esc(E.formatHistoryTime(m.recorded_at))}</span></div><div class="history-message">${E.renderHistoryMessage(m, block)}</div></div>`;
       });
       const tailHtml = renderPlacedGroup(placement.beforeMessage[messages.length]);
       if (tailHtml) flushSkip();
       feedHtml += tailHtml;
       flushSkip();
 
+      const earlier = placement.unplacedEarlier.length;
+      const earlierBanner = earlier
+        ? `<div class="hist-recall-later-banner"><span>更早的消息中还有 ${earlier} 次召回</span><button type="button" class="btn btn-sm" data-act="hist-load-all-recalls" data-id="${esc(block.id)}" ${block._turnsLoading ? "disabled" : ""}>加载更早召回</button></div>`
+        : "";
       const laterBanner = placement.unplacedLater.length > 0
         ? `<div class="hist-recall-later-banner"><span>还有 <strong>${esc(placement.unplacedLater.length)}</strong> 次召回位于后续未加载消息中</span><button type="button" class="btn btn-sm" data-act="hist-load-all-recalls" data-id="${esc(block.id)}" ${block._turnsLoading ? "disabled" : ""}>${block._turnsLoading ? "正在加载…" : "加载后续召回"}</button></div>`
         : "";
@@ -742,15 +755,26 @@
         ? `<details class="hist-recall-noclock"><summary>另有 ${esc(placement.unplacedNoClock.length)} 条召回因原消息缺少独立时间戳，请点击上方「召回目录 (${esc(recalls.length)})」查看与校准</summary><div style="margin-top:8px">${placement.unplacedNoClock.map(function (r) { return renderHistoryInlineRecallGroup([r], s.histFocusRecallId); }).join("")}</div></details>`
         : "";
 
+      const progress = `已显示 ${count}${block.messageCount == null ? "" : " / " + esc(block.messageCount)} 条消息`;
+      const loadLabel = block._turnsLoading ? "正在加载…" : block._turnsError ? "重试加载"
+        : start ? "加载更早消息" : count ? "加载更多消息" : "加载消息";
+      const pagination = `<div class="history-pagination" role="status"><span>${progress}</span>
+        ${block._turnsError ? `<span class="history-load-error">${esc(block._turnsError)}</span>` : ""}
+        ${start || block._hasMore || !block._turnsLoaded
+          ? `<button type="button" class="btn btn-sm" data-act="history-load-more" data-id="${esc(block.id)}" ${block._turnsLoading ? "disabled" : ""}>${loadLabel}</button>`
+          : ""}</div>`;
+      const latest = count > 1 && !contextOnly && !block._hasMore
+        ? '<button type="button" class="btn btn-ghost btn-sm" data-act="history-latest">回到最新</button>' : "";
       const blockProjObj = block.project ? projByKey.get(block.project) : null;
       const blockProjTitle = block.projectDisplayName || (blockProjObj && blockProjObj.title) || "";
       const readerProjChip = isGlobalSearchMode && block.project && blockProjTitle
         ? `<button type="button" class="hist-reader-proj-btn" data-act="hist-enter-project" data-key="${esc(block.project)}" title="清空搜索并进入该${unit}">所属${unit}：${esc(blockProjTitle)} →</button>`
         : "";
-      reader = `<div class="history-reader-head"><h2 class="prose-lead" title="${heading}">${heading}</h2><div class="history-reader-meta">${readerProjChip}${block.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${block.messageCount == null ? "消息数未记录" : esc(block.messageCount) + " 条消息"}</span><span>${block.timeBasis === "archive_fallback" ? "入库时间：" : "最近记录："}${esc(E.formatHistoryTime(block.lastAt))}</span>${E.renderHistoryRelations(block)}<button type="button" class="btn btn-ghost btn-sm" data-act="history-source-info" data-id="${esc(block.id)}">来源与记录信息</button></div></div>
-      ${recallToolbarHtml}${rawVersions}<div id="history-reader-scroll" class="history-reader-scroll" data-block-id="${esc(block.id)}"><div class="chat-feed">
+      reader = `<div class="history-reader-head"><h2 class="prose-lead" title="${heading}">${heading}</h2><div class="history-reader-meta">${readerProjChip}${block.threadKind === "fork" ? "<span>用户分支</span>" : ""}<span>${block.messageCount == null ? "消息数未记录" : esc(block.messageCount) + " 条消息"}</span><span>${block.timeBasis === "archive_fallback" ? "入库时间：" : "最近记录："}${esc(E.formatHistoryTime(block.lastAt))}</span>${E.renderHistoryRelations(block)}${latest}<button type="button" class="btn btn-ghost btn-sm" data-act="history-source-info" data-id="${esc(block.id)}">来源与记录信息</button></div></div>
+      ${recallToolbarHtml}${rawVersions}<div id="history-reader-scroll" class="history-reader-scroll" data-block-id="${esc(block.id)}" data-start="${block._turnsLoaded ? start : ""}" data-revision="${esc(block._turnsRevision || "")}">
+      ${start ? pagination + earlierBanner : ""}<div class="chat-feed">
       ${feedHtml || (block.threadKind === "fork" && block._turnsLoaded && !block._turnsError ? '<p class="history-empty">此分支还没有独立消息。</p>' : "")}
-      </div>${laterBanner}${noClockNote}<div class="history-pagination" role="status"><span>已显示 ${count}${block.messageCount == null ? "" : " / " + esc(block.messageCount)} 条消息${block._hasMore === false ? " · 已到末尾" : ""}</span>${block._turnsError ? `<span class="history-load-error">${esc(block._turnsError)}</span>` : ""}${block._hasMore || !block._turnsLoaded ? `<button type="button" class="btn btn-sm" data-act="history-load-more" data-id="${esc(block.id)}" ${block._turnsLoading ? "disabled" : ""}>${block._turnsLoading ? "正在加载…" : block._turnsError ? "重试加载" : count ? "加载更多消息" : "加载消息"}</button>` : ""}</div></div>`;
+      </div>${laterBanner}${noClockNote}${start ? "" : pagination}</div>`;
     }
     const showProjModeBar = isProjGrp && selected && s.histScope === "projects";
     const memMode = showProjModeBar && !isGlobalSearchMode && s.histProjectMode === "memories";

@@ -446,6 +446,49 @@
   let lastRenderLibrary = null;
   let pendingRenderOpts = null;
 
+  function rememberReader(reader) {
+    if (!reader) return null;
+    const first = reader.querySelector("[data-message-index]");
+    const expanded = new Map();
+    for (const el of reader.querySelectorAll("details[open]")) {
+      const bubble = el.closest("[data-message-index]");
+      if (bubble) expanded.set(bubble.dataset.messageIndex, Array.from(bubble.querySelectorAll("details"), d => d.open));
+    }
+    return {
+      ...reader.dataset, y: reader.scrollTop, expanded,
+      noteOpen: reader.querySelector(".hist-recall-noclock")?.open,
+      first: first?.dataset.messageIndex,
+      top: first && first.getBoundingClientRect().top - reader.getBoundingClientRect().top
+    };
+  }
+
+  function restoreReader(reader, previous, options) {
+    if (!reader || reader.dataset.start === "") return;
+    const same = previous && previous.blockId === reader.dataset.blockId &&
+      previous.start !== "" && previous.revision === reader.dataset.revision;
+    if (same) {
+      for (const [index, open] of previous.expanded) {
+        reader.querySelectorAll(`[data-message-index="${index}"] details`).forEach((el, i) => { el.open = !!open[i]; });
+      }
+      const note = reader.querySelector(".hist-recall-noclock");
+      if (note) note.open = !!previous.noteOpen;
+      reader.scrollTop = previous.y;
+    }
+    const prepend = same && Number(reader.dataset.start) < Number(previous.start);
+    if (options.focusRecall || (same && !options.openLatest && !prepend)) return;
+    // The workspace decorates and collapses recall cards after renderAll.
+    // Measure the final layout before paint, without moving the other columns.
+    queueMicrotask(() => {
+      if (!reader.isConnected) return;
+      if (prepend && previous.first != null) {
+        const anchor = reader.querySelector(`[data-message-index="${previous.first}"]`);
+        if (anchor) reader.scrollTop += anchor.getBoundingClientRect().top - reader.getBoundingClientRect().top - previous.top;
+      } else {
+        reader.scrollTop = reader.scrollHeight;
+      }
+    });
+  }
+
   E.renderAll = function (opts) {
     if (typeof root.document === "undefined") return;
     const doc = root.document;
@@ -482,9 +525,7 @@
       const oldSplitList = doc.getElementById("split-list-scroll");
       const oldStage = mainEl.querySelector?.(".stage-scroll");
       const same = mainEl.dataset.historyLibrary === s.libraryCtx;
-      const previous = oldReader && same
-        ? { id: oldReader.dataset.blockId, y: oldReader.scrollTop, open: Array.from(oldReader.querySelectorAll("details")).map(function (x) { return x.open; }) }
-        : null;
+      const previous = same ? rememberReader(oldReader) : null;
       const projY = o.resetProjScroll ? 0 : (oldProj && same ? oldProj.scrollTop : 0);
       const listY = o.resetListScroll ? 0 : (oldList && same ? oldList.scrollTop : 0);
       const splitListY = oldSplitList && same ? oldSplitList.scrollTop : 0;
@@ -551,10 +592,7 @@
       lastRenderLibrary = s.libraryCtx;
 
       const nextReader = doc.getElementById("history-reader-scroll");
-      if (nextReader && previous && nextReader.dataset.blockId === previous.id) {
-        nextReader.querySelectorAll("details").forEach(function (el, i) { el.open = !!previous.open[i]; });
-        nextReader.scrollTop = previous.y;
-      }
+      restoreReader(nextReader, previous, o);
       const nextProj = doc.getElementById("history-proj-scroll"); if (nextProj) nextProj.scrollTop = projY;
       const nextList = doc.getElementById("history-list-scroll"); if (nextList) nextList.scrollTop = listY;
       const nextSplitList = doc.getElementById("split-list-scroll"); if (nextSplitList && !o.onlyDetail) nextSplitList.scrollTop = splitListY;
@@ -850,6 +888,20 @@
       const srcMap = { block_override: "手工单条归属", workspace_binding: "工作目录绑定", project_alias: "同义项目别名合并", direct_project: "原始项目登记", unassigned: "未归属" };
       const attrNote = isProjGrp ? `<dt>业务项目归属</dt><dd>${esc(p?.title || (b.relatedOnly ? "关联记录" : "未归属"))}${b.attributionSource ? `（${esc(srcMap[b.attributionSource] || b.attributionSource)}）` : ""}</dd>` : `<dt>文件夹</dt><dd>${esc(p?.title || (b.relatedOnly ? "关联记录未返回文件夹" : "未归属"))}</dd>`;
       E.openModal("来源与记录信息", `<dl class="history-source-fields">${attrNote}<dt>原始工作目录</dt><dd>${esc(b.originWorkspacePath || b.workspacePath || p?.workspacePath || b.originWorkspaceName || "没有可靠目录信息")}</dd><dt>归档指针</dt><dd class="mono">${esc(b.sourceRef || b.id)}</dd>${lineage}<dt>${b.timeBasis === "archive_fallback" ? "归档入库时间" : "记录开始"}</dt><dd>${esc(E.formatHistoryTime(b.firstAt))}</dd><dt>最近记录</dt><dd>${esc(E.formatHistoryTime(b.lastAt))}</dd></dl><p class="muted">${b.timeBasis === "archive_fallback" ? "原对话时间未保留；入库时间不能代替发生时间。" : "有明确时区的时间统一显示北京时间；未注明时区的来源保留原值。"}</p><p class="muted">当前接口未提供可核验的分项检索评分，此处只展示已读取的来源信息。</p>`);
+      return false;
+    }
+    function openLatest(block) {
+      if (s.apiMode !== "live" || !E.api || !block || block._turnsLoading) return;
+      E.api.loadBlockTurns(block.id, false, true).then(function () {
+        if (current() && s.selectedBlockId === block.id && s.historyBlocks.includes(block)) {
+          E.renderAll({ onlyDetail: true });
+        }
+      });
+    }
+    if (act === "history-latest") {
+      const reader = root.document.getElementById("history-reader-scroll");
+      if (reader) reader.scrollTop = reader.scrollHeight;
+      openLatest(s.historyBlocks.find(b => b.id === s.selectedBlockId));
       return false;
     }
     if (act === "history-load-more") {
@@ -1264,8 +1316,8 @@
       s.histFocusRecallId = null;
       s.histRecallContextOnly = false;
       const inGlobalSearch = !!(s.histQuery || "").trim() && s.histScope === "projects" && s.histSearchRange === "all" && !s.histSearchProjectFilter;
-      if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { if (current()) E.renderAll({ onlyDetail: true }); });
-      pendingRenderOpts = inGlobalSearch ? {} : { onlyDetail: true }; return true;
+      openLatest(s.historyBlocks.find(b => b.id === ds.id));
+      pendingRenderOpts = { onlyDetail: !inGlobalSearch, openLatest: true }; return true;
     }
     if (act.startsWith("wf-")) return E.workflows.act(act, ds);
     if (act === "hb-preview" || act === "hb-confirm") return E.handbook.act(act);
@@ -1640,7 +1692,7 @@
       if (s.apiMode === "live" && E.api && typeof E.api.ensureHistoryRecallLoaded === "function") {
         E.api.ensureHistoryRecallLoaded(block.id, targetId).then(function (placed) {
           if (!current()) return;
-          E.renderAll({ onlyDetail: true });
+          E.renderAll({ onlyDetail: true, focusRecall: placed });
           focusInlineRecallCard(targetId);
           if (!placed) E.toast("该召回所在轮次暂无精确时间戳，可在「召回目录」核对", "info");
         });
@@ -1659,7 +1711,7 @@
       if (block && s.apiMode === "live" && E.api && typeof E.api.ensureHistoryRecallLoaded === "function") {
         E.api.ensureHistoryRecallLoaded(block.id, targetId).then(function (placed) {
           if (!current()) return;
-          E.renderAll({ onlyDetail: true });
+          E.renderAll({ onlyDetail: true, focusRecall: placed });
           focusInlineRecallCard(targetId);
           if (!placed) E.toast("原消息缺少独立时间戳，请点击工具栏右侧或折叠区查看", "info");
         });

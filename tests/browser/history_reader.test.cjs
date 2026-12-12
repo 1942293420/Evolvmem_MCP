@@ -36,7 +36,81 @@ test('folder stays visible during search and unassigned count uses server metada
   const E=client();E.state.histQuery='word';E.state.liveHistory={unassigned_count:161};
   const html=E.views.history();assert.match(html,/id="hist-project-picker"/);assert.match(html,/未归属片段<\/span><strong>161/);assert.doesNotMatch(html,/&amp;#x20;Fixture/);
 });
-test('116 messages load in contiguous pages without duplicates and retry preserves already read content',async()=>{
+test('latest page uses the server offset and older pages stop exactly at the first message',async()=>{
+  const calls=[];
+  const E=client(async url=>{
+    const p=new URL(url,'http://fixture').searchParams, limit=Number(p.get('limit'));
+    const offset=p.get('tail')==='1'?206-limit:Number(p.get('offset'));
+    calls.push([p.get('tail'),offset,limit,p.get('expected_revision')]);
+    const messages=Array.from({length:limit},(_,i)=>({ordinal:i+offset,role:'user',content:String(i+offset)}));
+    return {status:200,json:async()=>({ok:true,total_messages:206,offset,messages,indexed_revision:'rev1',has_more:offset+limit<206,next_offset:offset+limit})};
+  });
+  await E.api.loadBlockTurns('block');
+  const block=E.state.historyBlocks[0];
+  assert.deepEqual(calls,[['1',166,40,null]]);
+  assert.equal(block.messages.at(-1).ordinal,205);
+  assert.equal(block.messageCount,206);
+  const html=E.views.history();
+  assert.ok(html.indexOf('加载更早消息')>=0 && html.indexOf('加载更早消息')<html.indexOf('data-message-index="166"'));
+  for(let i=0;i<6;i++)await E.api.loadBlockTurns('block',true);
+  assert.deepEqual(calls.slice(1),[126,86,46,6,0].map(n=>[null,n,n===0?6:40,'rev1']));
+  assert.deepEqual(Array.from(block.messages,m=>m.ordinal),Array.from({length:206},(_,i)=>i));
+  assert.doesNotMatch(E.views.history(),/data-act="history-load-more"/);
+});
+test('reopening keeps loaded pages until a newer archive replaces them',async()=>{
+  let total=80;
+  const E=client(async url=>{
+    const p=new URL(url,'http://fixture').searchParams;
+    const offset=p.has('tail')?total-40:Number(p.get('offset'));
+    return {status:200,json:async()=>({ok:true,offset,total_messages:total,indexed_revision:'rev'+total,has_more:offset+40<total,
+      messages:Array.from({length:40},(_,i)=>({ordinal:i+offset,role:'user',content:'message'}))})};
+  });
+  const block=E.state.historyBlocks[0];
+  await E.api.loadBlockTurns('block');
+  await E.api.loadBlockTurns('block',true);
+  await E.api.loadBlockTurns('block',false,true);
+  assert.equal(block.messages.length,80);
+  total++;
+  await E.api.loadBlockTurns('block',false,true);
+  assert.equal(block._startOffset,41);assert.equal(block.messages.at(-1).ordinal,80);
+  assert.equal(block._turnsRevision,'rev81');
+});
+test('failed prepend is retryable and a revision conflict on the partial first page refreshes the tail',async()=>{
+  let n=0;
+  const E=client(async url=>{
+    const p=new URL(url,'http://fixture').searchParams;
+    n++;
+    if(n===2)return {status:503,json:async()=>({ok:false})};
+    if(n===3)return {status:409,json:async()=>({ok:false,error:'history_revision_changed'})};
+    const revision=n===1?'old':'new',offset=n===1?3:4;
+    return {status:200,json:async()=>({ok:true,offset,total_messages:offset+40,indexed_revision:revision,has_more:false,
+      messages:Array.from({length:40},(_,i)=>({ordinal:i+offset,role:'assistant',content:revision+' '+i})),
+      experience_recalls:[{id:17,evidence_lines:[1]}],tail:p.get('tail')})};
+  });
+  await E.api.loadBlockTurns('block');
+  const block=E.state.historyBlocks[0], old=block.messages;
+  assert.equal(E.placeHistoryRecalls(old,block.experienceRecalls,block).placedIds.size,0);
+  await E.api.loadBlockTurns('block',true);
+  assert.equal(block.messages,old);assert.match(E.views.history(),/重试加载/);
+  await E.api.loadBlockTurns('block',true);
+  assert.equal(n,4);assert.equal(block.messages.length,40);assert.equal(block.messages[0].content,'new 0');
+  assert.equal(block._turnsError,null);assert.equal(block._startOffset,4);
+});
+test('older recall is not attached to the first visible bubble, jumping to it reads earlier messages',async()=>{
+  const E=client(async url=>{
+    const tail=new URL(url,'http://fixture').searchParams.has('tail');
+    const offset=tail?40:0;
+    return {status:200,json:async()=>({ok:true,offset,total_messages:80,indexed_revision:'r',has_more:!tail,
+      messages:Array.from({length:40},(_,i)=>({ordinal:i+offset,role:'user',recorded_at:new Date((i+offset)*60000).toISOString(),content:'text'})),
+      experience_recalls:[{id:17,delivered_at:new Date(3*60000).toISOString()}]})};
+  });
+  await E.api.loadBlockTurns('block');
+  const block=E.state.historyBlocks[0];
+  assert.equal(E.placeHistoryRecalls(block.messages,block.experienceRecalls,block).placedIds.size,0);
+  assert.equal(await E.api.ensureHistoryRecallLoaded('block',17),true);
+  assert.equal(E.placeHistoryRecalls(block.messages,block.experienceRecalls,block).beforeMessage[3][0].id,17);
+});
+test('legacy forward responses load in contiguous pages without duplicates and retry preserves already read content',async()=>{
   let fail=false;const urls=[];
   const E=client(async url=>{
     urls.push(url);const p=new URL(url,'http://fixture').searchParams, offset=Number(p.get('offset')||0),limit=Number(p.get('limit'));

@@ -359,7 +359,7 @@
           '<strong>' + st.title + '</strong><span class="pipeline-node-desc">' + st.desc + '</span></button>';
       }).join("") + '</div></section>' +
       '<div class="overview-help-strip">' +
-      '<details class="panel overview-help" aria-label="会话阅读与文件夹管理说明"><summary>会话阅读与文件夹管理</summary><p>可按文件夹、关键词与北京时间的最近记录日筛选。打开结果后读取完整会话，消息按真实角色展示，系统注入默认折叠。移入回收站会影响整个文件夹，确认页面显示完整影响数量。</p></details>' +
+      '<details class="panel overview-help" aria-label="会话阅读与文件夹管理说明"><summary>会话阅读与文件夹管理</summary><p>可按文件夹、关键词与北京时间的最近记录日筛选。打开会话后先看到最新消息，向上翻到顶部可加载更早的记录。消息按真实角色展示，系统注入默认折叠。移入回收站会影响整个文件夹，确认页面显示完整影响数量。</p></details>' +
       (E.session ? '<details class="panel overview-help"><summary>登录与知识库访问</summary><p>通过飞书登录总控台，沿用内部账号绑定与权限，打开获授权的知识库。退出或权限失效后隐藏资料；同一用户重新登录后回到当前页面。</p></details>' : "") +
       '</div></div>';
   };

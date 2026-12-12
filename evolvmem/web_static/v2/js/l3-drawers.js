@@ -26,7 +26,7 @@
     const placement = typeof E.placeHistoryRecalls === "function"
       ? E.placeHistoryRecalls(E.historyMessages ? E.historyMessages(block) : (block.messages || []), recalls, block)
       : { placedIds: new Set(), unplacedLater: [] };
-    const laterSet = new Set((placement.unplacedLater || []).map(function (r) { return r.id; }));
+    const unloaded = new Set([...(placement.unplacedEarlier || []), ...placement.unplacedLater].map(r => r.id));
     const f = filter || E.state.histRecallDrawerFilter || "all";
     const tabs = [
       ["all", "全部 (" + recalls.length + ")"],
@@ -48,7 +48,7 @@
     const rows = filtered.map(function (r, idx) {
       const L = deliveryLabels(r);
       const isPlaced = placement.placedIds.has(r.id);
-      const isLater = laterSet.has(r.id);
+      const needsPage = unloaded.has(r.id);
       const sameLib = !r.owner_id || r.owner_id === E.state.libraryCtx;
       const titleText = r.problem || (r.has_note ? "查看经验原文" : "经验原文暂不可用");
       const titleHtml = r.has_note && sameLib
@@ -57,7 +57,7 @@
       const matchMeta = typeof E.formatMatchMeta === "function" ? E.formatMatchMeta(r) : "";
       const refPreview = (r.solution || r.reusable_experience || "").trim();
       const jumpBtn = '<button type="button" class="btn btn-sm btn-primary" data-act="jump-history-recall" data-id="' + esc(r.id) + '">' +
-        (isPlaced ? "跳到该轮对话 →" : isLater ? "加载并跳到该轮 →" : "高亮记录") + "</button>";
+        (isPlaced ? "跳到该轮对话 →" : needsPage ? "加载并跳到该轮 →" : "高亮记录") + "</button>";
       const extraActions = (!isPlaced && typeof E.renderHistoryRecallActions === "function")
         ? E.renderHistoryRecallActions(r, "hist-drawer-note") : "";
       return '<article class="hist-recall-drawer-row" data-history-recall-drawer-row="' + esc(r.id) + '">' +

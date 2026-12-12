@@ -127,7 +127,7 @@
     const heading=filesHeading.exec(decoded);
     const looksWrapped=heading && /^##[ \t]+\S/.test(decoded.slice(heading[0].length));
     if (looksWrapped || !value || value===block.id) {
-      for (const msg of E.historyMessages(block)) {
+      for (const msg of block._startOffset > 0 ? [] : E.historyMessages(block)) {
         if (msg.role!=='user') continue;
         const parsed=parseMessage(msg);
         const recovered=envelopeTitle(parsed);

@@ -641,32 +641,53 @@
       }
     },
 
-    async loadBlockTurns(blockId, more) {
+    async loadBlockTurns(blockId, more, refreshLatest=false) {
       const requestScope=requestContext(), s=E.state;
       if(s.apiMode!=="live" || !blockId)return;
       const blk=s.historyBlocks.find(b=>b.id===blockId);
-      if(!blk || blk._turnsLoading || (more && blk._hasMore===false))return;
-      if(!more && blk._turnsLoaded)return;
-      let offset=more && blk._turnsLoaded?(blk._nextOffset || 0):0;
+      if(!blk || blk._turnsLoading)return;
+      if(!more && blk._turnsLoaded && !refreshLatest)return;
+      let extend=!!(more && blk._turnsLoaded);
+      const start=blk._startOffset || 0;
+      if(extend && !start && !blk._hasMore)return;
       const limit=40;
       const valid=()=>currentRequest(requestScope) && s.historyBlocks.includes(blk);
       blk._turnsLoading=true;blk._turnsError=null;
       try {
-        const pageRequest=(position,revision)=>req("GET", "/history"+qs({view:"turns",block_id:blockId,owner_id:s.libraryCtx===s.ownerId?"":s.libraryCtx,limit,offset:position,expected_revision:revision}),undefined,valid,{preserveOnError:true});
-        let res=await pageRequest(offset,offset?blk._turnsRevision:undefined);
-        if(valid() && offset && res.status===409 && res.data?.error==="history_revision_changed") {
-          offset=0;
-          res=await pageRequest(0,undefined);
+        const pageRequest=page=>req("GET", "/history"+qs({view:"turns",block_id:blockId,owner_id:s.libraryCtx===s.ownerId?"":s.libraryCtx,...page}),undefined,valid,{preserveOnError:true});
+        // The server counts and reads the tail in one snapshot. An older page must
+        // end exactly at start, including a partial page at the beginning.
+        const latest={tail:1,offset:0,limit};
+        const offset=start?Math.max(0,start-limit):blk._nextOffset;
+        let res=await pageRequest(extend
+          ? {offset,limit:start?start-offset:limit,expected_revision:blk._turnsRevision}
+          : latest);
+        if(valid() && extend && res.status===409 && res.data?.error==="history_revision_changed") {
+          extend=false;
+          res=await pageRequest(latest);
         }
         if(!valid())return;
         if(res.status!==200 || !res.data.ok || res.data.pg_connected===false || !Array.isArray(res.data.messages)) {
+          if(refreshLatest && blk._turnsLoaded && s.selectedBlockId===blockId) {
+            E.toast("暂时无法检查新消息，保留已读取的对话。","warn");return;
+          }
           blk._turnsError="消息读取失败，已显示内容保留，请重试。";return;
         }
+        // Keep earlier pages when reopening an unchanged conversation.
+        if(refreshLatest && blk._turnsLoaded && blk._turnsRevision &&
+           blk._turnsRevision===res.data.indexed_revision && blk.messageCount===res.data.total_messages)return;
         const page=res.data.messages;
+        const pageStart=res.data.offset ?? (extend?offset:0);
+        if(!Number.isSafeInteger(pageStart) || pageStart<0 ||
+           (extend && (pageStart!==offset || (start && pageStart+page.length!==start)))) {
+          blk._turnsError="消息位置已变化，请重试。";return;
+        }
         blk._turnsRevision=res.data.indexed_revision;
         Object.assign(blk, historyRelations(res.data));
         if (Number.isInteger(res.data.total_messages)) blk.messageCount=res.data.total_messages;
-        blk.messages=offset?(blk.messages || []).concat(page):page;
+        if(!extend) blk.messages=page;
+        else if(start) blk.messages=page.concat(blk.messages);
+        else blk.messages=blk.messages.concat(page); // Forward-only legacy responses.
         blk.timeBasis=res.data.time_basis || blk.timeBasis || null;
         blk.transcript=blk.messages.map(m=>(m.role==="assistant"?"助手":m.role==="user"?"用户":m.role || "消息")+"："+String(m.content || ""));
         blk.transcriptTimes=blk.messages.map(m=>m.recorded_at ?? null);
@@ -676,11 +697,14 @@
           if (res.data.experience_recalls.length) {
             blk.recallSummary = recomputeRecallSummary(res.data.experience_recalls);
           }
-        } else if (!offset && blk.experienceRecalls === undefined) {
+        } else if (!extend) {
           blk.experienceRecalls = [];
         }
-        blk._nextOffset=Number.isInteger(res.data.next_offset)?res.data.next_offset:offset+page.length;
-        blk._hasMore=typeof res.data.has_more==="boolean"?res.data.has_more:page.length===limit;
+        blk._startOffset=extend && !start?0:pageStart;
+        if(!extend || !start) {
+          blk._nextOffset=res.data.next_offset ?? pageStart+page.length;
+          blk._hasMore=res.data.has_more ?? page.length===limit;
+        }
         blk._turnsLoaded=true;
       } finally {blk._turnsLoading=false;}
     },
@@ -1507,7 +1531,7 @@
         const p = E.placeHistoryRecalls(E.historyMessages(blk), blk.experienceRecalls || [], blk);
         return p.placedIds.has(Number(recallId));
       };
-      for (let i = 0; i < 12 && blk._hasMore === true && !blk._turnsError && !isPlaced(); i++) {
+      for (let i = 0; i < 12 && (blk._startOffset>0 || blk._hasMore) && !blk._turnsError && !isPlaced(); i++) {
         await this.loadBlockTurns(blockId, true);
         if (!currentRequest(scope)) return false;
       }
@@ -1519,16 +1543,16 @@
       if (s.apiMode !== "live" || !blockId) return false;
       const blk = (s.historyBlocks || []).find(function (b) { return b.id === blockId; });
       if (!blk) return false;
-      const hasLater = function () {
+      const hasUnloaded = function () {
         if (typeof E.placeHistoryRecalls !== "function") return false;
         const p = E.placeHistoryRecalls(E.historyMessages(blk), blk.experienceRecalls || [], blk);
-        return p.unplacedLater.length > 0;
+        return p.unplacedEarlier.length > 0 || p.unplacedLater.length > 0;
       };
-      for (let i = 0; i < 12 && blk._hasMore === true && !blk._turnsError && hasLater(); i++) {
+      for (let i = 0; i < 12 && (blk._startOffset>0 || blk._hasMore) && !blk._turnsError && hasUnloaded(); i++) {
         await this.loadBlockTurns(blockId, true);
         if (!currentRequest(scope)) return false;
       }
-      return !hasLater();
+      return !hasUnloaded();
     },
 
     async openHistorySession(sessionId, projectHint, focusImpressionId, historyOwner) {
@@ -1586,11 +1610,12 @@
       s.selectedBlockId = blk.block_id;
       await this.loadBlockTurns(blk.block_id);
       if (!currentRequest(scope)) return null;
+      let focusRecall = false;
       if (s.histFocusRecallId) {
-        await this.ensureHistoryRecallLoaded(blk.block_id, s.histFocusRecallId);
+        focusRecall = await this.ensureHistoryRecallLoaded(blk.block_id, s.histFocusRecallId);
         if (!currentRequest(scope)) return null;
       }
-      E.renderAll();
+      E.renderAll({ focusRecall, openLatest: !focusRecall });
       if (s.histFocusRecallId && typeof root.document !== "undefined") {
         const card = root.document.getElementById("hist-recall-" + s.histFocusRecallId);
         if (card && typeof card.scrollIntoView === "function") {

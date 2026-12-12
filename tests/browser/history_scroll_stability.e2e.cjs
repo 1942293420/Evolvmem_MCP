@@ -19,9 +19,28 @@ const server = http.createServer((req, res) => {
       if (view === 'projects') data.projects = [{ project: 'workspace-fixture', display_name: 'Synthetic folder', workspace_path: '/synthetic/folder', block_count: 120 }];
       if (view === 'trash') data.items = [];
       if (view === 'project') data.blocks = Array.from({ length: 120 }, (_, i) => ({ block_id: 'block-' + i, title: 'Synthetic conversation ' + i, turn_count: 120 }));
-      if (view === 'turns') data.messages = Array.from({ length: 120 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'SYNTHETIC MESSAGE ' + i + ' ' + 'Isolated scrolling fixture text. '.repeat(35) }));
+      if (view === 'turns') {
+        const id = url.searchParams.get('block_id'), total = id === 'block-2' ? 3 : 206;
+        const limit = Number(url.searchParams.get('limit'));
+        const offset = url.searchParams.get('tail') === '1' ? Math.max(0,total-limit) : Number(url.searchParams.get('offset'));
+        const end = Math.min(total,offset+limit);
+        Object.assign(data,{total_messages:total,offset,next_offset:end,has_more:end<total,indexed_revision:id+'-v1'});
+        data.messages = Array.from({length:end-offset}, (_,i) => ({
+          ordinal:offset+i, role:(offset+i)%2?'assistant':'user',
+          content:'第 '+(offset+i+1)+' 条消息 · '+id+'\n'+'这是一段用于核对阅读位置的模拟对话。'.repeat(4),
+          recorded_at:new Date(Date.UTC(2026,11,12,8,offset+i)).toISOString()
+        }));
+        if (!offset || url.searchParams.has('tail')) data.experience_recalls = [
+          {id:8,delivered_at:'2026-12-12T10:22:00Z'},
+          {id:9,delivered_at:'2026-12-12T11:10:00Z'}
+        ];
+      }
     }
     res.setHeader('Content-Type', 'application/json'); return res.end(JSON.stringify(data));
+  }
+  if (url.pathname === '/principles.js') {
+    res.setHeader('Content-Type','text/javascript');
+    return res.end(fs.readFileSync(path.resolve(assets,'../principles.js')));
   }
   const rel = url.pathname === '/v2/' ? 'index.html' : url.pathname.replace(/^\/v2\//, '');
   const file = path.resolve(assets, rel);
@@ -38,6 +57,49 @@ const server = http.createServer((req, res) => {
   try {
     await page.goto(`http://127.0.0.1:${server.address().port}/v2/#history`);
     await page.waitForFunction(() => EvolvMemV2.session.dataReady && EvolvMemV2.state.historyBlocks[0]?._turnsLoaded);
+    const reader = page.locator('#history-reader-scroll');
+    const latest = async (id, last=205) => {
+      await page.waitForFunction(([id,last])=>{
+        const r=document.getElementById('history-reader-scroll');
+        return r?.dataset.blockId===id && r.querySelector('[data-message-index="'+last+'"]') && r.clientHeight>0;
+      },[id,last]);
+      await page.evaluate(()=>document.fonts.ready);
+      const gap=await reader.evaluate(r=>r.scrollHeight-r.clientHeight-r.scrollTop);
+      assert.ok(Math.abs(gap)<2, id+' distance from latest: '+gap);
+      checks.push({name:'opened at latest '+id,passed:true,gap});
+    };
+    await latest('block-0');
+    assert.equal(await reader.locator('.chat-bubble').count(),40);
+    await page.screenshot({path:path.join(out,'00-latest.png')});
+    const select=id=>page.locator('[data-act="select-block"][data-id="'+id+'"]').click();
+    await select('block-1');await latest('block-1');
+    await page.locator('[data-desk="recall-tools"]').click();
+    await page.locator('[data-act="hist-recall-step"][data-dir="1"]').click();
+    const recall=reader.locator('#hist-recall-8');
+    await recall.waitFor({state:'visible',timeout:4000});
+    await page.waitForFunction(()=>{
+      const r=document.querySelector('#history-reader-scroll').getBoundingClientRect();
+      const card=document.querySelector('#hist-recall-8')?.getBoundingClientRect();
+      return card && card.bottom>r.top && card.top<r.bottom;
+    },null,{timeout:3500});
+    checks.push({name:'explicit jump to an earlier recall takes priority',passed:true});
+    await select('block-2');await latest('block-2',2);
+    await select('block-0');await latest('block-0');
+    await reader.evaluate(r=>{r.scrollTop=0;});
+    const anchor=reader.locator('[data-message-index="166"]');
+    const beforeTop=(await anchor.boundingBox()).y;
+    await reader.locator('[data-act="history-load-more"]').click();
+    await page.waitForFunction(()=>document.querySelectorAll('.chat-bubble').length===80);
+    const afterTop=(await anchor.boundingBox()).y;
+    assert.ok(Math.abs(beforeTop-afterTop)<2, JSON.stringify({beforeTop,afterTop}));
+    checks.push({name:'older page keeps current bubble in place',passed:true,beforeTop,afterTop});
+    await page.locator('[data-act="history-latest"]').click();await latest('block-0');
+    await page.setViewportSize({width:390,height:844});
+    await page.locator('#history-reader-panel .return-to-list').click();
+    await select('block-3');await latest('block-3');
+    await page.screenshot({path:path.join(out,'00-mobile.png')});
+    await page.setViewportSize({width:1440,height:900});
+    await select('block-0');await latest('block-0');
     await page.evaluate(() => {
       window.__scrollEvents = [];
       window.__scrollPosition = () => ({ y: scrollY, maxY: document.documentElement.scrollHeight - innerHeight, active: document.activeElement?.id, listY: document.querySelector('.list-scroll')?.scrollTop, readerY:document.querySelector('#history-reader-scroll')?.scrollTop, t: performance.now() });
@@ -60,7 +122,7 @@ const server = http.createServer((req, res) => {
     // Cross one genuine 5000ms SSO polling boundary without invoking the check ourselves.
     await page.waitForTimeout(5200);
     const after = await page.evaluate(() => __scrollPosition());
-    checks.push({ name: 'real content click and wheel-to-top stay at top across stable SSO poll', passed: statusReads > readsBefore && after.y < 2, before, after, statusReadsBefore: readsBefore, statusReadsAfter: statusReads });
+    checks.push({ name: 'real content click and wheel-to-top stay at top across stable SSO poll', passed: statusReads > readsBefore && after.y < 2 && after.readerY < 2, before, after, statusReadsBefore: readsBefore, statusReadsAfter: statusReads });
     checks.push({ name: 'stable SSO poll preserves nested conversation list scroll', passed: after.listY === before.listY, before: before.listY, after: after.listY });
     await page.screenshot({ path: path.join(out, '02-after-stable-poll.png') });
     // A data-driven redraw must preserve reading position even when an off-screen input retains focus.

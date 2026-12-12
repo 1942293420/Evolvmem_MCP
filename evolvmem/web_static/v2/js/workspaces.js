@@ -366,11 +366,11 @@
       const n = all(".hist-recall-item", r).length,
         head = $(".hist-recall-turn-head", r);
       const t = action("inline-recall", "召回了 " + n + " 条经验", "Sparkles", "inline-toggle");
-      t.dataset.index = i;
+      t.dataset.index = $(".hist-recall-item", r)?.dataset.historyRecallRow || String(i);
       t.innerHTML += icon("ChevronDown", 13);
       r.prepend(t);
       t.title = head?.textContent.trim() || "展开召回记录";
-      const open = recalls.has(i) || !!s.histRecallContextOnly || !!$(".hist-recall-card-focus", r);
+      const open = recalls.has(t.dataset.index) || !!s.histRecallContextOnly || !!$(".hist-recall-card-focus", r);
       t.setAttribute("aria-expanded", String(open));
       r.classList.toggle("opened", open);
     }
@@ -689,8 +689,8 @@
       if (key === "inline-recall") {
         const v = b.parentElement.classList.toggle("opened");
         b.setAttribute("aria-expanded", String(v));
-        if (v) recalls.add(+b.dataset.index);
-        else recalls.delete(+b.dataset.index);
+        if (v) recalls.add(b.dataset.index);
+        else recalls.delete(b.dataset.index);
       }
       if (key === "recall-tools") {
         const bar = $(".hist-recall-toolbar", main);
