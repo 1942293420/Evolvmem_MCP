@@ -1609,7 +1609,7 @@ html[data-theme] {
 .atelier.starmap .topbar :is(.top-link, .at-icon, .readonly, .q-open) {
   color: #a4a7ac;
 }
-/* Keep the same galaxy on every route, including the light workspace. */
+/* The star map always has a black masthead, including in silver and mist. */
 .atelier .topbar .brand {
   gap: 5px;
 }
@@ -1617,10 +1617,10 @@ html[data-theme] {
   --galaxy-size: clamp(40px, 3.65vw, 52px);
   width: var(--galaxy-size);
   height: var(--galaxy-size);
-  background: transparent url("../assets/evolvmem-galaxy.svg") center / contain no-repeat;
+  background: transparent url("../assets/galaxy-dark.webp") center / contain no-repeat;
 }
-html:not([data-theme="dark"]) .atelier:not(.starmap) .topbar .brand-mark {
-  filter: brightness(.65) contrast(1.35) drop-shadow(0 1px 1px #30231952);
+html:not([data-theme="dark"]) .atelier:not(.starmap) .topbar .brand .brand-mark {
+  background-image: url("../assets/galaxy-light.webp");
 }
 @media (max-width: 980px) {
   .atelier .topbar .brand .brand-mark {

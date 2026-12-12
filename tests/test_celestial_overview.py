@@ -49,8 +49,11 @@ def test_versioned_assets_and_entry_points(v2_live_server):
         assert b'<base href="/v2/">' in html
         assert b'js/celestial.js?v=' in html and b'js/workspaces.js?v=' in html
         assert b'/guard.js' not in html
-        assert b'./assets/evolvmem-galaxy.svg' in html
+        assert b'favicon-light.png' in html and b'favicon-dark.png' in html
+        assert b'prefers-color-scheme: dark' in html
     for asset, mime in (("assets/evolvmem-galaxy.svg", "image/svg+xml"),
+                        ("assets/evolvmem-galaxy-light.svg", "image/svg+xml"),
+                        ("assets/galaxy-light.webp", "image/webp"), ("assets/galaxy-dark.webp", "image/webp"),
                         ("assets/celestial.webp", "image/webp"), ("assets/inter.woff2", "font/woff2"),
                         ("styles/celestial.css", "text/css"), ("js/celestial.js", "javascript")):
         status, headers, raw = _http_req(port, "GET", "/v2/" + asset + "?v=1", cookie="tok-owner-v2")

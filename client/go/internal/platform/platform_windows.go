@@ -35,13 +35,13 @@ var (
 )
 
 const (
-	cryptProtectUIForbidden  = 0x01
-	credTypeGeneric          = 1
-	credPersistLocalMachine  = 2
-	lockfileFailImmediately  = 0x01
-	lockfileExclusiveLock    = 0x02
-	createNoWindow           = 0x08000000
-	createNewProcessGroup    = 0x00000200
+	cryptProtectUIForbidden = 0x01
+	credTypeGeneric         = 1
+	credPersistLocalMachine = 2
+	lockfileFailImmediately = 0x01
+	lockfileExclusiveLock   = 0x02
+	createNoWindow          = 0x08000000
+	createNewProcessGroup   = 0x00000200
 )
 
 type dataBlob struct {
@@ -515,6 +515,9 @@ $targets = @(
 foreach ($p in $targets) {
     $sc = $wsh.CreateShortcut($p)
     $sc.TargetPath = '%s'
+    if (!$sc.IconLocation -or $sc.IconLocation -match 'evolvmem-logo-v[0-9]+[.]ico,') {
+        $sc.IconLocation = $sc.TargetPath + ',0'
+    }
     $sc.Arguments = '--show'
     $sc.WorkingDirectory = '%s'
     $sc.Description = 'EvolvMem 客户端 · 连接与 Agent MCP 状态'
@@ -522,6 +525,29 @@ foreach ($p in $targets) {
 }
 `, escExe, escDir)
 	return runHiddenPowerShell(ps)
+}
+
+// RefreshTrayShortcutIcons migrates links pointing at the retired fixed
+// artwork without recreating deleted shortcuts or changing custom icons.
+func RefreshTrayShortcutIcons(trayExe string) error {
+	exe := filepath.Clean(trayExe)
+	old := filepath.Join(filepath.Dir(exe), "evolvmem-logo-v3.ico")
+	if _, err := os.Stat(old); err != nil {
+		return nil
+	}
+	return runHiddenPowerShell(fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$exe = '%s'
+$old = '%s'
+$wsh = New-Object -ComObject WScript.Shell
+foreach ($folder in @('Desktop','Programs')) {
+    $p = Join-Path ([Environment]::GetFolderPath($folder)) 'EvolvMem 客户端.lnk'
+    if (!(Test-Path -LiteralPath $p)) { continue }
+    $sc = $wsh.CreateShortcut($p)
+    if ($sc.TargetPath -eq $exe -and ($sc.IconLocation -split ',')[0] -eq $old) {
+        $sc.IconLocation = $exe + ',0'
+        $sc.Save()
+    }
+}`, strings.ReplaceAll(exe, "'", "''"), strings.ReplaceAll(old, "'", "''")))
 }
 
 // RemoveTrayShortcuts removes the Desktop and Start Menu shortcuts created for evolvmem-tray.exe.

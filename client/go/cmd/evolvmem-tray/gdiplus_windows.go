@@ -82,17 +82,10 @@ func applyWindows11Chrome(hwnd uintptr) {
 	roundPref := uint32(2)
 	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, 33, uintptr(unsafe.Pointer(&roundPref)), 4)
 
-	// DWMWA_CAPTION_COLOR = 35 (COLORREF 0x00BBGGRR) -> matches cool-mist frosted top #EBF1F8
-	captionCol := uint32(rgb(235, 241, 248))
-	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, 35, uintptr(unsafe.Pointer(&captionCol)), 4)
-
-	// DWMWA_TEXT_COLOR = 36 -> crisp dark slate #18263C
-	textCol := uint32(rgb(24, 38, 60))
-	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, 36, uintptr(unsafe.Pointer(&textCol)), 4)
-
-	// DWMWA_BORDER_COLOR = 34 -> delicate slate hairline #D3DFEE
-	borderCol := uint32(rgb(211, 223, 238))
-	_, _, _ = procDwmSetWindowAttribute.Call(hwnd, 34, uintptr(unsafe.Pointer(&borderCol)), 4)
+	// Dark title, system buttons and frame follow the header on supported Windows versions.
+	for attr, value := range map[uintptr]uint32{20: 1, 35: uint32(rgb(10, 11, 13)), 36: uint32(rgb(207, 209, 213)), 34: uint32(rgb(50, 53, 59))} {
+		procDwmSetWindowAttribute.Call(hwnd, attr, uintptr(unsafe.Pointer(&value)), 4)
+	}
 }
 
 func gpBegin(hdc uintptr) uintptr {

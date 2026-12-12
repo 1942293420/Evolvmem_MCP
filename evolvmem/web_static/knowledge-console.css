@@ -1928,7 +1928,7 @@ header.masthead.topbar {
 .topbar .hud-ribbon { background: #132f4d; color: #b6cce2; }
 .topbar .hud-kv b { color: #d4e8fc; }
 .topbar .brand-mark { background: transparent; border-radius: 0; box-shadow: none; }
-.brand-mark svg { display: block; width: 100%; height: 100%; }
+.brand-mark img { display: block; width: 100%; height: 100%; }
 .topbar .brand-title strong { font-family: var(--font-sans); color: #fff8ec; }
 .topbar .main-nav.nav-tabs a[aria-current="page"] { box-shadow: inset 0 -2px 0 #8fbde9; }
 .topbar :focus-visible { outline: 2px solid #ffdfac; outline-offset: -2px; }

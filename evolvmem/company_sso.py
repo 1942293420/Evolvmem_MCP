@@ -266,7 +266,7 @@ class CompanyAuth(WebAuth):
             nonce=nonce, message=html.escape(message), home=home, retry=retry,
         )
         handler._send_html(page, exc.status, headers=[
-            ('Content-Security-Policy', f"default-src 'none'; style-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors 'none'"),
+            ('Content-Security-Policy', f"default-src 'none'; style-src 'nonce-{nonce}'; img-src data:; base-uri 'none'; frame-ancestors 'none'"),
             ('Referrer-Policy', 'no-referrer'),
         ])
 

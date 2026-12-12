@@ -7,19 +7,15 @@ import (
 	"math"
 	"syscall"
 	"unsafe"
-
-	"evolvmem/agent/internal/brand"
 )
 
 var (
-	msimg32             = syscall.NewLazyDLL("msimg32.dll")
-	procAlphaBlend      = msimg32.NewProc("AlphaBlend")
+	msimg32              = syscall.NewLazyDLL("msimg32.dll")
+	procAlphaBlend       = msimg32.NewProc("AlphaBlend")
 	procCreateDIBSection = gdi32.NewProc("CreateDIBSection")
 
-	iconAppLarge    uintptr
-	iconAppSmall    uintptr
-	panelLogoBmp    uintptr
-	panelLogoBmpDim int32
+	iconAppLarge uintptr
+	iconAppSmall uintptr
 )
 
 type bitmapInfoHeader struct {
@@ -47,8 +43,8 @@ type bitmapInfo struct {
 func overlayStatusDot(img *image.NRGBA, dotR, dotG, dotB byte) {
 	w := img.Bounds().Dx()
 	h := img.Bounds().Dy()
-	rCore := math.Max(2.4, float64(w)*0.21)
-	rBorder := rCore + math.Max(1.0, float64(w)*0.065)
+	rCore := math.Max(2.0, float64(w)*0.151)
+	rBorder := rCore + math.Max(0.85, float64(w)*0.048)
 	cx := float64(w) - rBorder - 0.35
 	cy := float64(h) - rBorder - 0.35
 
@@ -155,11 +151,11 @@ func createDIBFromNRGBA(img *image.NRGBA, premul bool) uintptr {
 
 // createBrandHIcon creates a crisp transparent 32-bit alpha HICON from the embedded
 // brand PNG at the requested system DPI pixel dimension, optionally adding a status dot.
-func createBrandHIcon(targetPx int, withStatusDot bool, dotR, dotG, dotB byte) uintptr {
+func createBrandHIcon(targetPx int, light, withStatusDot bool, dotR, dotG, dotB byte) uintptr {
 	if targetPx < 16 {
 		targetPx = 16
 	}
-	img, err := brand.DecodeNRGBA(targetPx)
+	img, err := orbitImage(targetPx, light)
 	if err != nil {
 		if withStatusDot {
 			return makeCircleIconFallback(dotR, dotG, dotB)
@@ -230,48 +226,4 @@ func systemIconSize(metric int, fallback int) int {
 		return int(v)
 	}
 	return fallback
-}
-
-func destroyPanelBrandBitmap() {
-	if panelLogoBmp != 0 {
-		_, _, _ = procDeleteObject.Call(panelLogoBmp)
-		panelLogoBmp = 0
-		panelLogoBmpDim = 0
-	}
-}
-
-// drawPanelBrandLogo alpha-blends the transparent EvolvMem brand emblem onto hdc
-// with zero dark backdrop.
-func drawPanelBrandLogo(hdc uintptr, x, y, size int32) {
-	if size < 16 {
-		size = 16
-	}
-	if panelLogoBmp == 0 || panelLogoBmpDim != size {
-		destroyPanelBrandBitmap()
-		if img, err := brand.DecodeNRGBA(int(size)); err == nil {
-			panelLogoBmp = createDIBFromNRGBA(img, true)
-			panelLogoBmpDim = size
-		}
-	}
-	if panelLogoBmp == 0 {
-		return
-	}
-	srcDC, _, _ := procCreateCompatibleDC.Call(hdc)
-	if srcDC == 0 {
-		return
-	}
-	defer procDeleteDC.Call(srcDC)
-	oldBmp, _, _ := procSelectObject.Call(srcDC, panelLogoBmp)
-	defer procSelectObject.Call(srcDC, oldBmp)
-
-	// BLENDFUNCTION packed as uint32: BlendOp=0 (AC_SRC_OVER), BlendFlags=0,
-	// SourceConstantAlpha=255 (0xFF), AlphaFormat=1 (AC_SRC_ALPHA) -> 0x01FF0000
-	const blendFunc uintptr = 0x01FF0000
-	_, _, _ = procAlphaBlend.Call(
-		hdc,
-		uintptr(x), uintptr(y), uintptr(size), uintptr(size),
-		srcDC,
-		0, 0, uintptr(size), uintptr(size),
-		blendFunc,
-	)
 }

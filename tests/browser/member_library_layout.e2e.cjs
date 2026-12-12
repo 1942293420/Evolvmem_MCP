@@ -335,10 +335,11 @@ async function run(browser, admin) {
         bubbles,
       );
       check(
-        await $(".brand-mark").evaluate((el) =>
-          getComputedStyle(el).backgroundImage.includes("evolvmem-galaxy.svg"),
+        await $(".brand-mark").evaluate((el, theme) =>
+          getComputedStyle(el).backgroundImage.includes("galaxy-" + theme + ".webp") &&
+          getComputedStyle(el).filter === "none", admin ? "light" : "dark",
         ),
-        "persistent galaxy mark",
+        "library mark follows its masthead",
       );
       await layout("member-sessions", [".history-proj-panel", ".list-panel", "#history-reader-panel"]);
       await $("#hist-q").focus();

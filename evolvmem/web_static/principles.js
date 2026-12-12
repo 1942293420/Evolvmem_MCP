@@ -126,6 +126,7 @@
       <div class="diagram-node"><strong>核对实际使用</strong><small>分开看助手自报、操作结果和用户确认。多次操作共用一个返回结果时，无法核实的记录保留为未知。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>多处汇总与原地校准</strong><small>进化工坊先看全部投递的证据覆盖率，再对比新会话与历史回填的已核实样本。可从排行或历史会话核对每次交付并校准。</small></div></div>
     <h3>在 Windows 连接中心检查 Agent</h3>
+    <p class="muted">连接中心和星图顶栏使用浅金色星云。浅色工作区使用墨蓝金色星云。Windows 托盘图标跟随任务栏配色，右下角的圆点表示运行状态。</p>
     <div class="diagram-flow" role="img" aria-label="检查服务端、区分同步状态、筛选待处理项、确认配置后复查">
       <div class="diagram-node"><strong>检查服务端</strong><small>刷新连接，查看响应耗时和服务端返回的记忆、会话数量</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对同步</strong><small>查看最近同步与心跳。同步暂停时，服务端仍可能在线</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
