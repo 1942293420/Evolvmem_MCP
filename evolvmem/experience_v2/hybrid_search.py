@@ -6,7 +6,8 @@ import math
 import re
 import time
 
-from .decision_context import CONCEPT_SCORE, HABIT_SCOPE_SQL, DecisionContext, decision_hint, matches_business_scope
+from .decision_context import (CONCEPT_SCORE, DOMAIN_CONCEPTS, HABIT_SCOPE_SQL, DecisionContext,
+                               decision_hint, matches_business_scope)
 
 _FIELDS = (
     "id owner_id category problem solution reusable_experience origin kind misbelief "
@@ -643,6 +644,15 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
         for name, patterns, include_rule in intent.concepts:
             if min_keyword_score > CONCEPT_SCORE or len(patterns) < min_keyword_matches:
                 continue
+            if name in DOMAIN_CONCEPTS:
+                # A shared word like "store" or "client" must not introduce
+                # another platform's rule. Require the same explicit domain
+                # in the note title, even if the solution mentions it in passing.
+                domains = _extract_platform_domains(f"{query}\n{project}")
+                if len(domains) != 1:
+                    continue
+                patterns = (*patterns, _pg_platform_pattern(next(iter(domains))))
+                include_rule = False
             field = "(n.problem || ' ' || n.reusable_experience)" if include_rule else "n.problem"
             matches = _execute(conn,
                 "SELECT n.owner_id,n.id,n.problem ~* ALL(%s::text[]) AS direct, "

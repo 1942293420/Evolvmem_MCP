@@ -62,7 +62,23 @@ _PRICE_BOOK = r"每[天日]的?(价格|价表|采购价|物流价)|日价(格)?�
 _BOOK_ENTRY = r"记(?=每[日天]|日价)|补(录|写|进|齐|入|到)|写(回|入|到|进|nas)|登记|记(入|上|到|一[次遍])|留记录|插入|录入|存(到|入|进|档)|保存|留存|记录|落表|维护|补登|入账"
 _ATTACHMENT = r"附件|群文件|工作表|明细页|底稿|整本|几页|哪些页|哪一页"
 _GROUP_FILE = (r"群", _SHIP, _MISSING, _ATTACHMENT)
+# These procedures are specific to a named product or marketplace. Do not
+# introduce them by action alone when the request has no single domain.
+DOMAIN_CONCEPTS = frozenset({"store_financial_attribution", "client_update_check"})
+_CLIENT_VALIDATION = (r"客户端|桌面端", r"升级|更新|新版本", r"心跳|上报|生效|进程|同步正常")
+_SHOP = r"店铺|门店|新店|分店|网店|小店|开店|店名"
+_SHOP_NAME = r"取名|命名|起名|起个.{0,4}名|店名|名称|名字|改名"
+_LABEL_STYLE = r"英文|英语|中文|汉字|字符|字数|字母|大小写|几位|长度|取名|命名|起名|起个.{0,4}名|改名"
+_ACCOUNTING = r"利润|毛利|核算|成本|进价|运费|采购价|计费|财务|分摊|对账|账单|日发货|结算|归属"
 _ACTIONS = (
+    ("store_financial_attribution",
+     (_SHOP, r"对不上|找不到|没(有)?(匹配|配)(上|到)?|不(匹配|一致|符)|缺失|空了|为空|错了|异常|匹配失败|未匹配",
+      r"成本|进价|采购价|费用", r"利润|毛利|核算|能(否|不能|不)?算|继续算|要不要算"),
+     (r"店铺|门店|店名", r"归属|所属|对应关系", r"异常|缺失|不符|错误|不一致|未匹配|对不上", r"利润|毛利|核算")),
+    ("client_update_check",
+     (r"客户端|桌面端|这台(电脑|机器)|本机", r"升级|更新|换(了)?版本|新版",
+      r"验收|生效|心跳|上报|有没有在跑|在跑(了)?(吗|没)|后台.{0,8}(在跑|跑起来|运行)|进程|工作正常|运行正常|同步正常|用(的|上|到)?.{0,4}新版"),
+     _CLIENT_VALIDATION),
     ("group_attachment",
      _GROUP_FILE,
      (r"群", r"异常|缺失|待补", r"利润|日发货|核算", r"整本|附件|工作表|明细页|底稿|群文件")),
@@ -202,7 +218,14 @@ class DecisionContext:
             r"只核下|先找原因|先查原因|先别动|别改|不操作|不要操作|不做改动|保持原样|先解释|为什么要(?:全量)?(?:删除|覆盖|替换)", text)
         private = _has(r"(?:单独|私下|只|仅)(?:通知|发给|告诉|提醒|联系|跟|给|向)我|私聊|私发", text)
         draft = _has(_DRAFT, text) and not _negated(_DRAFT, text)
+        naming = (_has(_SHOP, text) and _has(_SHOP_NAME, text) and _has(_LABEL_STYLE, text)
+                  and not _has(_ACCOUNTING, text))
         status = _has(_STATUS, text) and not _has(_MONEY, text)
+        visual_only = (
+            _has(r"商品描述|标题文案|标题.{0,6}(?:字母|小写|大写)|详情页.{0,8}(?:设计|布局|样式)|字体|配色|排版|颜色|图标|图表样式", text)
+            and not _has(r"对账|重算|核算|取价|漏配|映射|查账|登录后|登录成功|完成登录|登进去|验收|"
+                         r"(验证|核实|检查|确认).{0,8}(心跳|进程|运行|生效)|是否(已)?生效", text)
+        )
         return cls(
             tuple(_concepts(text)),
             private or (not draft and (read_only or _negated(_BROADCAST, text) or
@@ -211,8 +234,7 @@ class DecisionContext:
             _negated(_REPORT, text),
             status,
             not _has(r"文档|规则|手册|约定|规范|冲突|指南|指引|口径|流程|skill|怎么写", text),
-            _has(r"商品描述|标题文案|标题.{0,6}(?:字母|小写|大写)|详情页.{0,8}(?:设计|布局|样式)|字体|配色|排版|颜色|图标|图表样式", text)
-            and not _has(r"对账|重算|核算|取价|漏配|映射|查账|登录后|登录成功|完成登录|登进去", text),
+            naming or visual_only,
         )
 
     def allows(self, row):
@@ -230,9 +252,10 @@ class DecisionContext:
             return False
         if self.status_only and _has(_MONEY, problem):
             return False
-        if self.presentation_only and (_has(_MONEY, problem) or _has(r'登录后|登录成功|跳转|管理后台', problem)) and not _has(
-            r"描述|标题|详情页|字体|配色|排版|颜色|样式|图表|图标|界面", problem):
-            return False
+        if self.presentation_only and not _has(r"描述|标题|详情页|字体|配色|排版|颜色|样式|图表|图标|界面", problem):
+            if (_has(_MONEY, problem) or _has(r"登录后|登录成功|跳转|管理后台", problem)
+                    or all(_has(pattern, problem) for pattern in _CLIENT_VALIDATION)):
+                return False
         if self.general_search and _has(_DOC, problem):
             return False
         return True

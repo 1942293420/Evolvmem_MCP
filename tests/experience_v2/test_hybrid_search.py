@@ -1092,3 +1092,96 @@ def test_joint_platform_reference_rejects_vector_only_or_conditional_match(db,he
                 retrieval_embedding_content_sha256=%s""",(body,digest))
     assert ids(search(db,"Ozon 运费没有，在群里要找谁"))==["not-shared"]
     assert not ids(search(db,"Ozon 运费没有，在群里要找谁",decision_context=True))
+
+@pytest.mark.parametrize("question", [
+    "TEMU 这批单店名对不上，成本归属明确，还能核算吗？",
+    "TEMU 的订单找不到对应店铺，成本有来源，毛利怎么算？",
+    "TEMU 单子里的店铺名没匹配到，但有进价，影响利润吗？",
+])
+def test_attribution_with_missing_store_is_different_from_store_registration(db, question):
+    seed(db, "decision", problem="TEMU 日发货中店铺归属异常是否阻断利润核算",
+         solution="核对成本归属，缺少依据的部分暂缓")
+    seed(db, "register", problem="TEMU 开店时如何选择门店名称")
+    seed(db, "noise", problem="TEMU 授权新增店铺如何覆盖日发货利润")
+    seed(db, "other", problem="Ozon 店铺归属缺失是否应继续算利润")
+    seed(db, "wrong-project", problem="TEMU 店铺归属异常时的利润门槛", scope={"project": "Elsewhere"})
+    opts = dict(decision_context=True, min_keyword_score=.75, min_keyword_matches=3, project="Daily")
+    assert ids(search(db, question, **opts)) == ["decision"]
+    assert not ids(search(db, question, exclude_ids=["decision"], **opts))
+    assert not ids(search(db, question, **dict(opts, min_keyword_score=.94)))
+
+
+@pytest.mark.parametrize("question", [
+    "TEMU 店铺名称需要是英语吗？",
+    "TEMU 开个新店，取名能用汉字吗？",
+    "帮我给 TEMU 门店起个英文名字。",
+    "新店的名称有几位字符的限制？",
+])
+def test_store_naming_keeps_relevant_notes_but_avoids_high_similarity_profit_rules(db, question):
+    seed(db, "fees", problem="TEMU 日发货中异常的门店归属影响利润计算", similarity=.98)
+    seed(db, "spelling", problem="TEMU 新门店取名的规则和长度限制", similarity=.91)
+    assert ids(search(db, question, decision_context=True)) == ["spelling"]
+    assert set(ids(search(db, question))) == {"fees", "spelling"}
+
+
+def test_store_name_can_be_part_of_a_financial_question(db):
+    seed(db, "cost", problem="TEMU 店铺归属异常时的利润核算条件", similarity=.93)
+    for question in ["TEMU 的店名是英文，匹配失败是否影响核算？", "新店名变更后订单的采购成本怎么分摊？"]:
+        assert ids(search(db, question, decision_context=True)) == ["cost"]
+
+
+@pytest.mark.parametrize("question", [
+    "EvolvMem 这台电脑升级完，后台在跑新版没？",
+    "怎么知道 EvolvMem 桌面端更新后工作正常？",
+    "EvolvMem 客户端换了版本，怎么核实有心跳？",
+])
+def test_client_upgrade_validation_requires_the_right_product_and_stage(db, question):
+    seed(db, "health", problem="EvolvMem 客户端升级后核实心跳和当前生效版本")
+    seed(db, "compile", problem="EvolvMem 客户端升级包如何编译签名")
+    seed(db, "different", problem="其他产品客户端升级后核对进程心跳")
+    seed(db, "server", problem="EvolvMem 服务端部署后的进程和心跳")
+    opts = dict(decision_context=True, min_keyword_score=.75, min_keyword_matches=3)
+    assert ids(search(db, question, **opts)) == ["health"]
+    assert not ids(search(db, question, category="数据经验", **opts))
+    assert not ids(search(db, question, exclude_ids=["health"], **opts))
+
+
+@pytest.mark.parametrize("question", [
+    "EvolvMem 客户端更新记录的页面在哪里",
+    "EvolvMem 客户端的版本号在标题要用什么颜色",
+    "计算另一个产品客户端更新后的心跳频率",
+    "EvolvMem 网页版升级怎么验证生效",
+    "Ozon 订单店铺名错了会影响利润吗",
+])
+def test_scoped_procedures_do_not_transfer_on_a_partial_action(db, question):
+    seed(db, "verify", problem="EvolvMem 客户端升级后检查心跳和进程")
+    seed(db, "store", problem="TEMU 店铺归属错误是否影响毛利")
+    answer = search(db, question, decision_context=True, min_keyword_score=.75, min_keyword_matches=3)
+    assert answer["diagnostics"]["concept_matches"] == 0
+    assert not ids(answer)
+
+@pytest.mark.parametrize("question", [
+    "EvolvMem 客户端升级后，心跳图标想改成绿色",
+    "EvolvMem 桌面端更新完心跳字段的字体要调大",
+])
+def test_visual_changes_to_status_do_not_demand_client_verification(db, question):
+    seed(db, "run", problem="EvolvMem 客户端升级后确认心跳上报与当前生效版本", similarity=.96)
+    seed(db, "icon", problem="EvolvMem 客户端心跳图标与字体设置", similarity=.88)
+    assert ids(search(db, question, decision_context=True)) == ["icon"]
+
+
+def test_concept_cannot_borrow_platform_from_solution_or_ambiguous_task(db):
+    seed(db, "foreign", problem="订单店铺归属异常是否影响利润核算",
+         solution="此前只核验过 TEMU，按本次范围处理")
+    seed(db, "specific", problem="TEMU 订单店铺归属异常是否影响利润核算")
+    question = "单子里店名对不上，成本明确，还能算毛利吗"
+    opts = dict(decision_context=True, min_keyword_score=.75, min_keyword_matches=3)
+    assert ids(search(db, question, project="TEMU 日发货", **opts)) == ["specific"]
+    for prefix in ("", "Ozon ", "TEMU 和 Ozon "):
+        assert not ids(search(db, prefix + question, **opts))
+    assert not ids(search(db, "TEMU " + question, project="Ozon", **opts))
+
+def test_real_health_check_can_be_combined_with_icon_work(db):
+    seed(db, "run", problem="EvolvMem 客户端升级后确认心跳上报与当前生效版本")
+    q = "EvolvMem 客户端升级后要换图标，同时检查本机心跳是否正常"
+    assert ids(search(db, q, decision_context=True, min_keyword_score=.75)) == ["run"]

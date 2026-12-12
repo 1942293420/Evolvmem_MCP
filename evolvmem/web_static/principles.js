@@ -42,10 +42,11 @@
     </div>
     <h3>一句话怎样找到整套要求</h3>
     <p>例如“把利润异常整理成表，缺的物流费找谁补”。系统会分别找整理报表和责任分工的经验。只要求核对时过滤写入步骤。只要求起草时可以参考消息格式，不能据此发送。</p>
+    <p>问“新店取名能用中文吗”会跳过利润规则。问“TEMU 店名对不上，成本归属清楚，还能核算吗”则核对费用归属。只想改心跳图标的颜色时，不提示客户端升级验收步骤。</p>
     <div class="diagram-flow" role="group" aria-label="识别本次要求，检索适用经验，核对权限后提供不同步骤">
       <div class="diagram-node"><strong>理解这次要做什么</strong><small>识别业务对象、操作和限制，保留“先别发”等明确要求。</small></div>
       <span class="diagram-arrow" aria-hidden="true">→</span>
-      <div class="diagram-node"><strong>查找适用经验</strong><small>按项目和阅读权限筛选，结合原词、常见说法和语义相似度。</small></div>
+      <div class="diagram-node"><strong>查找适用经验</strong><small>按项目和阅读权限筛选。店铺归属核算、客户端升级验收等专属做法，还要核对标题中的平台或产品。</small></div>
       <span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>提示不同步骤</strong><small>优先为每项操作找直接的做法。内部底稿和发群附件分别核对。执行前仍要确认授权和当前数据。</small></div>
     </div>
