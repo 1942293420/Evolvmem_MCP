@@ -49,7 +49,7 @@ class OperatorTests(unittest.TestCase):
 
     def test_steps_are_bounded_one_domain_and_attempts_never_overwrite(self):
         self.op.execute('plan','core')
-        for invalid in (0,33,True):
+        for invalid in (0,129,True):
             with self.assertRaisesRegex(Exception,'operator_step_budget'):self.op.execute('step','core',max_steps=invalid)
         first=self.op.execute('step','core',max_steps=2);second=self.op.execute('step','core',max_steps=1)
         self.assertNotEqual(first['attempt_id'],second['attempt_id'])

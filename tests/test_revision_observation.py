@@ -11,7 +11,7 @@ from evolvmem.revision_observation import RevisionObservation, classified
 
 @pytest.fixture
 def reader(tmp_path):
-    settings = SimpleNamespace(owner_data_dir=tmp_path / 'owner', data_dir=tmp_path / 'lan')
+    settings = SimpleNamespace(users=('jiangli', 'kane'), owner_user='jiangli', owner_data_dir=tmp_path / 'owner', data_dir=tmp_path / 'lan')
     paths = (settings.owner_data_dir / 'memory.db', settings.data_dir / 'users' / 'kane' / 'memory.db',
              settings.data_dir / 'public' / 'memory.db')
     for path in paths:

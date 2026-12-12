@@ -13,7 +13,7 @@ class HostTests(unittest.TestCase):
         self.addCleanup(self.host.close)
 
     def call(self,tool,args,*,lib=L,request_id='request-1'):
-        wire=dict(args,library_id=lib)
+        wire=dict(args,project_key='synthetic-project',library_id=lib)
         if tool!='context_read':wire['request_id']=request_id
         outputs=[]
         with self.host.request_scope() as guard:

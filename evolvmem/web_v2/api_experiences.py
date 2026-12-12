@@ -684,6 +684,10 @@ def submit_delivery_feedback(console: Any, session: Any, body: dict[str, Any]) -
                 'rules_version': RULES_VERSION,
                 'llm_calls': 0,
             }
+            if isinstance(prior, dict) and isinstance(prior.get('agent_report'), dict):
+                usage_result['agent_report'] = prior['agent_report']
+            elif isinstance(prior, dict) and prior.get('reason') == 'agent_explicit_report':
+                usage_result['agent_report'] = prior
             if prior_source:
                 usage_result['source'] = prior_source
             conn.execute(

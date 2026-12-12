@@ -1,5 +1,5 @@
 """Real SQLite effect-port tests. PG gates/FK/RLS/sequence DDL remain untested."""
-import test_capability
+from . import test_capability
 from contextlib import closing
 import importlib.util
 import json
@@ -8,9 +8,9 @@ from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 import unittest
-import test_stream as fixture
-from test_stream import source,parent,TARGET,RUN,N,P,M
-from sql_port import Connection
+from . import test_stream as fixture
+from .test_stream import source,parent,TARGET,RUN,N,P,M
+from .sql_port import Connection
 from evolvmem.history_migration.capability_importer import CapabilityImporter
 
 
@@ -90,7 +90,7 @@ class OperatorProof(fixture.Stream):
     test_plan_preserves_absence_exhaustion_and_rejects_fake_empty_table=None
     test_oversize_wrong_storage_and_missing_table_fail_without_completion=None
     def test_completion_requires_runner_exit_proof_and_current_generation(self):
-        path=Path(os.environ['B5_NATIVE_OPERATOR']) if os.environ.get('B5_NATIVE_OPERATOR') else test_capability.ROOT/'integration/merged_operator.py'
+        path=Path(os.environ['B5_NATIVE_OPERATOR']) if os.environ.get('B5_NATIVE_OPERATOR') else Path(__file__).resolve().parents[2]/'evolvmem/history_migration/operator.py'
         spec=importlib.util.spec_from_file_location('evolvmem.history_migration._b5_operator',path)
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         config=SimpleNamespace(work_dir=self.temp.name,binding_hash='b'*64,source=SimpleNamespace(receipt_sha256='c'*64))

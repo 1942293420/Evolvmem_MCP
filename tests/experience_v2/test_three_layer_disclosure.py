@@ -38,11 +38,12 @@ def test_context_session_start_l0_returns_single_pointer_without_full_context(mo
         "project": "evolvmem",
         "checkpoint_revision": 9,
         "current_context_id": 42,
+        "effective_id": 42,
+        "checkpoint_source": "formal",
+        "focused": True,
+        "workspace_fingerprint": "local",
+        "title": "完成召回三层披露改造与本地验证\n补充多余行",
     }
-    layer_rows = [
-        {"layer": "l0", "content": "完成召回三层披露改造与本地验证\n补充多余行"},
-        {"layer": "l1", "content": "详细长摘要..."},
-    ]
 
     class _Conn:
         row_factory = None
@@ -51,10 +52,12 @@ def test_context_session_start_l0_returns_single_pointer_without_full_context(mo
             executed_sql.append(" ".join(sql.split()))
             if "SELECT COALESCE(MAX(id), 0)" in sql:
                 return SimpleNamespace(fetchone=lambda: {"rev": 77})
-            if "FROM em_runtime.continuity_focus" in sql:
-                return SimpleNamespace(fetchone=lambda: ws_row)
+            if "FROM em_runtime.continuity_workstreams w" in sql:
+                assert "layer='l2'" not in sql and "AS detail" not in sql
+                assert "AS title" in sql
+                return SimpleNamespace(fetchall=lambda: [ws_row])
             if "FROM em_runtime.context_layers" in sql:
-                return SimpleNamespace(fetchall=lambda: list(layer_rows))
+                raise AssertionError("L0 should use only the short title from the selected pointer")
             if "FROM em_runtime.context_items ci" in sql:
                 raise AssertionError("L0 disclosure must not fetch historical context_items rows")
             return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
@@ -75,7 +78,7 @@ def test_context_session_start_l0_returns_single_pointer_without_full_context(mo
     assert res["checkpoint_revision"] == 9
     assert res["block"].startswith("当前断点：ws-123 (rev=9) 完成召回三层披露改造与本地验证")
     assert "continuity_resume" in res["block"]
-    assert not any("FROM em_runtime.context_items ci" in s for s in executed_sql)
+    assert not any("FROM em_runtime.context_items ci" in s and "continuity_workstreams w" not in s for s in executed_sql)
 
 
 def test_context_session_start_l0_without_workstream_and_legacy_fallback(monkeypatch):
@@ -89,6 +92,8 @@ def test_context_session_start_l0_without_workstream_and_legacy_fallback(monkeyp
             executed_sql.append(" ".join(sql.split()))
             if "SELECT COALESCE(MAX(id), 0)" in sql:
                 return SimpleNamespace(fetchone=lambda: {"rev": 12})
+            if "FROM em_runtime.continuity_workstreams w" in sql:
+                return SimpleNamespace(fetchall=lambda: [])
             if "FROM em_runtime.context_items ci" in sql:
                 return SimpleNamespace(fetchall=lambda: list(ctx_rows))
             return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
@@ -113,6 +118,8 @@ def test_experience_catalog_summary_reads_counts_without_impressions():
     class _Conn:
         def execute(self, sql, params=None):
             calls.append((sql, tuple(params or ())))
+            if "pinned = TRUE" in sql:
+                return SimpleNamespace(fetchall=lambda: [])
             if "retrieval_impressions" in sql:
                 raise AssertionError("catalog summary must not touch retrieval_impressions")
             return SimpleNamespace(fetchall=lambda: [
@@ -126,6 +133,7 @@ def test_experience_catalog_summary_reads_counts_without_impressions():
         "by_category": {"业务经验": 180, "前端经验": 36},
         "habit_count": 4,
         "project_count": 3,
+        "pinned_rules": [],
     }
     assert calls[0][1] == ("evolvmem", "evolvmem", ["jiangli"])
 
@@ -313,6 +321,7 @@ def test_unified_mcp_host_exposes_experience_get_and_session_catalog(monkeypatch
     host._principal_to_user = {}
     host._cred_meta = {}
     host.experience_config_path = ""
+    host.control_store = object()
     host.continuity = SimpleNamespace(
         dispatch=lambda uid, name, args, statement_timeout_ms=None: {
             "project": "evolvmem",

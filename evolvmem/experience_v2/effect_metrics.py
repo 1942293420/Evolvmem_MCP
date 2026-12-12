@@ -16,9 +16,9 @@ DEFINITIONS = {
         '重复踩坑率', '%', '相同错误签名已有更早出错会话的条数', '窗口内首次发生该错误的会话与签名对数',
         'experience_pitfall_events', '实时按服务端首次观测，回填按带时区的原生报错时间归窗。回填先观察到的同一报错随后收到实时回执时，归入实时并保留原时间。同轨、同项目、同签名在一个会话只计首次，包含未命中经验的错误。'),
     'injection_use': (
-        '注入使用率', '%', '原文证据确认已采用的交付次数', '原文证据确认采用或未采用的交付次数',
+        '已核实样本采用率', '%', '原文证据确认已采用的交付次数', '原文证据确认采用或未采用的交付次数',
         'retrieval_impressions → experience_notes → experience_proposals',
-        '按实际交付时间归窗。只计本人收到的本人经验 Hook 注入，按经验来源提案归轨。待分析和证据不清的交付列为未知。'),
+        '按实际交付时间归窗。只计本人收到的本人经验 Hook 注入，按经验来源提案归轨。分母仅含可核实采用与否的交付。证据覆盖率另以全部交付为分母。'),
     'tokens_per_entry': (
         '单条入库成本', 'token/条', '本轨本人成本窗口内的模型输入与输出 token 总数', '同一窗口内经提案新建并直接生效的不同经验数',
         'llm_calls → 按本人和轨道汇总；experience_events → experience_proposals',
@@ -41,7 +41,7 @@ def measurement(numerator, denominator, *, observed=None, unit='%', incomplete=F
     return dict(numerator=numerator, denominator=denominator, observed=observed, value=value, status=status)
 
 
-def _recurrences(conn, owner, start, end, *, pitfall):
+def _recurrences(conn, owner, start, end, *, pitfall, split_at):
     # These identifiers are fixed by the two source schemas. No request value enters SQL text.
     table, key, stamp = (('experience_pitfall_events', 'signature', 'observed_at') if pitfall else
                          ('habit_correction_evidence', 'group_uid', 'recorded_at'))
@@ -54,15 +54,30 @@ def _recurrences(conn, owner, start, end, *, pitfall):
             SELECT source_track,first_at,min(first_at) OVER (PARTITION BY source_track,project,{key}) AS earliest
             FROM sessions
         )
-        SELECT source_track,count(*) FILTER (WHERE earliest<first_at),count(*)
-        FROM observations WHERE first_at>=%s GROUP BY source_track""", (owner, end, start)).fetchall()
-    return {track: measurement(n, d) for track, n, d in rows}
+        SELECT source_track,first_at >= %s AS recent,
+               count(*) FILTER (WHERE earliest<first_at),count(*)
+        FROM observations WHERE first_at>=%s GROUP BY 1,2""", (owner, end, split_at, start)).fetchall()
+    # Collapse sessions and determine the first occurrence before splitting.
+    # An upload that crosses the midpoint still belongs to just one period.
+    totals = {}
+    windows = {period: measurement(0, 0) for period in ('previous', 'recent')}
+    for track, recent, n, d in rows:
+        numerator, denominator = totals.get(track, (0, 0))
+        totals[track] = (numerator+n, denominator+d)
+        if track == 'live':
+            windows['recent' if recent else 'previous'] = measurement(n, d)
+    return {track: measurement(n, d) for track, (n,d) in totals.items()}, windows
 
 
 def _injections(conn, owner, start, end):
     rows = conn.execute("""
         WITH delivered AS (
-            SELECT p.source_track,CASE WHEN i.usage_result->'source'->>'sha256' ~ '^[a-f0-9]{64}$'
+            SELECT COALESCE(p.source_track,'untracked') AS track,
+                coalesce(nullif(btrim(i.agent_client),''),'未标明') AS client,
+                i.usage_result->>'outcome' AS outcome, i.usage_result->>'reason' AS reason,
+                i.usage_result->>'adoption' AS feedback, i.session_id,
+                i.usage_result->'agent_report' AS report,
+                CASE WHEN i.usage_result->'source'->>'sha256' ~ '^[a-f0-9]{64}$'
                 AND NULLIF(i.usage_result->'source'->>'archive_id', '') IS NOT NULL
                 AND (i.usage_result @? '$.evidence[*] ? (@.line.type() == "number" && @.line >= 1 && @.kind == "user")'
                     OR (i.usage_result->>'adoption'='used'
@@ -76,11 +91,63 @@ def _injections(conn, owner, start, end):
                 AND i.delivery_id IS NOT NULL AND i.delivery_evidence='hook_output_written' AND i.channel=ANY(%s)
                 AND i.delivered_at>=%s AND i.delivered_at<%s
         )
-        SELECT source_track,count(*) FILTER (WHERE adoption='used'),
-               count(*) FILTER (WHERE adoption IN ('used','not_used')),count(*)
-        FROM delivered GROUP BY source_track""", (owner, owner, list(HOOK_SURFACES), start, end)).fetchall()
-    return ({t: measurement(n, d, observed=total) for t, n, d, total in rows if t},
-            sum(total for t, _, _, total in rows if t is None))
+        SELECT track,client,count(*),count(*) FILTER (WHERE adoption IN ('used','not_used')),
+            count(*) FILTER (WHERE adoption='used'),
+            count(*) FILTER (WHERE adoption='used' AND outcome='success'),
+            count(*) FILTER (WHERE adoption='used' AND outcome='failure'),
+            count(*) FILTER (WHERE reason='agent_explicit_report' OR report->>'reason'='agent_explicit_report'),
+            count(*) FILTER (WHERE feedback='inapplicable' OR report->>'adoption'='inapplicable'),
+            count(DISTINCT nullif(session_id,'')),
+            count(*) FILTER (WHERE adoption='used' AND reason IN
+                ('rule_signature_matched_succeeded','rule_signature_matched_failed')),
+            count(*) FILTER (WHERE reason='owner_manual_feedback'),
+            count(*) FILTER (WHERE adoption='used' AND reason='user_reported_success' AND outcome='success'),
+            count(*) FILTER (WHERE report->>'reason'='agent_explicit_report' AND
+                (adoption IN ('used','not_used') OR reason='owner_manual_feedback') AND
+                ((feedback IN ('used','not_used','inapplicable') AND feedback<>report->>'adoption')
+                 OR (outcome IN ('success','failure') AND report->>'outcome' IN ('success','failure')
+                     AND outcome<>report->>'outcome')))
+        FROM delivered GROUP BY GROUPING SETS ((track),(client),())
+        """, (owner, owner, list(HOOK_SURFACES), start, end)).fetchall()
+    def stats(total=0, known=0, used=0, succeeded=0, failed=0, reports=0, unsuitable=0, sessions=0,
+              signature_only=0, owner_verdicts=0, user_confirmed=0, report_disagreements=0):
+        return dict(delivered=total, assessable=known, unknown=total-known, adopted=used,
+                    not_used=known-used, succeeded=succeeded, failed=failed, sessions=sessions,
+                    outcome_unknown=used-succeeded-failed, agent_reports=reports, inapplicable=unsuitable,
+                    signature_only=signature_only, owner_verdicts=owner_verdicts, user_confirmed=user_confirmed,
+                    report_disagreements=report_disagreements, coverage_pct=100*known/total if total else None)
+
+    tracks = {k: stats() for k in (*TRACKS, 'untracked')}
+    clients = {}
+    combined = stats()
+    for track, client, *values in rows:
+        if track is not None:
+            tracks[track] = stats(*values)
+        elif client is not None:
+            clients[client] = stats(*values)
+        else:
+            combined = stats(*values)
+    usage = {k: measurement(row['adopted'], row['assessable'], observed=row['delivered'])
+             for k, row in tracks.items() if k in TRACKS}
+    return usage, dict(total=combined, tracks=tracks, clients=clients)
+
+
+def _observation_health(conn, owner, end):
+    result = {}
+    for label, table, stamp in (
+        ('correction', 'habit_correction_evidence', 'recorded_at'),
+        ('pitfall', 'experience_pitfall_events', 'observed_at'),
+    ):
+        last, count, archived = conn.execute(f"""
+            SELECT max({stamp}) FILTER (WHERE source_track='live'),
+                   count(distinct session_id) FILTER (WHERE source_track='live' AND {stamp}>=%s),
+                   max({stamp}) FILTER (WHERE source_track='backfill')
+            FROM {table} WHERE owner_id=%s AND {stamp}<%s
+              AND session_id<>'' AND project<>''
+            """, (end-timedelta(days=7), owner, end)).fetchone()
+        result[label] = dict(last_seen=last.isoformat() if last else None, recent_sessions=count,
+                             archive_last_seen=archived.isoformat() if archived else None)
+    return result
 
 
 def _cost(conn, owner, start, end):
@@ -156,12 +223,15 @@ def _pitfall_coverage(conn, owner):
 def dashboard(conn, owner):
     end = conn.execute('SELECT clock_timestamp()').fetchone()[0]
     start = end - timedelta(days=30)
-    injections, untracked = _injections(conn, owner, start, end)
+    injections, evidence = _injections(conn, owner, start, end)
     cost, meter_start = _cost(conn, owner, start, end)
     passes, models = _model_pass(conn, owner, start, end)
-    values = {'repeat_correction': _recurrences(conn, owner, start, end, pitfall=False),
-              'repeat_pitfall': _recurrences(conn, owner, start, end, pitfall=True),
-              'injection_use': injections, 'tokens_per_entry': cost, 'model_pass': passes}
+    split_at = start + (end - start) / 2
+    windows = dict(days_per_period=15, split_at=split_at.isoformat())
+    values = {'injection_use': injections, 'tokens_per_entry': cost, 'model_pass': passes}
+    for key in ('repeat_correction', 'repeat_pitfall'):
+        values[key], windows[key] = _recurrences(
+            conn, owner, start, end, pitfall=key == 'repeat_pitfall', split_at=split_at)
     metrics = []
     for key, (label, unit, numerator, denominator, source, basis) in DEFINITIONS.items():
         metrics.append(dict(key=key, label=label, unit=unit, numerator_label=numerator,
@@ -170,4 +240,6 @@ def dashboard(conn, owner):
     return {'window': {'start':start.isoformat(), 'end':end.isoformat(), 'days':30},
             'meter_start':meter_start.isoformat() if meter_start else None, 'metrics':metrics, 'models':models,
             'pitfall_backfill_coverage':_pitfall_coverage(conn, owner),
-            'untracked_injections':untracked, 'gate_control':owner_control(conn, owner)}
+            'rework_windows':windows,
+            'delivery_evidence':evidence, 'observation_health':_observation_health(conn,owner,end),
+            'untracked_injections':evidence['tracks']['untracked']['delivered'], 'gate_control':owner_control(conn, owner)}

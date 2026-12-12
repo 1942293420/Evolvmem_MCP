@@ -49,7 +49,9 @@ def test_primary_old_knowledge_recall_is_explicitly_read_only(test_config):
 
         result = server._knowledge_recall({"project":"bluewhale", "query":"历史", "kind":"knowledge"})
 
-        assert result == {"error":"legacy_read_only"}
+        assert result['error'] == 'legacy_read_only'
+        assert result['alternatives'] == ['context_project_recall', 'project_archive_get', 'capability_search']
+        assert result['message'] and set(result) == {'error', 'alternatives', 'message'}
     finally:
         service.close()
 

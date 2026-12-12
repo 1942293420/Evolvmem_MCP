@@ -18,7 +18,7 @@ class BoundaryTests(unittest.TestCase):
         with self.host.request_scope() as guard:
             identity=self.host.authenticate(TOKEN)
             self.host.serve_rpc(identity,{'jsonrpc':'2.0','id':9,'method':'tools/call',
-                'params':{'name':tool,'arguments':dict(args,library_id=L,**(
+                'params':{'name':tool,'arguments':dict(args,project_key='synthetic-project',library_id=L,**(
                     {'request_id':request_id} if tool!='context_read' else {}))}},publish=outputs.append)
         self.assertEqual(1,len(outputs));return outputs[0]
 
@@ -109,7 +109,7 @@ class BoundaryTests(unittest.TestCase):
                     self.port.rows[L][field]=value
                     out=[]
                     self.host.serve_rpc(identity,{'jsonrpc':'2.0','id':1,'method':'tools/call',
-                        'params':{'name':'context_read','arguments':{'library_id':L,'id':1}}},publish=out.append)
+                        'params':{'name':'context_read','arguments':{'library_id':L,'project_key':'synthetic-project','id':1}}},publish=out.append)
                     self.assertIn('error',out[0])
                 self.port.rows[L][field]=original
         self.assertFalse(any(c.db is not None for c in self.port.connections))
@@ -130,7 +130,7 @@ class BoundaryTests(unittest.TestCase):
             with self.host.request_scope():
                 identity=self.host.authenticate(TOKEN)
                 self.host.serve_rpc(identity,{'jsonrpc':'2.0','id':1,'method':'tools/call',
-                    'params':{'name':'memory_add','arguments':dict(self.reference(),library_id=L,request_id='output')}},
+                    'params':{'name':'memory_add','arguments':dict(self.reference(),library_id=L,project_key='synthetic-project',request_id='output')}},
                     publish=failed_output)
         self.assertEqual(1,len(count))
         self.assertEqual(0,self.host.active_requests)

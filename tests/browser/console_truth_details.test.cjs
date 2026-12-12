@@ -90,7 +90,7 @@ test('HTTP delivery drawer shows each outcome in Chinese, and opens the full not
   };
   await f.E.openL3Drawer('open-impressions-l3',{});
   assert.match(body.innerHTML,/核对中文问题/);
-  for(const label of ['已采用','验证失败','等待本轮结束','提交提示时','统一记忆服务','未记录']) assert.ok(body.innerHTML.includes(label),label);
+  for(const label of ['已采用','验证失败','等待本轮结束','提问线索 (L1)','统一记忆服务','未记录']) assert.ok(body.innerHTML.includes(label),label);
   assert.doesNotMatch(body.innerHTML,/>unknown<|>prompt-submit<|>unified-mcp</);
   await f.E.openL3Drawer('open-delivery-note',{id:'manual-abc'});
   assert.match(body.innerHTML,/完整原文&lt;&amp;&gt;/);

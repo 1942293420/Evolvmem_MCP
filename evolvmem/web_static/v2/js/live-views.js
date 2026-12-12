@@ -257,8 +257,12 @@
     if (!data) return '<section class="panel" role="status"><p>个人习惯数据尚未读到。</p><button class="btn" data-act="reload-habits">重新读取</button></section>';
     function evidenceList(items) {
       return (items || []).map(function (e) {
+        const context = e.context || {};
+        const adjacent = [[context.before,"纠正前"],[context.after,"后续回复"],[context.confirmation,"用户反馈"]]
+          .filter(([idx]) => Number.isInteger(idx) && idx > 0).map(([idx,name]) => name + " 第 " + idx + " 条");
+        const links = adjacent.length ? '<br>' + esc(context.source || e.source) + ' · ' + adjacent.join(' · ') : '';
         return '<li><q>' + esc(e.quote) + '</q><br><small class="muted">会话 ' +
-          esc(e.session_id) + ' · ' + esc(e.source) + ' 第 ' + esc(e.event) + ' 条</small></li>';
+          esc(e.session_id) + ' · ' + esc(e.source) + ' 第 ' + esc(e.event) + ' 条' + links + '</small></li>';
       }).join("");
     }
     function candidate(item, pending) {
@@ -292,6 +296,9 @@
     return html;
   }
 
+  E.views.principles = function () {
+    return '<div class="stage-scroll principles-doc">' + root.EvolvMemPrinciples.render(E.state.livePolicy || {}) + '</div>';
+  };
   const recallAnalyticsLink = '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="recall-analytics">召回实效统计 →</button>';
   E.views.overview = function () {
     if (!E.isProduction()) return preview.overview();
@@ -318,6 +325,7 @@
     const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
     return '<div class="page-head"><div class="page-head-left"><h1>' + (foreign ? ('记忆与经验总览 · ' + esc(libraryName)) : '记忆与经验总览') + '</h1></div>' +
       '<div class="overview-actions" role="group" aria-label="常用入口">' +
+      '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="principles">工作原理</button>' +
       (m.experience_restricted ? "" : recallAnalyticsLink) +
       (E.canWrite() ? '<button type="button" class="btn btn-sm" data-act="open-new-exp">+ 新增经验</button>' : "") +
       (canOps ? '<button type="button" class="btn btn-sm" data-act="goto-tab" data-route="review-inbox">审阅待办' + (totalPending != null ? ' (' + esc(totalPending) + ')' : '') + ' →</button>' : "") +
@@ -522,7 +530,7 @@
 
   E.views.evolution = function () {
     if (!E.isProduction()) return preview.evolution();
-    const s = E.state, tabs = [["metrics", "进化指标与自动晋升"], ["habits", "个人习惯"], ["handbook", "常驻手册"], ["errsig", "报错避坑"]];
+    const s = E.state, tabs = [["metrics", "进化指标与自动晋升"], ["habits", "个人习惯"], ["workflows", "流程草稿"], ["handbook", "常驻手册"], ["errsig", "报错避坑"]];
     const foreign = typeof E.isForeignLibrary === "function" && E.isForeignLibrary();
     const isOwn = E.canWrite() && s.libraryCtx === s.ownerId;
     const canOps = typeof E.canInspectOwnerOps === "function" ? E.canInspectOwnerOps() : isOwn;
@@ -530,6 +538,7 @@
       '<div class="subtabs" role="tablist">' + tabs.map(function (t) {
         return '<button type="button" class="subtab ' + (s.evoSubtab === t[0] ? "active" : "") + '" data-act="evo-subtab" data-sub="' + t[0] + '">' + t[1] + '</button>';
       }).join("") + '</div></div></div>';
+    if (s.evoSubtab === "workflows") return head + '<div class="stage-scroll">' + E.workflows.render() + '</div>';
     if (s.evoSubtab === "habits") return head + '<div class="stage-scroll">' + personalHabits(s.liveEvolution?.personal_habits, canOps, isOwn) + '</div>';
     if (s.evoSubtab === "handbook") return head + '<div class="stage-scroll">' + E.handbook.render() + '</div>';
     if (s.evoSubtab === "errsig") return head + '<div class="stage-scroll">' + pitfallLog(s.liveEvolution?.pitfall_events, canOps, isOwn) + '</div>';

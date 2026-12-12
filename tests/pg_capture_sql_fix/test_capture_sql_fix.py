@@ -29,7 +29,8 @@ def source_plan(namespace='owner'):
         row_count=0,native_hash='d'*64,input_hash=None,input_bytes=0) for i,t in enumerate(M.TABLES)]
     return SP.Plan(dict(format='history-sources-seven-manifest-v1',complete=True,sqlite_snapshot_token_resumable=False,
         source=dict(namespace=namespace,file_sha256=run.source_file_sha256,seal_receipt_sha256='a'*64),run=run.manifest,
-        source_schema_hash=run.source_schema_hash,sequence={t:dict(present=True,storage_type='integer',value=0) for t in M.AUTO},
+        source_schema_hash=run.source_schema_hash,sequence={t:dict(present=True,storage_type='integer',value=0,
+            autoincrement_ddl_verified=True,allocation_history_verified=False) for t in M.AUTO},
         highwaters_ready=True,input_bytes=0,pages=pages))
 
 

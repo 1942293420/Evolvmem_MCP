@@ -275,8 +275,21 @@ def test_correction_does_not_duplicate_history_summary(service, monkeypatch):
     org(service, '/correct', {'task_id': tid, 'digest': unit['digest'],
         'expected_revision': unit['revision'], 'project': 'evo', 'reason': '人工核对后改归 Evo'})
     run_worker(service, monkeypatch, model)
-    # Storage may keep two summary rows for the same digest; the read path must
-    # expose only the item the current unit points at.
+    # Current writes reuse the summary. Reproduce the retained, active orphan
+    # from an older writer, including its layers and now-stale derivation.
+    active = next(u for u in org(service, '/units', {'task_id': tid})['items']
+                  if u['digest'] == unit['digest'])
+    with service.store.transaction():
+        orphan = conn.execute(
+            "INSERT INTO context_items(identity_key,content_type,project,scope,status,created_at,updated_at) "
+            "SELECT 'legacy:orphan:' || id,content_type,project,scope,status,created_at,updated_at "
+            "FROM context_items WHERE id=?", (active['item_id'],)).lastrowid
+        conn.execute("INSERT INTO context_layers(item_id,layer,content,content_hash,generator,created_at,updated_at) "
+                     "SELECT ?,layer,content,content_hash,generator,created_at,updated_at "
+                     "FROM context_layers WHERE item_id=?", (orphan,active['item_id']))
+        conn.execute("INSERT INTO unit_derivations(unit_task_id,unit_digest,item_id,kind,project,created_at) "
+                     "VALUES(?,?,?,'session_summary','evo','2026-01-01 00:00:00')",
+                     (tid,active['digest'],orphan))
     summaries = {r[0] for r in conn.execute(
         "SELECT id FROM context_items WHERE content_type='session_summary' AND project='evo'")}
     current = {u['item_id'] for u in org(service, '/units', {'task_id': tid})['items'] if u['project']}

@@ -15,6 +15,9 @@ from evolvmem.context_models import ContextMode
 from evolvmem.context_store import _now_iso
 from tests.test_web_server import _make_service
 from tests.unit_model_fixture import UnitProvider, run_worker
+# This suite scripts the legacy per-archive segmentation prompt and its
+# saved manual ranges. Complete conversation tasks have a different prompt.
+from tests.legacy_organization_fixture import legacy_stored_history
 
 LINES = ('Evo 演示项目：先明确验收条件。', '继续细化：补充边界情况与失败路径。')
 CONT = '继续细化'

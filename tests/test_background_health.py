@@ -310,7 +310,7 @@ def test_health_detail_is_advertised_only_by_lan(lan):
     server = runtime.server_for('kane')
     standalone = next(s for s in tool_specs(adapter=server.adapter, mode=server.context_mode, health=None, catalog=True) if s.name == 'memory_status')
     assert standalone.input_schema['properties']['detail']['enum'] == ['full', 'revision']
-    assert adapter._catalog_specs[('kane', False)]['memory_status']['inputSchema']['properties']['detail']['enum'] == ['full', 'revision', 'health']
+    assert adapter._catalog_for('kane', owner=False)['memory_status']['inputSchema']['properties']['detail']['enum'] == ['full', 'revision', 'health']
 
 
 def test_refresh_requests_cannot_bypass_retry_cadence(lan):

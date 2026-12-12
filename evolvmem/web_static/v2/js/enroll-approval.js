@@ -197,4 +197,4 @@
   } else {
     init();
   }
-})(window);
+})(typeof window === "undefined" ? {} : window);

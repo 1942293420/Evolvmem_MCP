@@ -15,6 +15,7 @@
   ];
 
   E.MODULES = [
+    { id: "principles", label: "工作原理", tab: "overview", status: "live", desc: "从任务续接、经验核验到流程共享" },
     { id: "overview", label: "M1 全景态势与拓扑", tab: "overview", stage: "Stage 1–7", status: "live", desc: "多智能体神经同步总线、系统总框架与实时动态" },
     { id: "review-inbox", label: "M2 L4 双轨审阅箱", tab: "review-inbox", stage: "Stage 2/3/BACK", status: "live", desc: "新会话与旧聊天独立队列、影子盲审与人工裁决" },
     { id: "experiences", label: "M3 个人经验库 v2", tab: "experiences", sub: "list", stage: "Stage 2/4", status: "live", desc: "四分类经验浏览、手工快速录入与按模型回滚" },

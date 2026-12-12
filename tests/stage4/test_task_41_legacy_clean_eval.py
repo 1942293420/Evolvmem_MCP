@@ -8,7 +8,7 @@ import sqlite3
 
 import pytest
 
-from evolvmem.experience_v2.clean.evaluator import evaluate_legacy_clean
+from evolvmem.experience_v2.clean.evaluator import _evaluate_l0, evaluate_legacy_clean
 from evolvmem.experience_v2.clean.legacy_reader import (
     LegacyExperienceRecord,
     open_sqlite_readonly,
@@ -185,6 +185,9 @@ def test_open_sqlite_readonly_rejects_writes_and_avoids_history_tables(tmp_path:
     rows = read_legacy_experience_candidates(db_path)
     assert len(rows) == 10  # 4 context_items(exp) + 2 learning_memories + 4 capability_memories
     assert all(isinstance(r, LegacyExperienceRecord) for r in rows)
+    capability = next(r for r in rows if r.legacy_id == 'capability_memories:10')
+    assert capability.problem == '计费接口必须注入 tenant_id 请求头'
+    assert capability.reusable_experience == '调用内部计费门户前必须设置 tenant_id 标头否则返回 400。'
 
     import evolvmem.experience_v2.clean.legacy_reader as lr_mod
     src = Path(lr_mod.__file__).read_text(encoding='utf-8')
@@ -193,6 +196,17 @@ def test_open_sqlite_readonly_rejects_writes_and_avoids_history_tables(tmp_path:
     sql_blob = '\n'.join(strings).lower()
     for forbidden in ('from sessions', 'from messages', 'from observations', 'history_archive'):
         assert forbidden not in sql_blob
+
+
+def test_capability_with_missing_or_repeated_answer_fails_closed(tmp_path: Path):
+    db_path = tmp_path / 'legacy.db'
+    _build_legacy_sqlite(db_path)
+    for content in ('', '计费接口必须注入 tenant_id 请求头'):
+        with sqlite3.connect(db_path) as conn:
+            conn.execute('UPDATE capability_memories SET content=? WHERE memory_id=10', (content,))
+        record = next(r for r in read_legacy_experience_candidates(db_path)
+                      if r.legacy_id == 'capability_memories:10')
+        assert not _evaluate_l0(record)[0]
 
 
 def test_evaluate_legacy_clean_l0_l1_l2_and_zero_mutations(pg_s4_migrated, tmp_path: Path):

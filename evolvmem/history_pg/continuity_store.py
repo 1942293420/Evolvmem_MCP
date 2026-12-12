@@ -11,6 +11,7 @@ import uuid
 import psycopg
 from psycopg.rows import dict_row
 
+from evolvmem.history_pg import continuity_selection as selection
 from evolvmem.history_pg.config import PgHistoryConfig, PgHistoryPool
 from evolvmem.lan_sharing import LanError, validate_request_id
 
@@ -249,53 +250,38 @@ class PgContinuityStore:
                 conn, project=project, workspace_path=ws_path, repo_root_commit=repo_rc,
             )
             rev = self._memory_revision(conn)
-            ws_row = None
-            if fp and project_surfaces:
-                ws_row = conn.execute(
-                    "SELECT w.* FROM em_runtime.continuity_focus f "
-                    "JOIN em_runtime.continuity_workstreams w ON w.id = f.workstream_id "
-                    "WHERE lower(f.project)=ANY(%s) AND f.workspace_fingerprint=%s "
-                    "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind='project' AND COALESCE(NULLIF(tp.project,''),tp.key)=w.project) "
-                    "LIMIT 1",
-                    (project_surfaces, fp),
-                ).fetchone()
-            if ws_row is None and project_surfaces:
-                ws_row = conn.execute(
-                    "SELECT * FROM em_runtime.continuity_workstreams w WHERE lower(w.project)=ANY(%s) AND w.status='open' "
-                    "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind='project' AND COALESCE(NULLIF(tp.project,''),tp.key)=w.project) "
-                    "ORDER BY w.updated_at DESC LIMIT 1",
-                    (project_surfaces,),
-                ).fetchone()
+            ws_row, choices = selection.select_task(
+                conn, project_surfaces, fp, args, target=str(args.get("workstream_id") or "").strip(),
+            )
+            if choices:
+                block = ("有多个任务或工作区不同。请先用 continuity_find 核对目标，再按 workstream_id 续接。" +
+                         " ".join(r["snippet"][:56] for r in choices[:3]))[:max_chars]
+                return {"project": project, "block": block, "selected_ids": [], "used_chars": len(block),
+                        "memory_revision": f"{rev}.0", "workstream_id": "", "checkpoint_revision": 0,
+                        "continuation": None, "continuation_code": "ambiguous", "candidates": choices,
+                        "disclosure": str(args.get("disclosure") or "")}
+            staleness = ("workspace_mismatch" if fp and ws_row and ws_row["workspace_fingerprint"] != fp
+                         else "fresh" if fp else "unverified")
+            source = ws_row["checkpoint_source"] if ws_row else ""
+            code = ("snapshot_only" if source == "snapshot" else
+                    "workspace_mismatch" if staleness == "workspace_mismatch" else
+                    "ok" if ws_row else "no_active_workstream")
+            label = {"snapshot":"会话快照（未核验进度）", "recovered":"恢复的正式断点"}.get(source, "当前断点")
 
             disclosure = str(args.get("disclosure") or "").strip().lower()
             lines: list[str] = []
             selected_ids: list[int] = []
             if disclosure == "l0":
                 if ws_row:
-                    summary = ""
-                    if ws_row.get("current_context_id"):
-                        cid = int(ws_row["current_context_id"])
-                        layers = conn.execute(
-                            "SELECT layer, content FROM em_runtime.context_layers WHERE item_id=%s ORDER BY layer",
-                            (cid,),
-                        ).fetchall()
-                        layer_text = {r["layer"]: r["content"] for r in layers}
-                        raw = (layer_text.get("l0") or "").strip()
-                        if not raw:
-                            for ln in (layer_text.get("l1") or "").splitlines():
-                                if ln.strip():
-                                    raw = ln.strip()
-                                    break
-                        summary = re.sub(r"\s+", " ", raw).strip()
-                        selected_ids.append(cid)
-                    if not summary:
-                        fallback_raw = str(ws_row.get("objective") or ws_row.get("title") or "").strip()
-                        summary = re.sub(r"\s+", " ", fallback_raw).strip()
+                    if ws_row.get("effective_id"):
+                        selected_ids.append(int(ws_row["effective_id"]))
+                    raw = str(ws_row.get("title") or ws_row.get("objective") or "")
+                    summary = re.sub(r"\s+", " ", raw).strip()
                     if len(summary) > 120:
                         summary = summary[:119].rstrip() + "…"
                     summary_part = f" {summary}" if summary else ""
                     lines.append(
-                        f"当前断点：{ws_row['id']} (rev={ws_row['checkpoint_revision']}){summary_part}（续接请调 continuity_resume）"
+                        f"{label}：{ws_row['id']} (rev={ws_row['checkpoint_revision']}){summary_part}（续接请调 continuity_resume）"
                     )
                 else:
                     lines.append(
@@ -310,13 +296,13 @@ class PgContinuityStore:
                     "memory_revision": f"{rev}.0",
                     "workstream_id": ws_row["id"] if ws_row else "",
                     "checkpoint_revision": int(ws_row["checkpoint_revision"]) if ws_row else 0,
-                    "continuation": {"workstream_id": ws_row["id"], "staleness": "fresh"} if ws_row else None,
-                    "continuation_code": "ok" if ws_row else "no_active_workstream",
+                    "continuation": {"workstream_id": ws_row["id"], "staleness": staleness, **selection.describe(ws_row)} if ws_row else None,
+                    "continuation_code": code,
                     "disclosure": "l0",
                 }
 
-            if ws_row and ws_row.get("current_context_id"):
-                cid = int(ws_row["current_context_id"])
+            if ws_row and ws_row.get("effective_id"):
+                cid = int(ws_row["effective_id"])
                 layers = conn.execute(
                     "SELECT layer, content FROM em_runtime.context_layers WHERE item_id=%s ORDER BY layer",
                     (cid,),
@@ -324,7 +310,7 @@ class PgContinuityStore:
                 layer_text = {r["layer"]: r["content"] for r in layers}
                 l1 = layer_text.get("l1") or layer_text.get("l0") or ""
                 if l1:
-                    lines.append(f"[Continuity workstream {ws_row['id']} rev={ws_row['checkpoint_revision']}]\n{l1}")
+                    lines.append(f"[{label} · Continuity workstream {ws_row['id']} rev={ws_row['checkpoint_revision']}]\n{l1}")
                     selected_ids.append(cid)
 
             ctx_rows = conn.execute(
@@ -368,8 +354,8 @@ class PgContinuityStore:
                 "memory_revision": f"{rev}.0",
                 "workstream_id": ws_row["id"] if ws_row else "",
                 "checkpoint_revision": int(ws_row["checkpoint_revision"]) if ws_row else 0,
-                "continuation": {"workstream_id": ws_row["id"], "staleness": "fresh"} if ws_row else None,
-                "continuation_code": "ok" if ws_row else "no_active_workstream",
+                "continuation": {"workstream_id": ws_row["id"], "staleness": staleness, **selection.describe(ws_row)} if ws_row else None,
+                "continuation_code": code,
             }
 
     def context_project_recall(self, user_id: str, args: dict[str, Any], *, statement_timeout_ms: int | None = None) -> dict[str, Any]:
@@ -516,7 +502,11 @@ class PgContinuityStore:
 
     @staticmethod
     def _build_checkpoint_layers(args: dict[str, Any], dev_id: str) -> tuple[str, str, str]:
-        summary = str(args.get("summary") or args.get("objective") or args.get("state") or "Checkpoint saved").strip()
+        completed = args.get("completed_steps")
+        last = completed[-1] if isinstance(completed, list) and completed else ""
+        summary = next((str(value).strip() for value in (args.get("summary"), args.get("objective"),
+                        args.get("state"), args.get("current_step"), last, args.get("next_step"), args.get("next_action"))
+                        if value and str(value).strip()), "Checkpoint saved")
         next_step = str(args.get("next_step") or args.get("next_action") or "").strip()
         current_step = str(args.get("current_step") or "").strip()
         l0 = summary[:180]
@@ -527,9 +517,12 @@ class PgContinuityStore:
             l1_parts.append(f"Next: {next_step}")
         l1 = "\n".join(part for part in l1_parts if part).strip()
         l2_obj: dict[str, Any] = {"summary": summary, "next_step": next_step, "device_id": dev_id}
+        key_hash = args.get("session_key") or selection.session_key(args)
+        if key_hash:
+            l2_obj["session_key"] = key_hash
         for key in (
             "objective", "current_step", "next_action", "accepted_decisions",
-            "completed_steps", "blockers", "adopted_experiences", "changes", "pending_checks",
+            "completed_steps", "blockers", "adopted_experiences", "changes", "pending_checks", "evidence_refs",
         ):
             if args.get(key) not in (None, "", []):
                 l2_obj[key] = args[key]
@@ -610,11 +603,7 @@ class PgContinuityStore:
                         (alias, project, now_utc),
                     )
 
-            ws = conn.execute(
-                "SELECT * FROM em_runtime.continuity_workstreams WHERE project=%s AND workspace_fingerprint=%s AND status IN ('open','paused','blocked') "
-                "ORDER BY updated_at DESC LIMIT 1 FOR UPDATE",
-                (project, fp),
-            ).fetchone()
+            ws, _ = selection.select_task(conn, [project.lower()], fp, args, write=True)
             focused_ws_id, focus_rev = self._focus_revision(conn, project, fp)
 
             if ws is not None:
@@ -625,7 +614,7 @@ class PgContinuityStore:
                     focused_ws_id = ws_id
                 layers = conn.execute(
                     "SELECT layer, content FROM em_runtime.context_layers WHERE item_id=%s",
-                    (ws["current_context_id"],),
+                    (ws["effective_id"],),
                 ).fetchall()
                 ckpt = {r["layer"].lower(): r["content"] for r in layers}
                 result = {
@@ -638,7 +627,8 @@ class PgContinuityStore:
                     "state_version": int(ws["state_version"]),
                     "focus_revision": focus_rev,
                     "focused": focused_ws_id == ws_id,
-                    "context_id": int(ws["current_context_id"]),
+                    "context_id": int(ws["effective_id"]),
+                    **selection.describe(ws),
                     "checkpoint": ckpt,
                 }
                 conn.execute(
@@ -769,11 +759,7 @@ class PgContinuityStore:
                     raise LanError("workstream_not_found")
                 project = ws["project"]
             elif action != "create":
-                ws = conn.execute(
-                    "SELECT * FROM em_runtime.continuity_workstreams WHERE project=%s AND workspace_fingerprint=%s AND status IN ('open','paused','blocked') "
-                    "ORDER BY updated_at DESC LIMIT 1 FOR UPDATE",
-                    (project, fp),
-                ).fetchone()
+                ws, _ = selection.select_task(conn, [project.lower()], fp, args, write=True)
 
             _, cur_focus_rev = self._focus_revision(conn, project, fp)
             if exp_focus_rev is not None and exp_focus_rev != cur_focus_rev:
@@ -812,7 +798,7 @@ class PgContinuityStore:
                 if action == "switch_focus":
                     if ws["status"] in ("completed", "cancelled"):
                         raise LanError("focus_conflict")
-                    focus_rev = self._upsert_focus(conn, project, ws["workspace_fingerprint"] or fp, ws_id, now_utc)
+                    focus_rev = self._upsert_focus(conn, project, fp if ws_path else ws["workspace_fingerprint"], ws_id, now_utc)
                     conn.execute(
                         "INSERT INTO em_runtime.continuity_events (workstream_id, event_type, before_revision, after_revision, before_state_version, after_state_version, error_code, created_at) "
                         "VALUES (%s,'switch_focus',%s,%s,%s,%s,'',%s)",
@@ -834,6 +820,10 @@ class PgContinuityStore:
                     )
                     return result
 
+                if ws["status"] in ("completed", "cancelled") and action in (
+                    "resume", "unblock", "pause", "block", "cancel", "complete",
+                ):
+                    raise LanError("invalid_transition")
                 status_map = {
                     "pause": "paused",
                     "block": "blocked",
@@ -846,7 +836,8 @@ class PgContinuityStore:
                 completed_at = now_utc if next_status in ("completed", "cancelled") else ws.get("completed_at")
                 after_rev = before_rev + 1
                 after_sv = before_sv + 1
-                l0, l1, l2 = self._build_checkpoint_layers(args, dev_id)
+                values = selection.merged_checkpoint(conn, ws, args)
+                l0, l1, l2 = self._build_checkpoint_layers(values, dev_id)
                 cid = self._upsert_checkpoint_item(conn, project=project, ws_id=ws_id, l0=l0, l1=l1, l2=l2, now_utc=now_utc)
                 conn.execute(
                     "UPDATE em_runtime.continuity_workstreams SET current_context_id=%s, checkpoint_revision=%s, state_version=%s, status=%s, completed_at=%s, updated_at=%s WHERE id=%s",
@@ -894,6 +885,13 @@ class PgContinuityStore:
         ws_path = str(args.get("workspace_path") or "").strip()
         dev_id = str(args.get("device_id") or "").strip()
         fp = _ws_fp(ws_path, dev_id) if ws_path and dev_id else ""
+        if not args.get("workstream_id") and str(args.get("query") or "").strip():
+            matches = self.continuity_find(user_id, {**args, "limit": 10, "status": "unfinished"},
+                                           statement_timeout_ms=statement_timeout_ms)["candidates"]
+            if len(matches) != 1:
+                return {"found": False, "staleness": "ambiguous" if matches else "none",
+                        "checkpoint": {}, "candidates": matches}
+            args = {**args, "workstream_id": matches[0]["workstream_id"]}
         dbname = self.config.resolve_user_history_db(user_id)
         raw_repo = args.get("repo_snapshot") if isinstance(args.get("repo_snapshot"), dict) else {}
         with self.pool.connection(dbname, role_kind="reader", statement_timeout_ms=statement_timeout_ms) as conn:
@@ -901,36 +899,16 @@ class PgContinuityStore:
             project, project_surfaces = self._resolve_canonical_project(
                 conn, project=project, workspace_path=ws_path, repo_root_commit=str(raw_repo.get("root_commit") or ""),
             )
-            ws = None
-            staleness = "fresh"
-            focus_rev = 0
-            if fp and project_surfaces:
-                f_row = conn.execute(
-                    "SELECT workstream_id, revision FROM em_runtime.continuity_focus WHERE lower(project)=ANY(%s) AND workspace_fingerprint=%s LIMIT 1",
-                    (project_surfaces, fp),
-                ).fetchone()
-                if f_row:
-                    focus_rev = int(f_row["revision"] or 0)
-                    if f_row["workstream_id"]:
-                        ws = conn.execute(
-                            "SELECT * FROM em_runtime.continuity_workstreams WHERE id=%s",
-                            (f_row["workstream_id"],),
-                        ).fetchone()
-            if ws is None and fp and project_surfaces:
-                ws = conn.execute(
-                    "SELECT * FROM em_runtime.continuity_workstreams WHERE lower(project)=ANY(%s) AND workspace_fingerprint=%s ORDER BY updated_at DESC LIMIT 1",
-                    (project_surfaces, fp),
-                ).fetchone()
-            if ws is None and project_surfaces:
-                ws = conn.execute(
-                    "SELECT * FROM em_runtime.continuity_workstreams WHERE lower(project)=ANY(%s) ORDER BY updated_at DESC LIMIT 1",
-                    (project_surfaces,),
-                ).fetchone()
-                if ws is not None and fp:
-                    staleness = "workspace_mismatch"
+            target = str(args.get("workstream_id") or "").strip()
+            ws, choices = selection.select_task(conn, project_surfaces, fp, args, target=target)
             if ws is None:
-                return {"found": False, "staleness": "none", "checkpoint": {}}
-            layers = conn.execute("SELECT layer, content FROM em_runtime.context_layers WHERE item_id=%s", (ws["current_context_id"],)).fetchall()
+                return {"found": False, "staleness": "ambiguous" if choices else "none",
+                        "checkpoint": {}, "candidates": choices}
+            staleness = ("workspace_mismatch" if fp and ws["workspace_fingerprint"] != fp
+                         else "fresh" if fp else "unverified")
+            focus_rev = int(ws["focus_rev"])
+            layers = conn.execute("SELECT layer, content FROM em_runtime.context_layers WHERE item_id=%s",
+                                  (ws["effective_id"],)).fetchall()
             ckpt = {r["layer"].lower(): r["content"] for r in layers}
             return {
                 "found": True,
@@ -941,6 +919,7 @@ class PgContinuityStore:
                 "state_version": int(ws["state_version"]),
                 "focus_revision": focus_rev,
                 "staleness": staleness,
+                **selection.describe(ws),
                 "checkpoint": ckpt,
             }
 
@@ -950,6 +929,9 @@ class PgContinuityStore:
         if not q:
             return []
         tokens = [q]
+        intent = re.sub(r"^(?:请)?(?:继续|接着|恢复|续接|resume\s+|continue\s+)(?:上次的?|之前的?)?\s*", "", q)
+        if len(intent) >= 2 and intent != q:
+            tokens.append(intent)
         for part in re.findall(r"[A-Za-z0-9_./:-]{2,}|[\u4e00-\u9fff]{2,}", q):
             if part not in tokens:
                 tokens.append(part)
@@ -984,22 +966,23 @@ class PgContinuityStore:
             else:
                 status_clause = "w.status IN ('open', 'paused', 'blocked')"
 
+            params = [status_mode] if status_mode in ("open", "paused", "blocked", "completed", "cancelled") else []
+            if filter_surfaces:
+                status_clause += " AND lower(w.project)=ANY(%s)"
+                params.append(filter_surfaces)
             sql = (
                 "SELECT w.id, w.project, w.workspace_fingerprint, w.current_context_id, "
                 "w.checkpoint_revision, w.state_version, w.status, w.updated_at, "
-                "COALESCE(p.display_name, '') AS display_name, COALESCE(p.summary, '') AS project_summary "
-                "FROM em_runtime.continuity_workstreams w "
-                "LEFT JOIN em_history.projects p ON lower(p.project) = lower(w.project) "
-                f"WHERE {status_clause} "
-                "AND NOT EXISTS (SELECT 1 FROM em_history.management_trash tp WHERE tp.kind='project' AND COALESCE(NULLIF(tp.project,''),tp.key)=w.project) "
-                "ORDER BY w.updated_at DESC LIMIT 200"
+                "COALESCE(p.display_name, '') AS display_name, COALESCE(p.summary, '') AS project_summary, "
+                + selection.SOURCE_COLUMNS + selection.SOURCE +
+                " LEFT JOIN em_history.projects p ON lower(p.project)=lower(w.project) "
+                f"WHERE {status_clause} AND " + selection.VISIBLE
             )
-            params: tuple[Any, ...] = (status_mode,) if status_mode in ("open", "paused", "blocked", "completed", "cancelled") else ()
             ws_rows = conn.execute(sql, params).fetchall()
             if not ws_rows:
                 return {"found": False, "query": query, "count": 0, "candidates": [], "read_only": True}
 
-            cids = [int(r["current_context_id"]) for r in ws_rows if r.get("current_context_id")]
+            cids = [int(r["effective_id"]) for r in ws_rows]
             layers_by_cid: dict[int, dict[str, str]] = {}
             if cids:
                 for lr in conn.execute(
@@ -1018,7 +1001,7 @@ class PgContinuityStore:
                 proj_low = proj_name.casefold()
                 if filter_surfaces and proj_low not in filter_surfaces:
                     continue
-                ckpt = layers_by_cid.get(int(r["current_context_id"]), {})
+                ckpt = layers_by_cid.get(int(r["effective_id"]), {})
                 l0 = ckpt.get("l0", "")
                 l1 = ckpt.get("l1", "")
                 l2 = ckpt.get("l2", "")
@@ -1078,12 +1061,16 @@ class PgContinuityStore:
                     "updated_at": r["updated_at"],
                     "staleness": staleness,
                     "snippet": snippet,
+                    **selection.describe(r),
                     "match_fields": sorted(match_fields),
                     "score": round(score, 3),
                     "_ckpt": ckpt,
                 })
 
-            scored.sort(key=lambda item: (item["score"], str(item["updated_at"])), reverse=True)
+            scored.sort(key=lambda item: (item["snippet"].strip() not in ("", "Checkpoint saved"),
+                                        item["score"], item["checkpoint_source"] != "snapshot",
+                                        item["staleness"] == "fresh", str(item["updated_at"]), item["workstream_id"]),
+                        reverse=True)
             top = scored[:limit]
             include_ckpt = len(top) == 1
             candidates = []
@@ -1108,8 +1095,11 @@ class PgContinuityStore:
             conn.row_factory = dict_row
             project, project_surfaces = self._resolve_canonical_project(conn, project=project)
             rows = conn.execute(
-                "SELECT id, project, checkpoint_revision, state_version, status, updated_at FROM em_runtime.continuity_workstreams "
-                "WHERE (%s='' OR lower(project)=ANY(%s)) ORDER BY updated_at DESC LIMIT 20",
+                "SELECT w.id,w.project,w.checkpoint_revision,w.state_version,w.status,w.updated_at," +
+                selection.SOURCE_COLUMNS + selection.SOURCE +
+                " WHERE (%s='' OR lower(w.project)=ANY(%s)) AND " + selection.VISIBLE +
+                " ORDER BY w.status IN ('open','paused','blocked') DESC,"
+                " (cur.content_type<>'session_backfill' OR prior.id IS NOT NULL) DESC,w.updated_at DESC LIMIT 20",
                 (project, project_surfaces or [""]),
             ).fetchall()
             return {"workstreams": [dict(r) for r in rows]}

@@ -563,12 +563,16 @@ def test_pg_capture_upload_recapture_same_request_id(tmp_path: Path) -> None:
         "extract": False, "request_id": req_a, "source_order": 300, "current_sha256": sha_a,
     })
     assert r3["status"] == "archived" and r3["current"] is True and r3["source_order"] == 300 and r3["archive_id"] == r1["archive_id"]
+    # Request identity is checked before monotone upload ordering. Exercise both gates.
+    stale = {
+        "device_id": dev_id, "session_id": sess_id, "project": "", "sha256": sha_a,
+        "total_bytes": len(raw_a), "offset": 0, "content_b64": base64.b64encode(raw_a).decode(),
+        "extract": False, "request_id": req_a, "source_order": 250, "current_sha256": sha_a,
+    }
+    with pytest.raises(LanError, match="request_id_conflict"):
+        store.upload("jiangli", stale)
     with pytest.raises(LanError, match="upload_metadata_conflict"):
-        store.upload("jiangli", {
-            "device_id": dev_id, "session_id": sess_id, "project": "", "sha256": sha_a,
-            "total_bytes": len(raw_a), "offset": 0, "content_b64": base64.b64encode(raw_a).decode(),
-            "extract": False, "request_id": req_a, "source_order": 250, "current_sha256": sha_a,
-        })
+        store.upload("jiangli", {**stale, "request_id": f"fresh-{uuid.uuid4().hex}"})
 
 
 def test_pg_capture_status_exact_sha256_lookup(tmp_path: Path) -> None:

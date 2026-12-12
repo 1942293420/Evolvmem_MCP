@@ -22,6 +22,10 @@ from .pg_experience_store import open_experience_conn
 
 LOG = logging.getLogger(__name__)
 RULES_VERSION = 3
+# The old Antigravity parser attached a generic result to the last call
+# even if several commands shared a step. Only this derived cache is stale.
+SIGNATURE_PARSER = 2
+_SIGNATURE_OUTCOMES = ('rule_signature_matched_succeeded', 'rule_signature_matched_failed')
 
 
 class ArchiveSource:
@@ -109,10 +113,12 @@ def _update_unavailable(db, tokens, reason):
     unknown = dict(adoption='unknown',outcome='unknown',reason=reason,evidence=[],llm_calls=0)
     # Keep verified evidence and its precise source revision if a later read fails.
     db.execute("""UPDATE retrieval_impressions SET outcome_check_status=%s,
-            usage_result=CASE WHEN usage_result ? 'source' THEN usage_result ELSE %s END,
+            usage_result=CASE WHEN usage_result ? 'source' THEN usage_result ELSE %s::jsonb ||
+                CASE WHEN usage_result ? 'agent_report' THEN jsonb_build_object('agent_report',usage_result->'agent_report')
+                     ELSE '{}'::jsonb END END,
             outcome_due=clock_timestamp()+interval '2 minutes'
             WHERE delivery_id=ANY(%s::uuid[])
-              AND outcome_check_status NOT IN ('reported','manual_verified')
+              AND outcome_check_status NOT IN ('legacy_skipped','reported','manual_verified')
               AND coalesce(usage_result->>'reason','') NOT IN ('agent_explicit_report','owner_manual_feedback')""",
                (reason, Jsonb(unknown), tokens))
 
@@ -124,7 +130,17 @@ def process_one(db, source, *, llm_reviewer=None):
         ORDER BY outcome_due,id LIMIT 1""").fetchone()
     if not candidate:
         return False
-    recipient, session = candidate
+    return _process_session(db, source, *candidate, llm_reviewer=llm_reviewer)
+
+
+def refresh_cached_signatures(db, source, recipient, session, delivery_ids):
+    """Revalidate named automatic receipts only, never a model call or a new delivery."""
+    if not delivery_ids or not recipient or not session:
+        return False
+    return _process_session(db, source, recipient, session, refresh_ids=set(delivery_ids))
+
+
+def _process_session(db, source, recipient, session, *, llm_reviewer=None, refresh_ids=None):
     locked = db.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0))",
                         ('usage:'+recipient+'\x1f'+session,)).fetchone()[0]
     if not locked:
@@ -148,6 +164,8 @@ def process_one(db, source, *, llm_reviewer=None):
         for r in records
     }
     tokens = [e.token for e in exposures]
+    if refresh_ids is not None and not refresh_ids.intersection(tokens):
+        return False
     try:
         try:
             head = source.head(recipient,session)
@@ -157,17 +175,31 @@ def process_one(db, source, *, llm_reviewer=None):
             raise ArchiveIssue('archive_unavailable')
         archive, device, fmt, digest, path = head
         ref = dict(archive_id=archive, device_id=device, sha256=digest, format=fmt)
-        needs_eval = any(
+        stale = {
+            token for token, meta in rec_by_token.items()
+            if fmt == ANTIGRAVITY_FORMAT and (prior := meta['prior'])
+            and prior.get('source') == ref and prior.get('reason') in _SIGNATURE_OUTCOMES
+            and prior.get('signature_parser', 1) == 1
+        }
+        if refresh_ids is not None:
+            stale.intersection_update(refresh_ids)
+            if not stale:
+                return False
+        needs_eval = refresh_ids is None and any(
             (not prior or prior.get('source') != ref or prior.get('rules_version') != RULES_VERSION
              or (llm_reviewer is not None
-                 and ch != 'context-trigger'
+                 and ch != 'context-trigger' and not prior.get('local_recheck')
                  and prior.get('adoption') == 'unknown'
                  and prior.get('reason') == 'insufficient_evidence'
                  and int(prior.get('llm_calls') or 0) == 0))
             and (not prior or prior.get('reason') not in _PROTECTED_REASONS)
             for _, _, _, _, prior, _, _, _, _, _, ch in records
         )
-        if needs_eval:
+        if needs_eval or stale:
+            # Keep all exposures in the attribution competition but replace
+            # only stale automatic outcomes when the head has not changed.
+            if not needs_eval:
+                llm_reviewer = None
             rows_cache = None
             if hasattr(source, 'open'):
                 with source.open(path, digest) as stream:
@@ -193,13 +225,17 @@ def process_one(db, source, *, llm_reviewer=None):
             llm_budget_left = 2
             updates = []
             for token, outcome in outcomes.items():
-                if token in protected_tokens:
+                if token in protected_tokens or (not needs_eval and token not in stale):
                     continue
                 meta = rec_by_token.get(token) or {}
                 prior = meta.get('prior')
                 payload = {**outcome, 'source': ref, 'rules_version': RULES_VERSION}
+                if token in stale:
+                    payload['local_recheck'] = True
+                if fmt == ANTIGRAVITY_FORMAT and (token in stale or outcome.get('reason') in _SIGNATURE_OUTCOMES):
+                    payload['signature_parser'] = SIGNATURE_PARSER
                 if (
-                    llm_reviewer is not None
+                    llm_reviewer is not None and token not in stale
                     and rows_cache is not None
                     and meta.get('channel') != 'context-trigger'
                     and outcome.get('adoption') == 'unknown'
@@ -233,17 +269,29 @@ def process_one(db, source, *, llm_reviewer=None):
                         llm_budget_left -= 1
                         if isinstance(reviewed, dict):
                             payload = reviewed
-                updates.append((Jsonb(payload), token))
+                updates.append((Jsonb(payload), token, Jsonb(prior) if prior is not None else None))
             if updates:
                 with db.cursor() as cursor:
-                    cursor.executemany("""UPDATE retrieval_impressions SET usage_result=%s
+                    cursor.executemany("""UPDATE retrieval_impressions SET usage_result=%s::jsonb ||
+                                    CASE WHEN usage_result ? 'agent_report'
+                                         THEN jsonb_build_object('agent_report',usage_result->'agent_report')
+                                         ELSE '{}'::jsonb END
                                   WHERE delivery_id=%s AND delivery_state='delivered'
-                                    AND outcome_check_status NOT IN ('reported','manual_verified')
+                                    AND usage_result IS NOT DISTINCT FROM %s::jsonb
+                                    AND outcome_check_status NOT IN ('legacy_skipped','reported','manual_verified')
                                     AND coalesce(usage_result->>'reason','') NOT IN ('agent_explicit_report','owner_manual_feedback')""", updates)
+                    if refresh_ids is not None:
+                        return cursor.rowcount > 0
+            if refresh_ids is not None:
+                return False
     except ArchiveIssue as exc:
+        if refresh_ids is not None:
+            raise
         _update_unavailable(db,tokens,str(exc))
         return True
     except (LanError,OSError,ValueError):
+        if refresh_ids is not None:
+            raise
         _update_unavailable(db,tokens,'archive_read_unavailable')
         return True
     # Late receipts, appended corrections and newer heads remain eligible. An
@@ -253,7 +301,7 @@ def process_one(db, source, *, llm_reviewer=None):
             WHEN delivered_at < now()-interval '1 day' THEN interval '1 day'
             WHEN delivered_at < now()-interval '1 hour' THEN interval '10 minutes'
             ELSE interval '30 seconds' END WHERE delivery_id=ANY(%s::uuid[])
-            AND outcome_check_status NOT IN ('reported','manual_verified')""",(tokens,))
+            AND outcome_check_status NOT IN ('legacy_skipped','reported','manual_verified')""",(tokens,))
     return True
 
 

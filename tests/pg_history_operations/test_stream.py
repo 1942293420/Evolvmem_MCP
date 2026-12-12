@@ -1,4 +1,4 @@
-import test_operations
+from . import test_operations
 from contextlib import closing
 import hashlib,json,os
 from pathlib import Path
@@ -52,7 +52,8 @@ def parent(binding):
         tuple((t,0) for t in SM.TABLES),tuple((t,0) for t in SM.AUTO))
     pages=[dict(table=t,ordinal=i,chunk_key='s'+str(i).zfill(6),after=None,end=None,exhausted=True,row_count=0,
         native_hash='a'*64,input_hash=None,input_bytes=0) for i,t in enumerate(SM.TABLES)]
-    seq={t:dict(present=True,value=0,storage_type='integer') for t in SM.AUTO}
+    seq={t:dict(present=True,value=0,storage_type='integer',
+                autoincrement_ddl_verified=True,allocation_history_verified=False) for t in SM.AUTO}
     return SP.Plan(dict(format='history-sources-seven-manifest-v1',complete=True,sqlite_snapshot_token_resumable=False,
         source=binding,run=run.manifest,source_schema_hash=run.source_schema_hash,sequence=seq,highwaters_ready=True,input_bytes=0,pages=pages))
 
@@ -105,7 +106,15 @@ class Stream(Fixture):
         for i,mutation in enumerate(mutations):
             folder=Path(self.temp.name)/str(i);folder.mkdir();ref=source(folder,mutate=mutation);phase=N.Phase(ref)
             with self.assertRaises(M.ImportError):
-                with phase:phase.page('organization_review_vectors',None,0)
+                # Canonical byte limits can split a valid prefix from a bad row.
+                # Follow each page through the first invalid row, even after repaging.
+                with phase:
+                    after=None
+                    for index in range(131):
+                        spec,*_=phase.page('organization_review_vectors',after,index)
+                        if spec['exhausted']:break
+                        self.assertNotEqual(after,spec['end'])
+                        after=spec['end']
             self.assertFalse(phase.proven_complete)
     def test_source_absent_auto_and_explicit_zero_remain_distinct(self):
         found=[]

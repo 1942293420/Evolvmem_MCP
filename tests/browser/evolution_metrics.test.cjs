@@ -77,3 +77,123 @@ test('one click sends the owner revision and CSRF, and refreshed state prevents 
   assert.match(E.views.evolution(),/按现有门禁规则处理/);
   assert.match(E.lastToast.msg,/已恢复评估/);
 });
+
+
+test('the effect panel separates proof coverage, adoption, and execution from business results', () => {
+  const E = page();
+  const data = JSON.parse(JSON.stringify(sample));
+  const low = {delivered:793,assessable:11,coverage_pct:100*11/793,unknown:782,
+    adopted:11,not_used:0,succeeded:9,failed:2,agent_reports:17,inapplicable:18,signature_only:10,user_confirmed:1};
+  data.effects.delivery_evidence = {total:low,tracks:{live:low},clients:{'<client>':low}};
+  data.effects.metrics[0].live = {value:100,numerator:11,denominator:11,observed:793};
+  data.effects.observation_health = {pitfall:{recent_sessions:0,last_seen:null},correction:{recent_sessions:0,last_seen:null}};
+  E.state.liveEvolution = data;
+  const html = E.effectMetrics.render();
+  assert.match(html,/证据覆盖/);
+  assert.match(html,/1\.39%/);
+  assert.match(html,/782/);
+  assert.match(html,/仅匹配操作特征<\/dt><dd>10/);
+  assert.match(html,/用户确认有效<\/dt><dd>1/);
+  assert.match(html,/近 7 天/);
+  assert.match(html,/&lt;client&gt;/);
+  assert.doesNotMatch(html,/<client>/);
+  assert.match(html,/业务验收/);
+  assert.doesNotMatch(html,/<b>100%<\/b>/);
+});
+
+test('habit review keeps quote, adjacent archive and subsequent confirmation distinct', () => {
+  const E=page();
+  E.state.evoSubtab='habits';
+  E.state.liveEvolution={...sample,personal_habits:{active:[],pending:[
+    {uid:"id",count:2,project:"demo",rule:"核对",evidence:[
+      {quote:"核对原表",event:9,session_id:"one",source:"archive:1",context:{source:"archive:2",before:8,after:12,confirmation:14}}
+    ]}
+  ]}};
+  const html=E.views.evolution();
+  assert.match(html,/核对原表/);
+  assert.match(html,/archive:2/);
+  assert.match(html,/纠正前.*8.*后续回复.*12.*用户反馈.*14/);
+  assert.doesNotMatch(html,/业务已通过/);
+});
+
+
+function workflowSample() {
+  return {ok:true, is_owner:true, owner_id:'self', audience:[{id:'peer',display_name:'小周',revision:7}],
+    drafts:[{id:'d'.repeat(64), project:'库存核对', sessions:2, steps:['核对明细','回读并对比 <金额>'],
+      sources:[{note_id:'a',revision:3},{note_id:'b',revision:2}], shares:{}, skill:'---\nname: safe\n---\n</pre><img src=x>'}]};
+}
+
+test('workflow review escapes untrusted text and sends only a specific confirmed, CSRF protected share',async()=>{
+  const data=workflowSample(), posts=[], urls=[];
+  const E=page(async(url,opts)=>{
+    urls.push(url);
+    if(opts.method==='POST'){
+      posts.push([JSON.parse(opts.body),opts.headers['X-CSRF-Token']]);
+      data.drafts[0].shares.peer={active:true,revision:1};
+      return response(200,{ok:true});
+    }
+    return response(200,JSON.parse(JSON.stringify(data)));
+  });
+  E.state.evoSubtab='workflows';
+  await E.api.loadEvolutionAndSkills();
+  assert.match(urls[0],/\/workflows/);
+  const html=E.views.evolution();
+  assert.match(html,/操作流程草稿/);
+  assert.match(html,/核对明细/);
+  assert.doesNotMatch(html,/<img src=x>|<金额>/);
+  const target={id:data.drafts[0].id,viewer:'peer'};
+  E.applyAction('wf-confirm',target);
+  assert.equal(posts.length,0);
+  E.applyAction('wf-select',target);
+  assert.match(E.views.evolution(),/确认共享给小周/);
+  E.applyAction('wf-confirm',target);
+  E.applyAction('wf-confirm',target);
+  await new Promise(r=>setTimeout(r,15));
+  assert.equal(posts.length,1);
+  assert.deepEqual(posts[0],[{owner_id:'self',draft_id:target.id,viewer_id:'peer',revision:0,
+    grant_revision:7,active:true,confirmed:true},'csrf']);
+  assert.match(E.views.evolution(),/撤回共享/);
+  E.state.libraryCtx='other';
+  assert.doesNotMatch(E.views.evolution(),/核对明细|小周/);
+});
+
+test('workflow reader cannot share and switching libraries discards late responses',async()=>{
+  const data=workflowSample(); data.owner_id='team';data.is_owner=false;
+  let release;
+  const E=page(async()=>new Promise(resolve=>{ release=()=>resolve(response(200,data)); }));
+  Object.assign(E.state,{libraryCtx:'team',evoSubtab:'workflows'});
+  let request=E.api.loadEvolutionAndSkills();release();await request;
+  assert.match(E.views.evolution(),/核对明细/);
+  assert.doesNotMatch(E.views.evolution(),/wf-select|小周|独立会话/);
+  request=E.api.loadEvolutionAndSkills(); E.state.libraryCtx='self';release();await request;
+  assert.doesNotMatch(E.views.evolution(),/核对明细/);
+});
+
+test('return visits compare two live periods without treating gaps as progress',()=>{
+  const E = page();
+  const data = JSON.parse(JSON.stringify(sample));
+  data.effects.rework_windows = {days_per_period:15, split_at:'2026-12-01T00:00:00Z',
+    repeat_correction:{previous:{numerator:1,denominator:4,value:25},recent:{numerator:0,denominator:0,value:null}},
+    repeat_pitfall:{previous:{numerator:2,denominator:5,value:40},recent:{numerator:1,denominator:5,value:20}}};
+  E.state.liveEvolution = data;
+  const html=E.effectMetrics.render();
+  for (const word of ['返工观察','前 15 天','近 15 天','重复纠正','重复报错','1 / 4','2 / 5','1 / 5','样本不足','仅统计新会话']) {
+    assert.ok(html.includes(word),word);
+  }
+  assert.doesNotMatch(html,/返工已减少|减少了|无返工|已节省/);
+  E.state.liveEvolution = {...data, effects:null};
+  assert.doesNotMatch(E.effectMetrics.render(),/返工观察/);
+});
+
+test('overview opens the shared task and workflow diagrams without loading a private record',()=>{
+  const E=page(()=>{throw Error('diagrams must be static');});
+  assert.ok(E.MODULES.some(m=>m.id==='principles'));
+  assert.match(E.views.overview(),/data-route="principles"/);
+  E.state.route='principles';
+  const html=E.renderMain();
+  for (const heading of ['怎样接回同一个任务','什么结果能改变推荐','操作流程怎样形成与共享','一句话怎样找到整套要求','纠正怎样变成个人习惯']) {
+    assert.ok(html.includes(heading),heading);
+  }
+  assert.match(html,/未共享|不共享/);
+  assert.doesNotMatch(html,/Agent 显式回报与本人人工校准计入可信票/);
+});

@@ -1,5 +1,10 @@
 """EmbeddingEngine tests."""
 
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+
 import pytest
 from evolvmem.embedding import EmbeddingEngine
 
@@ -26,6 +31,20 @@ def test_document_tail_inside_context_changes_embedding(test_config, monkeypatch
     with EmbeddingEngine(test_config) as engine:
         assert engine.encode_document(prefix + 'TAIL') != engine.encode_document(prefix + 'OTHER')
         assert engine.encode_query(prefix + 'TAIL') != engine.encode_query(prefix + 'OTHER')
+
+
+@pytest.fixture
+def real_config(test_config):
+    """Run the two previously disabled checks under the normal model opt-in."""
+    if os.environ.get("EVOLVMEM_RUN_MODEL_TESTS") != "1":
+        pytest.skip("set EVOLVMEM_RUN_MODEL_TESTS=1 and EVOLVMEM_TEST_MODEL to opt in")
+    if importlib.util.find_spec("llama_cpp") is None:
+        pytest.skip("llama-cpp-python is optional")
+    model = Path(os.environ.get("EVOLVMEM_TEST_MODEL", "")).expanduser()
+    assert model.is_file(), "EVOLVMEM_TEST_MODEL must point to the Nomic GGUF model"
+    test_config.model_path.parent.mkdir(exist_ok=True)
+    shutil.copyfile(model, test_config.model_path)
+    return test_config
 
 
 class TestEmbeddingEngine:
@@ -72,22 +91,20 @@ class TestEmbeddingEngine:
 
     # ---- Tests below require a real GGUF model + llama-cpp-python ----
 
-    @pytest.mark.skip(reason="Requires real GGUF embedding model")
-    def test_embedding_shape_matches_config(self, test_config):
+    def test_embedding_shape_matches_config(self, real_config):
         """Requires real GGUF model; verifies interface signature."""
-        engine = EmbeddingEngine(test_config)
+        engine = EmbeddingEngine(real_config)
         engine.initialize()
         try:
             vec = engine.encode("test text")
-            assert len(vec) == test_config.embedding_dim
+            assert len(vec) == real_config.embedding_dim
             assert all(isinstance(v, float) for v in vec)
         finally:
             engine.close()
 
-    @pytest.mark.skip(reason="Requires real GGUF embedding model")
-    def test_batch_encode_same_as_single(self, test_config):
+    def test_batch_encode_same_as_single(self, real_config):
         """Batch encode results should match single encode results."""
-        engine = EmbeddingEngine(test_config)
+        engine = EmbeddingEngine(real_config)
         engine.initialize()
         try:
             texts = ["hello", "world"]

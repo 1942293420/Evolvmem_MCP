@@ -70,6 +70,19 @@ class CaptureIntegrationTests(unittest.TestCase):
         I.CaptureImporter(lambda:None,self.target(I),capacity_guard=lambda:None)
         self.assertFalse(any(name in sys.modules for name in ('capture_mapping','capture_scan','capture_plan','capture_importer','run_capture_batch')))
 
+    def test_frozen_importer_rejects_altered_source_before_connecting(self):
+        from evolvmem.history_migration import batched_importer as batch
+        connect=Mock(side_effect=AssertionError('unexpected database access'))
+        original=Path(batch.F.__file__).read_bytes().replace(b'\r\n',b'\n')
+        with tempfile.TemporaryDirectory() as root:
+            changed=Path(root)/'importer.py'
+            with patch.object(batch.F,'__file__',str(changed)):
+                for ending in (b'\n',b'\r\n'):
+                    changed.write_bytes(original.replace(b'\n',ending)+b'# extra'+ending)
+                    with self.assertRaisesRegex(batch.M.ImportError,'frozen_importer_changed'):
+                        batch.BatchedImporter(connect,None,capacity_guard=lambda:None)
+        connect.assert_not_called()
+
     def test_trigger_conditions_column_filter_and_arguments_are_rejected(self):
         I=package();target=self.target(I);port=I.CaptureImporter(lambda:None,target,capacity_guard=lambda:None)
         port._source=Mock();port._gate(Catalog(I,target))

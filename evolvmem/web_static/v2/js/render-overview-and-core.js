@@ -36,9 +36,9 @@
             ${w ? `<button type="button" class="subtab ${activeSub === "rollback" ? "active" : ""}" data-act="exp-subtab" data-sub="rollback">按模型回滚</button>` : ""}
           </div>
         </div>
-        <div class="topbar-actions">
-          <button type="button" class="btn btn-primary" data-act="open-new-exp" ${w ? "" : "disabled"}>+ 手工新增经验</button>
-        </div>
+        ${w ? `<div class="topbar-actions">
+          <button type="button" class="btn btn-primary" data-act="open-new-exp">+ 手工新增经验</button>
+        </div>` : ""}
       </div>
       ${!w ? `<div class="banner banner-warn">${canOps ? `当前正在只读查看 ${esc(E.currentLibraryLabel())} 的经验库（可筛选全部状态、拦截与提取记录，不可写入）。` : "当前为他人授权只读视角，仅展示生效中（Active）经验。"}</div>` : ""}`;
   };
@@ -362,7 +362,7 @@
                 : p.status === "rejected" ? '<span class="badge badge-danger">已驳回</span>'
                 : '<span class="badge badge-warn">待审阅</span>';
               return `<div class="list-entry review-item ${isAct ? "active" : ""}">
-                ${p.status === "pending" ? `<input type="checkbox" id="proposal-check-${esc(p.uid)}" class="prop-check" data-uid="${esc(p.uid)}" aria-label="批量选择：${esc(p.problem)}" ${checked ? "checked" : ""} ${w ? "" : "disabled"} />` : ""}
+                ${w && p.status === "pending" ? `<input type="checkbox" id="proposal-check-${esc(p.uid)}" class="prop-check" data-uid="${esc(p.uid)}" aria-label="批量选择：${esc(p.problem)}" ${checked ? "checked" : ""} />` : ""}
                 <button type="button" id="proposal-open-${esc(p.uid)}" class="review-item-open" data-act="select-proposal" data-uid="${esc(p.uid)}" aria-current="${Boolean(isAct)}">
                 <span class="list-entry-meta">
                   <span style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -427,7 +427,7 @@
               ${!isRevealed ? l2ComparisonHtml : ""}
             `}
 
-            ${sel.status === "pending" && !isEdit ? `
+            ${w && sel.status === "pending" && !isEdit ? `
               <fieldset ${submitting ? "disabled" : ""} style="display:grid;gap:12px;min-width:0;border:0;margin:0;padding:0">
               <label><strong>审核理由（选填）</strong><textarea data-review-note="${esc(sel.uid)}" maxlength="1000" rows="2" style="width:100%" placeholder="写下为什么值得存，或需要补什么。">${esc(sel.reasonDraft || "")}</textarea></label>
               <div class="tag-row" aria-label="常用审核理由">${["已有原始证据", "以后还能复用", "已写清适用范围"].map(function (x) { return '<button type="button" class="btn btn-sm" data-act="review-note-choice" data-uid="' + esc(sel.uid) + '" data-note="' + esc(x) + '">' + esc(x) + "</button>"; }).join("")}</div>
@@ -680,9 +680,9 @@
               ${w && s.apiMode === "live" && ["active", "dormant"].includes(sel.status)
                 ? '<button type="button" class="btn btn-sm" data-act="change-recommendation" data-id="' + esc(sel.id) + '" data-rev="' + esc(sel.revision) + '" data-target="' + (sel.status === "active" ? "sleep" : "wake") + '">' + (sel.status === "active" ? "暂停主动推荐" : "唤醒经验") + "</button>" : ""}
               ${E.canEditManualExperience && E.canEditManualExperience(sel) ? `<button type="button" class="btn btn-primary btn-sm" data-act="edit-manual-exp" data-id="${esc(sel.id)}">编辑手工经验</button>` : ""}
-              ${sel.status !== "retired"
-                ? `<button type="button" class="btn btn-danger btn-sm" data-act="trash-exp" data-id="${esc(sel.id)}" ${w ? "" : "disabled"}>退役</button>`
-                : `<button type="button" class="btn btn-ok btn-sm" data-act="restore-exp" data-id="${esc(sel.id)}" ${w ? "" : "disabled"}>恢复生效</button>`}
+              ${!w ? "" : sel.status !== "retired"
+                ? `<button type="button" class="btn btn-danger btn-sm" data-act="trash-exp" data-id="${esc(sel.id)}">退役</button>`
+                : `<button type="button" class="btn btn-ok btn-sm" data-act="restore-exp" data-id="${esc(sel.id)}">恢复生效</button>`}
               </div>
             </div>
             <div class="prose-section">

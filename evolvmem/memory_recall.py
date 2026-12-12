@@ -15,7 +15,7 @@ def intent(query):
 
 
 def relevance(query, text):
-    from evolvmem.experience_service import _terms, _LOW_SIGNAL_TERMS
+    from evolvmem.experience_ranking import terms as _terms, _LOW_SIGNAL_TERMS
     terms = _terms(query) - _LOW_SIGNAL_TERMS - {'什么','以前','之前','上次','经验','类似','应该','需要','怎样','可以','进行','讨论','过什','么做'}
     return sum(term in text.casefold() for term in terms)
 

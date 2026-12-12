@@ -1,15 +1,15 @@
 """Operator completion proof and metadata guards; no PostgreSQL runtime claims."""
-import test_continuity
+from . import test_continuity
 import importlib.util
 import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from test_stream import Fixture,M
+from .test_stream import Fixture,M
 
 class Proof(Fixture):
     def test_cli_counts_escrow_and_proof_binds_source_exit_and_generation(self):
-        path=Path(os.environ['B6_NATIVE_OPERATOR']) if os.environ.get('B6_NATIVE_OPERATOR') else test_continuity.ROOT/'integration/operator.py'
+        path=Path(os.environ['B6_NATIVE_OPERATOR']) if os.environ.get('B6_NATIVE_OPERATOR') else Path(__file__).resolve().parents[2]/'evolvmem/history_migration/operator.py'
         spec=importlib.util.spec_from_file_location('evolvmem.history_migration._b6_operator',path)
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         config=SimpleNamespace(work_dir=self.temp.name,binding_hash='b'*64,source=SimpleNamespace(receipt_sha256='c'*64))

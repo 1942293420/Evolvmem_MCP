@@ -68,23 +68,6 @@ def _build_evidence_preview(evidence_json: Any) -> list[dict[str, str]]:
     return preview
 
 
-def _latest_gate_decision(conn, proposal_uid: str) -> tuple[str | None, float | None, str | None]:
-    row = conn.execute(
-        """
-        SELECT verdict, confidence, reason_code, layer
-        FROM proposal_decisions
-        WHERE proposal_uid = %s AND layer <> 'L4'
-        ORDER BY CASE layer WHEN 'L3' THEN 5 WHEN 'L2b' THEN 4 WHEN 'L2a' THEN 3
-                            WHEN 'L1' THEN 2 ELSE 1 END DESC, created_at DESC, decision_id DESC
-        LIMIT 1
-        """,
-        (proposal_uid,),
-    ).fetchone()
-    if not row or (row[0] == 'pass' and row[3] in ('L0', 'L1', 'L2a')):
-        return None, None, None
-    return row[0], (float(row[1]) if row[1] is not None else None), row[2]
-
-
 _HAS_REVIEW = """EXISTS (SELECT 1 FROM review_decisions r
     WHERE r.proposal_uid = p.uid AND r.owner_id = p.owner_id)"""
 
@@ -195,7 +178,7 @@ class ReviewInboxService:
         for row in rows[:safe_limit]:
             uid = row[0]
             gate_verdict, gate_conf, gate_reason = (
-                (None, None, None) if self.shadow_mode else _latest_gate_decision(conn, uid)
+                (None, None, None) if self.shadow_mode else review_guidance.latest_gate_decision(conn, uid)
             )
             items.append({
                 'uid': uid,
@@ -305,6 +288,14 @@ class ReviewInboxService:
             agent_client, model, device_id, session_id, _state, importance,
         ) = row
 
+        if kind == "habit" and agent_client == "habit-observer" and user_verdict in ADMITTING_VERDICTS:
+            support = conn.execute(
+                "SELECT count(DISTINCT session_id) FROM habit_correction_evidence WHERE owner_id=%s AND group_uid=%s",
+                (owner_id, proposal_uid),
+            ).fetchone()[0]
+            if support < 2:
+                raise ReviewInboxError("habit_evidence_withdrawn", 409)
+
         refs = review_guidance.for_proposal(conn, owner_id, proposal_uid, freeze=True)
         group_ok = bool((mark and not mark[2] or not mark and effective_key) and _state in ('review','pending')
                         and not any(r.get('needs_check') for r in refs))
@@ -323,7 +314,7 @@ class ReviewInboxService:
                 edit_peer = review_edit.lock_proposal(conn,owner_id,edit_check)
                 if not edit_peer:
                     raise ReviewInboxError('review_edit_changed',409)
-        gate_verdict, gate_conf, gate_reason = _latest_gate_decision(conn, proposal_uid)
+        gate_verdict, gate_conf, gate_reason = review_guidance.latest_gate_decision(conn, proposal_uid)
         review_id = f'rev-{uuid.uuid4().hex[:16]}'
         decision_id: str | None = None
         applied_note: dict[str, Any] | None = None

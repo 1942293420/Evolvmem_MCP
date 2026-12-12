@@ -79,10 +79,14 @@ class PgVectorContextRecall:
                 hits=candidates(repository,embedding,'context',candidate_limit)
                 # ANN generation and body/projection proof use this exact
                 # authorized RR session, with no intervening snapshot boundary.
-                return read(session,hits)
+                return hits,read(session,hits)
 
-            def final(session,initial):
-                current=read(session,initial[0])
+            def final(session,snapshot):
+                # The qualification proof also covers filtered candidates.
+                # Recheck the same bounded ANN set so an ineligible neighbor
+                # cannot suppress valid hits or become newly publishable.
+                hits,initial=snapshot
+                current=read(session,hits)
                 selected=lambda result:tuple((r.id,r.duplicate_ids) for r in result)
                 if (current[0]!=initial[0] or current[2:]!=initial[2:]
                         or selected(current[1])!=selected(initial[1])):

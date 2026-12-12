@@ -272,7 +272,9 @@ def _read_capability_memories(conn: sqlite3.Connection) -> list[LegacyExperience
                 title_stem=_normalize_stem(title),
                 problem=_single_line_trim(title, L0_LIMITS['problem']),
                 solution=_single_line_trim(content, L0_LIMITS['solution']),
-                reusable_experience=_single_line_trim(title, L0_LIMITS['reusable_experience']),
+                # The legacy table stores its rule in content. Reusing the
+                # title here makes L0 reject every complete capability as an echo.
+                reusable_experience=_single_line_trim(content, L0_LIMITS['reusable_experience']),
                 misbelief='',
                 mapped_category=mcat,
                 mapped_kind=mkind,

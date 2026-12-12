@@ -66,7 +66,7 @@ class PgRecallStore:
             if self.library.kind == 'project':
                 registry = self.session.execute('SELECT project_uuid::text FROM em_content.context_project_registry '
                     "WHERE library_id=%s AND project=%s AND status='active'", (self.lib, row['project']))
-                if registry != [(self.library.project_id,)]:
+                if len(registry) != 1 or tuple(registry[0]) != (self.library.project_id,):
                     raise FoundationError('unsupported_project_scope_mismatch')
             receipt = self.session.execute('SELECT tool,result_json,project_id::text FROM em_content.lan_write_requests '
                 "WHERE library_id=%s AND principal_id=%s AND completed_at IS NOT NULL AND tool IN ('memory_add','memory_replace') "
@@ -101,7 +101,7 @@ class PgRecallStore:
         args = {f.name: row[f.name] for f in fields(ContextItem) if f.name not in excluded}
         return ContextItem(**args, content_type=ContextContentType(row['content_type']),
             scope=ContextScope(row['scope']), status=ContextStatus(row['status']),
-            tier=ContextTier(row['tier']), tags=tuple(row['tags']), projects=tuple(row['projects']), layers=None)
+            tier=ContextTier(row['tier']), tags=tuple(row['tags']), projects=tuple(row['projects'] or ([row['project']] if row['project'] else [])), layers=None)
 
     def get_retrieval_records(self, ids):
         self._load(ids)

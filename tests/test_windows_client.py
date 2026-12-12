@@ -200,6 +200,30 @@ def run_portable_upload_harness(home: Path, *, token="top-secret-token"):
     )
 
 
+def windows_rpc(home: Path, action: str, payload=b""):
+    """Use a synthetic bearer for loopback RPC without reading or setting a user credential."""
+    assert json.loads((home / "config.json").read_text())["url"].startswith("http://127.0.0.1:")
+    invoke = {
+        "session-start": "Invoke-SessionStart (Get-Config) (Get-EventInput)",
+        "upload": "Invoke-WithClientLock { Invoke-UploadQueue (Get-Config) } 100 'upload'",
+    }
+    # Loading with an empty local inventory leaves stdin intact for the
+    # real UTF-8 decoder. Only the credential provider is replaced.
+    command = (
+        ". $env:LOOPBACK_CLIENT -Action discover-history | Out-Null;"
+        "function Get-UserToken($Config) { return 'synthetic-loopback' };"
+        + invoke[action]
+    )
+    return subprocess.run(
+        ["powershell.exe" if action == "session-start" else str(PWSH),
+         "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+         "-Command", command],
+        input=payload, capture_output=True, timeout=20,
+        env=dict(os.environ, CODEX_HOME=str(home / "empty-codex"),
+                 LOOPBACK_CLIENT=str(CLIENT), EVOLVMEM_CLIENT_HOME=str(home)),
+    )
+
+
 def test_session_start_injects_bounded_context_and_reports_unbound(client_home):
     fake = FakeMcp(
         [
@@ -348,17 +372,11 @@ def test_windows_powershell_51_sends_unicode_json_as_utf8(client_home):
     )
     try:
         write_config(client_home, fake.url, projects={r"C:\研发": "橙园"})
-        env = os.environ.copy()
-        env.update(EVOLVMEM_CLIENT_HOME=str(client_home), EVOLVMEM_TEST_TOKEN="top-secret-token")
         payload = json.dumps(
             {"session_id": "unicode-ps51", "cwd": r"C:\研发", "source": "startup"},
             ensure_ascii=False,
         )
-        result = subprocess.run(
-            ["powershell.exe", "-NoLogo", "-NoProfile", "-File", str(CLIENT),
-             "-Action", "session-start"],
-            input=payload.encode("utf-8"), capture_output=True, env=env, timeout=15,
-        )
+        result = windows_rpc(client_home, "session-start", payload.encode("utf-8"))
         assert result.returncode == 0, result.stderr.decode(errors="replace")
         assert call_args(fake, 1)["project"] == "橙园"
         assert fake.requests[1]["content_type"].lower() == "application/json; charset=utf-8"
@@ -425,8 +443,8 @@ def test_prompt_gate_retries_failed_current_start_and_injects_result(client_home
     fake = FakeMcp(
         [
             503,
-            {"authenticated_user": "alice", "block": "fresh prompt memory", "selected_ids": [4], "memory_revision": 2},
             {"authenticated_user": "alice", "block": "", "selected_ids": [], "matched_projects": []},
+            {"authenticated_user": "alice", "block": "fresh prompt memory", "selected_ids": [4], "memory_revision": 2},
             {"authenticated_user": "alice", "results": []},
         ]
     )
@@ -456,11 +474,11 @@ def test_prompt_gate_retries_failed_current_start_and_injects_result(client_home
         assert output["hookSpecificOutput"]["additionalContext"].endswith("fresh prompt memory")
         assert "workspace is not bound" in output["hookSpecificOutput"]["additionalContext"]
         assert call_args(fake, 3)["query"] == "continue the migration"
-        assert [call_name(fake, i) for i in range(4, 6)] == [
-            "context_project_recall", "experience_recall"
+        assert [call_name(fake, i) for i in range(3, 6)] == [
+            "context_project_recall", "context_session_start", "experience_recall"
         ]
         assert call_args(fake, 4)["query"] == "continue the migration"
-        assert call_args(fake, 4)["max_chars"] == 4000
+        assert call_args(fake, 3)["max_chars"] == 4000
         receipt = json.loads(next((client_home / "receipts").glob("*.json")).read_text())
         assert receipt["first_prompt_pending"] is False
         assert receipt["status"] == "success"
@@ -472,6 +490,7 @@ def test_prompt_gate_keeps_recovered_context_when_experience_lookup_fails(client
     fake = FakeMcp(
         [
             503,
+            {"authenticated_user": "alice", "block": "", "selected_ids": [], "matched_projects": []},
             {
                 "authenticated_user": "alice",
                 "block": "recovered memory",
@@ -480,7 +499,6 @@ def test_prompt_gate_keeps_recovered_context_when_experience_lookup_fails(client
                 "continuation": {"status": "active", "checkpoint_revision": 2},
                 "continuation_code": "ACTIVE",
             },
-            {"authenticated_user": "alice", "block": "", "selected_ids": [], "matched_projects": []},
             503,
         ]
     )
@@ -638,8 +656,8 @@ def test_prompt_refreshes_context_when_server_memory_revision_changed(client_hom
         [
             {"authenticated_user": "alice", "block": "startup memory", "selected_ids": [1], "memory_revision": 1},
             {"authenticated_user": "alice", "active_memories": 2, "memory_revision": 2},
-            {"authenticated_user": "alice", "block": "new cross-device memory", "selected_ids": [1, 2], "memory_revision": 2},
             {"authenticated_user": "alice", "block": "", "selected_ids": [], "matched_projects": []},
+            {"authenticated_user": "alice", "block": "new cross-device memory", "selected_ids": [1, 2], "memory_revision": 2},
             {"authenticated_user": "alice", "results": []},
         ]
     )
@@ -663,7 +681,7 @@ def test_prompt_refreshes_context_when_server_memory_revision_changed(client_hom
         assert "workspace is not bound" in context
         assert [call_name(fake, i) for i in range(6)] == [
             "memory_status", "context_session_start", "memory_status",
-            "context_session_start", "context_project_recall", "experience_recall"
+            "context_project_recall", "context_session_start", "experience_recall"
         ]
         assert call_args(fake, 3)["query"] == "use the latest decision"
         assert call_args(fake, 4)["query"] == "use the latest decision"
@@ -715,6 +733,31 @@ def test_session_start_uses_longest_explicit_mapping_and_real_git_observation(
         fake.close()
 
 
+def capture_registration(home: Path):
+    """Run the actual capture step after a hook has registered the source.
+
+    Do not run discovery or upload against any user session. Explicit capture
+    permits multiple versions here. Worker deferral is tested separately.
+    """
+    sources = list((home / "sessions").glob("*.json"))
+    assert len(sources) == 1
+    command = (
+        "$ErrorActionPreference='Stop';"
+        ". $env:CAPTURE_CLIENT -Action snapshot | Out-Null;"
+        "$s=Read-JsonFile $env:CAPTURE_SOURCE;"
+        "$e=[pscustomobject]@{session_id=$s.session_id;transcript_path=$s.transcript_path;"
+        "cwd=$s.workspace_path};"
+        "if (!(Capture-Transcript (Get-Config) $e)) {throw 'capture did not queue new bytes'}"
+    )
+    result = subprocess.run(
+        [str(PWSH), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+        env=dict(os.environ, EVOLVMEM_CLIENT_HOME=str(home),
+                 CAPTURE_SOURCE=str(sources[0]), CAPTURE_CLIENT=str(CLIENT)),
+        input="", text=True, capture_output=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="DPAPI CurrentUser is Windows-only")
 def test_snapshot_copies_only_complete_jsonl_and_keeps_every_unacknowledged_version(
     client_home, tmp_path
@@ -733,6 +776,7 @@ def test_snapshot_copies_only_complete_jsonl_and_keeps_every_unacknowledged_vers
     first = run_script(client_home, "snapshot", payload)
     assert first.returncode == 0, first.stderr
     assert json.loads(first.stdout) == {}
+    capture_registration(client_home)
     queued = sorted((client_home / "queue").glob("*.bin"))
     assert len(queued) == 1
     assert unprotect_dpapi(queued[0]) == first_complete
@@ -741,6 +785,7 @@ def test_snapshot_copies_only_complete_jsonl_and_keeps_every_unacknowledged_vers
     transcript.write_bytes(first_complete + b'{"type":"three"}\npartial')
     second = run_script(client_home, "snapshot", payload)
     assert second.returncode == 0, second.stderr
+    capture_registration(client_home)
     queued = sorted((client_home / "queue").glob("*.bin"))
     assert len(queued) == 2
     manifests = [json.loads(path.read_text()) for path in (client_home / "queue").glob("*.json")]
@@ -755,6 +800,7 @@ def test_snapshot_copies_only_complete_jsonl_and_keeps_every_unacknowledged_vers
     transcript.write_bytes(rewritten)
     third = run_script(client_home, "snapshot", payload)
     assert third.returncode == 0, third.stderr
+    capture_registration(client_home)
     queued = sorted((client_home / "queue").glob("*.bin"))
     assert len(queued) == 3
     plaintext_versions = [unprotect_dpapi(path) for path in queued]
@@ -789,24 +835,29 @@ def test_upload_resumes_at_acknowledged_offset_with_stable_request_ids(client_ho
             },
         )
         assert snap.returncode == 0
+        capture_registration(client_home)
         queue = client_home / "queue"
         manifest_path = next(queue.glob("*.json"))
         snapshot = next(queue.glob("*.bin"))
-        failed = run_script(client_home, "upload")
+        failed = windows_rpc(client_home, "upload")
         assert failed.returncode == 0
         saved = json.loads(manifest_path.read_text())
         assert saved["next_offset"] == 262144
-        first_id = call_args(fake, 0)["request_id"]
-        failed_id = call_args(fake, 1)["request_id"]
+        assert [call_name(fake, i) for i in range(3)] == [
+            "memory_status", "session_archive_upload", "session_archive_upload",
+        ]
+        first_id = call_args(fake, 1)["request_id"]
+        failed_id = call_args(fake, 2)["request_id"]
         assert len(os.path.commonprefix([first_id, failed_id])) > 10
-        assert len(__import__("base64").b64decode(call_args(fake, 0)["content_b64"])) == 262144
+        assert len(__import__("base64").b64decode(call_args(fake, 1)["content_b64"])) == 262144
 
-        completed = run_script(client_home, "upload")
+        completed = windows_rpc(client_home, "upload")
         assert completed.returncode == 0, completed.stderr
         assert not snapshot.exists()
         assert not manifest_path.exists()
-        assert call_args(fake, 2)["offset"] == 262144
-        assert call_args(fake, 2)["request_id"] == failed_id
+        assert [call_name(fake, i) for i in range(3, 5)] == ["memory_status", "session_archive_upload"]
+        assert call_args(fake, 4)["offset"] == 262144
+        assert call_args(fake, 4)["request_id"] == failed_id
         receipt = json.loads((client_home / "archive-status" / f"{sha}.json").read_text())
         assert receipt["archive_status"] == "archived"
         assert receipt["extraction_status"] == "pending"
@@ -942,14 +993,14 @@ def test_upload_deletes_queue_only_after_terminal_acknowledgement(client_home):
 def unprotect_dpapi(path: Path) -> bytes:
     command = (
         "Add-Type -AssemblyName System.Security;"
-        "$b=[IO.File]::ReadAllBytes($args[0]);"
+        "$b=[IO.File]::ReadAllBytes($env:DPAPI_TEST_PATH);"
         "$e=[Text.Encoding]::UTF8.GetBytes('evolvmem-codex-archive-v1');"
         "$p=[Security.Cryptography.ProtectedData]::Unprotect($b,$e,[Security.Cryptography.DataProtectionScope]::CurrentUser);"
         "[Console]::OpenStandardOutput().Write($p,0,$p.Length)"
     )
     result = subprocess.run(
-        [str(PWSH), "-NoLogo", "-NoProfile", "-Command", command, str(path)],
-        capture_output=True,
+        [str(PWSH), "-NoLogo", "-NoProfile", "-Command", command],
+        env=dict(os.environ, DPAPI_TEST_PATH=str(path)), capture_output=True,
         timeout=15,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
@@ -1046,8 +1097,12 @@ def test_status_queries_registered_archive_without_returning_transcript_content(
             }
         ]
         assert "secret.jsonl" not in result.stdout
-        assert call_name(fake, 1) == "session_archive_status"
-        assert call_args(fake, 1) == {
+        assert [call_name(fake, i) for i in range(3)] == [
+            "memory_status", "memory_status", "session_archive_status"
+        ]
+        assert call_args(fake, 0) == {"detail": "revision"}
+        assert call_args(fake, 1) == {}
+        assert call_args(fake, 2) == {
             "device_id": "device-00000000-0000-0000-0000-000000000001",
             "session_id": "registered-session",
         }
@@ -1089,17 +1144,19 @@ def write_native_codex_config(codex: Path, url: str):
     (codex / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
 
 
+REQUIRED_CLIENT_TOOLS = {
+    "memory_status", "context_session_start", "context_search", "context_read", "context_status",
+    "continuity_begin", "continuity_find", "continuity_resume", "continuity_checkpoint", "continuity_list",
+    "experience_delivery_list", "experience_delivery_confirm", "experience_recall",
+    "experience_propose", "experience_changes_since",
+    "manual_experience_save", "manual_experience_search", "manual_experience_update",
+    "history_projects", "history_search", "history_block",
+    "session_archive_upload", "session_archive_status", "session_archive_assign", "session_archive_retry",
+}
+
+
 def test_self_test_reports_full_remote_and_native_config_parity(client_home, tmp_path):
-    expected = {
-        "memory_search", "memory_status", "memory_add", "memory_replace", "memory_remove",
-        "memory_consolidate", "memory_publish", "memory_update_public", "memory_unpublish",
-        "context_session_start", "context_search", "context_read",
-        "context_status", "context_confirm", "context_record_outcome", "context_archive_project",
-        "context_sweep", "experience_recall", "experience_record", "continuity_begin",
-        "continuity_resume", "continuity_find", "continuity_bind", "continuity_checkpoint",
-        "continuity_list", "project_board_sync", "project_board_status", "session_archive_upload",
-        "session_archive_status", "session_archive_retry", "session_archive_assign",
-    }
+    expected = REQUIRED_CLIENT_TOOLS
     fake = FakeMcp(
         [
             {"authenticated_user": "alice", "active_memories": 0},
@@ -1133,16 +1190,7 @@ def test_self_test_reports_full_remote_and_native_config_parity(client_home, tmp
 def test_self_test_reports_project_recall_as_optional_without_changing_health(
     client_home,
 ):
-    required = {
-        "memory_search", "memory_status", "memory_add", "memory_replace", "memory_remove",
-        "memory_consolidate", "memory_publish", "memory_update_public", "memory_unpublish",
-        "context_session_start", "context_search", "context_read",
-        "context_status", "context_confirm", "context_record_outcome", "context_archive_project",
-        "context_sweep", "experience_recall", "experience_record", "continuity_begin",
-        "continuity_resume", "continuity_find", "continuity_bind", "continuity_checkpoint",
-        "continuity_list", "project_board_sync", "project_board_status", "session_archive_upload",
-        "session_archive_status", "session_archive_retry", "session_archive_assign",
-    }
+    required = REQUIRED_CLIENT_TOOLS
     without_tool = FakeMcp(
         [
             {"authenticated_user": "alice", "active_memories": 0},
@@ -1196,16 +1244,7 @@ def test_self_test_reports_project_recall_as_optional_without_changing_health(
 def test_self_test_accepts_supported_native_header_forms(
     client_home, tmp_path, header_config, root_header
 ):
-    expected = {
-        "memory_search", "memory_status", "memory_add", "memory_replace", "memory_remove",
-        "memory_consolidate", "memory_publish", "memory_update_public", "memory_unpublish",
-        "context_session_start", "context_search", "context_read", "context_status",
-        "context_confirm", "context_record_outcome", "context_archive_project", "context_sweep",
-        "experience_recall", "experience_record", "continuity_begin", "continuity_resume",
-        "continuity_find", "continuity_bind", "continuity_checkpoint", "continuity_list",
-        "project_board_sync", "project_board_status", "session_archive_upload",
-        "session_archive_status", "session_archive_retry", "session_archive_assign",
-    }
+    expected = REQUIRED_CLIENT_TOOLS
     fake = FakeMcp([
         {"authenticated_user": "alice", "active_memories": 0},
         {"_rpc_result": {"tools": [{"name": name} for name in sorted(expected)]}},
@@ -1238,16 +1277,7 @@ def test_self_test_accepts_supported_native_header_forms(
 
 
 def test_self_test_reports_missing_native_hook_as_unhealthy(client_home, tmp_path):
-    expected = {
-        "memory_search", "memory_status", "memory_add", "memory_replace", "memory_remove",
-        "memory_consolidate", "memory_publish", "memory_update_public", "memory_unpublish",
-        "context_session_start", "context_search", "context_read",
-        "context_status", "context_confirm", "context_record_outcome", "context_archive_project",
-        "context_sweep", "experience_recall", "experience_record", "continuity_begin",
-        "continuity_resume", "continuity_find", "continuity_bind", "continuity_checkpoint",
-        "continuity_list", "project_board_sync", "project_board_status", "session_archive_upload",
-        "session_archive_status", "session_archive_retry", "session_archive_assign",
-    }
+    expected = REQUIRED_CLIENT_TOOLS
     fake = FakeMcp(
         [
             {"authenticated_user": "alice", "active_memories": 0},
@@ -1280,16 +1310,7 @@ def test_self_test_reports_missing_native_hook_as_unhealthy(client_home, tmp_pat
 
 
 def test_self_test_reports_explicitly_disabled_codex_hooks_feature(client_home, tmp_path):
-    expected = {
-        "memory_search", "memory_status", "memory_add", "memory_replace", "memory_remove",
-        "memory_consolidate", "memory_publish", "memory_update_public", "memory_unpublish",
-        "context_session_start", "context_search", "context_read", "context_status",
-        "context_confirm", "context_record_outcome", "context_archive_project", "context_sweep",
-        "experience_recall", "experience_record", "continuity_begin", "continuity_resume",
-        "continuity_find", "continuity_bind", "continuity_checkpoint", "continuity_list",
-        "project_board_sync", "project_board_status", "session_archive_upload",
-        "session_archive_status", "session_archive_retry", "session_archive_assign",
-    }
+    expected = REQUIRED_CLIENT_TOOLS
     fake = FakeMcp([
         {"authenticated_user": "alice", "active_memories": 0},
         {"_rpc_result": {"tools": [{"name": name} for name in sorted(expected)]}},
@@ -1321,16 +1342,7 @@ def test_self_test_reports_explicitly_disabled_codex_hooks_feature(client_home, 
 def test_self_test_detects_disabled_hooks_feature_in_crlf_config(
     client_home, tmp_path, feature_name
 ):
-    expected = {
-        "memory_search", "memory_status", "memory_add", "memory_replace", "memory_remove",
-        "memory_consolidate", "memory_publish", "memory_update_public", "memory_unpublish",
-        "context_session_start", "context_search", "context_read", "context_status",
-        "context_confirm", "context_record_outcome", "context_archive_project", "context_sweep",
-        "experience_recall", "experience_record", "continuity_begin", "continuity_resume",
-        "continuity_find", "continuity_bind", "continuity_checkpoint", "continuity_list",
-        "project_board_sync", "project_board_status", "session_archive_upload",
-        "session_archive_status", "session_archive_retry", "session_archive_assign",
-    }
+    expected = REQUIRED_CLIENT_TOOLS
     fake = FakeMcp([
         {"authenticated_user": "alice", "active_memories": 0},
         {"_rpc_result": {"tools": [{"name": name} for name in sorted(expected)]}},
@@ -1362,16 +1374,7 @@ def test_self_test_detects_disabled_hooks_feature_in_crlf_config(
 def test_self_test_distinguishes_invalid_local_config_from_remote_failure(
     client_home, tmp_path
 ):
-    expected = {
-        "memory_search", "memory_status", "memory_add", "memory_replace", "memory_remove",
-        "memory_consolidate", "memory_publish", "memory_update_public", "memory_unpublish",
-        "context_session_start", "context_search", "context_read",
-        "context_status", "context_confirm", "context_record_outcome", "context_archive_project",
-        "context_sweep", "experience_recall", "experience_record", "continuity_begin",
-        "continuity_resume", "continuity_find", "continuity_bind", "continuity_checkpoint",
-        "continuity_list", "project_board_sync", "project_board_status", "session_archive_upload",
-        "session_archive_status", "session_archive_retry", "session_archive_assign",
-    }
+    expected = REQUIRED_CLIENT_TOOLS
     fake = FakeMcp(
         [
             {"authenticated_user": "alice", "active_memories": 0},

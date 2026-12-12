@@ -141,9 +141,10 @@ def test_live_history_sync_materializes_and_updates_idempotently(tmp_path: Path)
     ])
     raw_sub = _codex_jsonl(sub_sid, cwd, [('2026-11-16T10:01:00Z', 'user', 'subagent turn')], subagent=True)
 
-    p1 = cas_dir / 's1.bin'
-    p2 = cas_dir / 's2.bin'
-    psub = cas_dir / 'sub.bin'
+    # Raw native fixtures are JSONL. Only the authenticated archive below uses .bin.
+    p1 = cas_dir / 's1.jsonl'
+    p2 = cas_dir / 's2.jsonl'
+    psub = cas_dir / 'sub.jsonl'
     p1.write_bytes(raw_v1)
     p2.write_bytes(raw_v2)
     psub.write_bytes(raw_sub)

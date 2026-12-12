@@ -53,11 +53,13 @@ def test_mcp_create_edit_replay_cas_and_encoder_outage(db,live_server,monkeypatc
         err,out=rpc('manual_experience_update',edit);assert not err,out
         assert out['experience']['revision']==2
         assert state()[-1]==note_content_sha256(out['experience'])
-        assert len(runtime.retrieval.calls)==2
+        # Each write refreshes one document and four query variants. Replays and stale edits encode neither.
+        calls=list(runtime.retrieval.calls)
+        assert [kind for kind, *_ in calls] == (['document'] + ['query'] * 4) * 2
         assert rpc('manual_experience_update',edit)[1]['replayed'] is True
         err,stale=rpc('manual_experience_update',{**edit,'request_id':'http-stale-edit-001'})
         assert err and stale['error']=='experience_revision_conflict'
-        assert len(runtime.retrieval.calls)==2
+        assert runtime.retrieval.calls == calls
         before=state();runtime._ready=False
         err,failed=rpc('manual_experience_update',{**edit,'revision':2,'request_id':'http-outage-edit-001','problem':'不得提交的正文'})
         assert err and failed['error']=='embedding_not_ready'

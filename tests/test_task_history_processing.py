@@ -214,9 +214,9 @@ def test_grant_schema_is_prepared_only_for_owner_before_health(lan):
         assert observed(service.store, schema) is not None
         present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_history_grants'").fetchone()
         assert bool(present) == (user == 'jiangli' and space == 'personal')
-    assert TOOL in adapter._catalog_specs[('jiangli', True)]
+    assert TOOL in adapter._catalog_for('jiangli', owner=True)
     for role in [('jiangli', False), ('kane', True), ('kane', False)]:
-        assert TOOL not in adapter._catalog_specs[role]
+        assert TOOL not in adapter._catalog_for(role[0], owner=role[1])
 
 
 def test_request_does_not_recreate_missing_grant_schema(lan, monkeypatch):

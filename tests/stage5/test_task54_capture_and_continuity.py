@@ -103,7 +103,10 @@ def _setup_pg(tmp_path: Path) -> tuple[PgHistoryConfig, PgControlConfig, Path, s
     return cfg, ctrl_cfg, ctrl_file, pw, str(k_src["principal_id"]), kane_orig
 
 
-def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Path) -> None:
+def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Path, monkeypatch) -> None:
+    policy = tmp_path / "test-policy.json"
+    policy.write_text(json.dumps({"ai_processing_enabled": False}), encoding="utf-8")
+    monkeypatch.setenv("EVOLVMEM_PRODUCT_POLICY_FILE", str(policy))
     from evolvmem.history_pg.capture_store import PgCaptureStore
     from evolvmem.history_pg.continuity_backfill_pg import run_continuity_backfill
     from evolvmem.history_pg.continuity_store import PgContinuityStore
@@ -118,6 +121,7 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
     capture, continuity = PgCaptureStore(cfg), PgContinuityStore(cfg)
 
     dev_id = f"win-t54-{uuid.uuid4().hex[:8]}"
+    task_project = f"t54-proj-{dev_id}"
     sess_codex = f"sess-c54-{uuid.uuid4().hex[:8]}"
     raw_codex = _codex_jsonl(sess_codex, "/tmp/ws-task54", "修复 task54 页面布局居中与 PG 捕获")
     sha_codex = hashlib.sha256(raw_codex).hexdigest()
@@ -132,7 +136,7 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
 
     mid = len(raw_codex) // 2
     r1 = capture.upload("jiangli", {
-        "device_id": dev_id, "session_id": sess_codex, "project": "t54-proj",
+        "device_id": dev_id, "session_id": sess_codex, "project": task_project,
         "sha256": sha_codex, "total_bytes": len(raw_codex), "offset": 0,
         "content_b64": base64.b64encode(raw_codex[:mid]).decode(), "extract": False,
         "request_id": f"c1-{uuid.uuid4().hex}", "source_order": 200, "current_sha256": sha_codex,
@@ -140,7 +144,7 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
     assert r1["status"] == "receiving" and r1["next_offset"] == mid
     req2 = f"c2-{uuid.uuid4().hex}"
     args2 = {
-        "device_id": dev_id, "session_id": sess_codex, "project": "t54-proj",
+        "device_id": dev_id, "session_id": sess_codex, "project": task_project,
         "sha256": sha_codex, "total_bytes": len(raw_codex), "offset": mid,
         "content_b64": base64.b64encode(raw_codex[mid:]).decode(), "extract": False,
         "request_id": req2, "source_order": 200, "current_sha256": sha_codex,
@@ -153,19 +157,22 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
     outcome_source = ArchiveSource(capture)
     own_head = outcome_source.head("jiangli", sess_codex)
     assert own_head[:4] == (r2["archive_id"], dev_id, "codex-jsonl", sha_codex)
-    assert outcome_source.read(own_head[4]) == raw_codex
-
+    with outcome_source.open(own_head[4], own_head[3]) as stream:
+        assert stream.read() == raw_codex
 
     with cfg.connect(cfg.history_migration_db) as conn:
         arch_meta = conn.execute("SELECT device_id, cas_blob_sha256 FROM em_runtime.session_archives WHERE id=%s", (r2["archive_id"],)).fetchone()
         assert arch_meta == (dev_id, sha_codex)
 
-    cas_file = cfg.cas_root / sha_codex[:2] / sha_codex[2:4] / f"{sha_codex}.jsonl"
-    assert cas_file.exists() and (cas_file.stat().st_mode & 0o777) == 0o600 and hashlib.sha256(cas_file.read_bytes()).hexdigest() == sha_codex
+    namespace = hashlib.sha256(cfg.history_migration_db.encode()).hexdigest()
+    cas_file = cfg.cas_root / "v3" / namespace / "manifests" / sha_codex[:2] / f"{sha_codex}.evm3"
+    assert cas_file.exists() and (cas_file.stat().st_mode & 0o777) == 0o600
+    assert hashlib.sha256(cas_file.read_bytes()).hexdigest() == own_head[4][2].manifest_sha256
+    assert own_head[4][2].content_sha256 == sha_codex
 
     raw_old = _codex_jsonl(sess_codex, "/tmp/ws-task54", "older revision")
     r_old = capture.upload("jiangli", {
-        "device_id": dev_id, "session_id": sess_codex, "project": "t54-proj",
+        "device_id": dev_id, "session_id": sess_codex, "project": task_project,
         "sha256": hashlib.sha256(raw_old).hexdigest(), "total_bytes": len(raw_old), "offset": 0,
         "content_b64": base64.b64encode(raw_old).decode(), "extract": False,
         "request_id": f"old-{uuid.uuid4().hex}", "source_order": 150,
@@ -197,7 +204,7 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
     asg_args = {"device_id": dev_id, "session_id": sess_dsh, "project": "t54-proj-2", "request_id": asg_req}
     assert capture.assign("jiangli", asg_args) == capture.assign("jiangli", asg_args)
     with pytest.raises(LanError, match="request_id_conflict"):
-        capture.assign("jiangli", {"device_id": dev_id, "session_id": sess_dsh, "project": "t54-proj", "request_id": asg_req})
+        capture.assign("jiangli", {"device_id": dev_id, "session_id": sess_dsh, "project": task_project, "request_id": asg_req})
     rty_req = f"rty-{uuid.uuid4().hex}"
     rty_args = {"device_id": dev_id, "session_id": sess_dsh, "request_id": rty_req}
     assert capture.retry("jiangli", rty_args) == capture.retry("jiangli", rty_args)
@@ -206,10 +213,10 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
 
     # Continuity state_version tracking, resume workspace_mismatch, context_read & LIKE escaping
     req_bg, req_cp = f"bg-{uuid.uuid4().hex}", f"cp-{uuid.uuid4().hex}"
-    continuity.dispatch("jiangli", "continuity_begin", {"project": "t54-proj", "workspace_path": "/tmp/ws-task54", "device_id": dev_id, "summary": "Stage 5 task54 checkpoint", "request_id": req_bg})
-    cp_res = continuity.dispatch("jiangli", "continuity_checkpoint", {"project": "t54-proj", "workspace_path": "/tmp/ws-task54", "device_id": dev_id, "summary": "Task54 verified continuity milestone", "next_step": "Run live MCP host", "request_id": req_cp})
+    continuity.dispatch("jiangli", "continuity_begin", {"project": task_project, "workspace_path": "/tmp/ws-task54", "device_id": dev_id, "summary": "Stage 5 task54 checkpoint", "request_id": req_bg})
+    cp_res = continuity.dispatch("jiangli", "continuity_checkpoint", {"project": task_project, "workspace_path": "/tmp/ws-task54", "device_id": dev_id, "summary": "Task54 verified continuity milestone", "next_step": "Run live MCP host", "request_id": req_cp})
     assert cp_res["checkpoint_revision"] >= 1
-    res_mis = continuity.continuity_resume("jiangli", {"project": "t54-proj", "workspace_path": "/tmp/ws-other-54", "device_id": dev_id})
+    res_mis = continuity.continuity_resume("jiangli", {"project": task_project, "workspace_path": "/tmp/ws-other-54", "device_id": dev_id})
     assert res_mis["found"] is True and res_mis["staleness"] == "workspace_mismatch"
 
     with cfg.connect(cfg.history_migration_db) as conn:
@@ -221,7 +228,7 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
     with pytest.raises(LanError, match="invalid_arguments"):
         continuity.context_read("jiangli", {"id": "not-int"})
     with cfg.connect(cfg.history_migration_db) as conn:
-        del_id = int(conn.execute("INSERT INTO em_runtime.context_items(identity_key, content_type, project, status, created_at, updated_at) VALUES (%s, 'checkpoint', 't54-proj', 'deleted', '2026-11-15T00:00:00Z', '2026-11-15T00:00:00Z') RETURNING id", (f"del-{uuid.uuid4().hex}",)).fetchone()[0])
+        del_id = int(conn.execute("INSERT INTO em_runtime.context_items(identity_key, content_type, project, status, created_at, updated_at) VALUES (%s, 'checkpoint', %s, 'deleted', '2026-11-15T00:00:00Z', '2026-11-15T00:00:00Z') RETURNING id", (f"del-{uuid.uuid4().hex}", task_project)).fetchone()[0])
         conn.execute("INSERT INTO em_runtime.context_layers(item_id, layer, content, content_hash, created_at, updated_at) VALUES (%s, 'l1', 'deleted layer', 'h', '2026-11-15T00:00:00Z', '2026-11-15T00:00:00Z')", (del_id,))
         conn.execute("INSERT INTO em_history.projects(project, display_name, status) VALUES ('t54-trashed-proj', 'Trashed', 'active') ON CONFLICT DO NOTHING")
         conn.execute("INSERT INTO em_history.management_trash(kind, project, key, title, deleted_at) VALUES ('project', 't54-trashed-proj', 't54-trashed-proj', 't', 'now') ON CONFLICT DO NOTHING")
@@ -277,11 +284,11 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
         start_chars = 0
         for tname, targs in (
             ("memory_status", {"detail": "revision"}),
-            ("context_session_start", {"project": "t54-proj", "query": "task54", "workspace_path": "/tmp/ws-task54", "device_id": dev_id, "max_chars": 2000}),
+            ("context_session_start", {"project": task_project, "query": "task54", "workspace_path": "/tmp/ws-task54", "device_id": dev_id, "max_chars": 2000}),
             ("context_project_recall", {"query": "task54", "max_chars": 1000}),
-            ("experience_recall", {"query": "task54", "session_id": sess_codex, "project": "t54-proj"}),
+            ("experience_recall", {"query": "task54", "session_id": sess_codex, "project": task_project}),
             ("session_archive_status", {"device_id": dev_id, "session_id": sess_codex}),
-            ("session_archive_status", {"device_id": dev_id, "session_id": sess_codex, "handoff": {"sha256": sha_codex, "project": "t54-proj"}}),
+            ("session_archive_status", {"device_id": dev_id, "session_id": sess_codex, "handoff": {"sha256": sha_codex, "project": task_project}}),
         ):
             st_c, res_c = _rpc(port, tok_o, owner_principal, "tools/call", {"name": tname, "arguments": targs})
             assert st_c == 200 and not res_c["result"]["isError"]
@@ -331,7 +338,7 @@ def test_task54_pg_capture_continuity_backfill_and_unified_mcp_host(tmp_path: Pa
         st_kp, res_kp = _rpc(port, tok_k, kane_principal, "tools/call", {"name": "history_projects", "arguments": {}})
         assert st_kp == 200 and not res_kp["result"]["isError"]
         k_projs = {p["project"] for p in json.loads(res_kp["result"]["content"][0]["text"])["projects"]["projects"]}
-        assert "t54-proj" not in k_projs
+        assert task_project not in k_projs
 
         st_badlim, res_badlim = _rpc(port, tok_o, owner_principal, "tools/call", {"name": "history_search", "arguments": {"query": "task54", "limit": "bad-int"}})
         assert st_badlim == 200 and res_badlim["result"]["isError"] is True

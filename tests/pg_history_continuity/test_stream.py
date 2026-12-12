@@ -1,4 +1,4 @@
-import test_continuity
+from . import test_continuity
 from contextlib import closing
 import hashlib,json,os,sqlite3,tempfile,unittest
 from pathlib import Path
@@ -43,7 +43,8 @@ def source(folder,namespace='owner',mutate=None):
 def parent(binding):
     pages=[dict(table=t,ordinal=i,chunk_key='p'+str(i).zfill(6),after=None,end=None,exhausted=True,
         row_count=0,native_hash='a'*64,input_hash=None,input_bytes=0) for i,t in enumerate(CORE_TABLES)]
-    seq={t:dict(present=True,value=0,storage_type='integer') for t in ('memories','context_items','context_layers')}
+    seq={t:dict(present=True,value=0,storage_type='integer',
+                autoincrement_ddl_verified=True,allocation_history_verified=False) for t in ('memories','context_items','context_layers')}
     return R.Plan(dict(format='history-retained-six-v1',run_id='00000000-0000-0000-0000-000000000002',source=binding,
         source_schema_hash='a'*64,sequence=seq,highwaters_ready=True,project_mapping=[],counts={t:0 for t in CORE_TABLES},
         input_bytes=0,pages=pages,complete=True,sqlite_snapshot_token_resumable=False))

@@ -286,6 +286,16 @@ class LanTools:
                 capture.finish_extraction(row, error=reason)
         return 1
 
+    def _catalog_for(self, user, *, owner=False):
+        # Constructing specs touches the resident server. Never evaluate that
+        # fallback on a hit, especially while reading the committed revision.
+        key = (user, owner, bool(load_policy().experience_v2_enabled))
+        cached = self._catalog_specs.get(key)
+        if cached is None:
+            cached = self._specs(user, owner=owner, catalog=True)
+            self._catalog_specs[key] = cached
+        return cached
+
     def _specs(self, user, *, owner=False, capture_only=False, continuity_only=False, catalog=False):
         # Archive intake has its own fixed schema and storage validation. It
         # does not serve Context data, so avoid scanning every Context layer
@@ -473,7 +483,7 @@ class LanTools:
         health_only = name == 'memory_status' and args.get('detail') == 'health'
         background_capability = independent_capability or (name == 'capability_search' and self.runtime._background_health.active)
         background_experience = independent_experience or (name == 'experience_recall' and self.runtime._background_health.active and not load_policy().experience_v2_enabled)
-        specs = (self._catalog_specs.setdefault((user, owner, bool(load_policy().experience_v2_enabled)), self._specs(user, owner=owner, catalog=True)) if revision_only or health_only or background_capability or background_experience or name in CONTINUITY_READS else
+        specs = (self._catalog_for(user, owner=owner) if revision_only or health_only or background_capability or background_experience or name in CONTINUITY_READS else
                  self._specs(user, owner=owner, capture_only=name in CAPTURE_TOOLS,
                              continuity_only=name in CONTINUITY_TOOLS))
         if name not in specs:
@@ -809,12 +819,7 @@ class LanTools:
         elif method == 'ping':
             result = {}
         elif method == 'tools/list':
-            v2_on = bool(load_policy().experience_v2_enabled)
-            cached_specs = self._catalog_specs.get((user, owner, v2_on))
-            if cached_specs is None:
-                cached_specs = self._specs(user, owner=owner, catalog=True)
-                self._catalog_specs[(user, owner, v2_on)] = cached_specs
-            specs = deepcopy(cached_specs)
+            specs = deepcopy(self._catalog_for(user, owner=owner))
             result = {'tools': list(specs.values())}
         elif method == 'initialize':
             self._record_initialize_client(user, params, session_id=session_id, client_hint=client_hint)

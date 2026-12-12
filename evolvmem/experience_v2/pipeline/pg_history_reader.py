@@ -1,6 +1,7 @@
 """PostgreSQL-backed HistoryReader and EvidenceVerifier (zero sqlite3 imports)."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from contextlib import contextmanager
 import io
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from evolvmem.experience_v2.pipeline.habit_scope import verified_projects
 from evolvmem.experience_v2.pipeline.history_reader import (
     HistoryRawRecord,
     HistorySession,
@@ -93,6 +95,10 @@ def _extract_role_and_text(ev: dict[str, Any]) -> tuple[str, str]:
 
 
 def _parse_lines_to_records(stream) -> list[HistoryRawRecord]:
+    if isinstance(stream, str):
+        stream = stream.encode('utf-8')
+    if isinstance(stream, bytes):
+        stream = io.BytesIO(stream)
     records: list[HistoryRawRecord] = []
     idx = 0
     for line in stream:
@@ -264,7 +270,35 @@ class PgHistoryReader:
         return out
 
     def list_habit_sessions(self, *, since: str, limit: int, offset: int):
-        return self.list_sessions(since=since, limit=limit, offset=offset, dedupe_upload_versions=True)
+        sessions = self.list_sessions(since=since, limit=limit, offset=offset, dedupe_upload_versions=True)
+        if self._library != "personal" or not self._history_owner:
+            return sessions
+        missing = [int(s.source_ref.split(":")[1]) for s in sessions
+                   if not s.project and s.logical_session_id and s.has_raw_bytes]
+        if not missing:
+            return sessions
+        with self._cfg.connect(self._dbname, role_kind="reader") as conn:
+            recovered = {f"archive:{aid}": name for aid, name in verified_projects(conn, missing).items()}
+        return [replace(s, project=recovered[s.source_ref], habit_scope_recovered=True)
+                if not s.project and s.source_ref in recovered else s for s in sessions]
+
+    def get_habit_session(self, summary: HistorySessionSummary) -> HistorySession | None:
+        if not summary.habit_scope_recovered:
+            return self.get_session(summary.source_ref)
+        if (not self._history_owner or self._library != "personal"
+                or summary.history_owner_id != self._history_owner
+                or not re.fullmatch(r"archive:[0-9]+", summary.source_ref)):
+            return None
+        aid = int(summary.source_ref.split(":")[1])
+        with self._cfg.connect(self._dbname, role_kind="reader") as conn:
+            if verified_projects(conn, [aid]).get(aid) != summary.project:
+                return None
+        session = self.get_session(summary.source_ref)
+        if (not session or not session.native_records or session.summary.project
+                or session.summary.logical_session_id != summary.logical_session_id
+                or session.summary.history_owner_id != self._history_owner):
+            return None
+        return replace(session, summary=replace(session.summary, project=summary.project, habit_scope_recovered=True))
 
     def list_live_sessions(self, *, since: str, limit: int, offset: int):
         # Include older in-window versions as metadata only, so pre-existing

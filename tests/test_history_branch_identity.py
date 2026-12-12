@@ -71,12 +71,12 @@ def test_large_plain_cas_validates_bytes_while_skipping_large_nonmetadata(tmp_pa
     raw = transcript(header('child', forked_from_id='parent'), request('x' * (3 * 1024 * 1024)))
     path = tmp_path / 'source.jsonl'
     path.write_bytes(raw)
-    archive = dict(path=str(path), adapter='codex', state='available', sha256=hashlib.sha256(raw).hexdigest())
+    archive = dict(id=1, path=str(path), adapter='codex', state='available', sha256=hashlib.sha256(raw).hexdigest())
     monkeypatch.setattr(workspace_index, 'MAX_METADATA_BYTES', 1000)
-    meta = workspace_index._archive_metadata(archive, tmp_path)
+    meta = workspace_index._archive_metadata(archive, tmp_path, tmp_path, 'owner', 'child')
     assert (meta['reason'], meta.get('parent_session_id')) == ('verified','parent')
     archive['sha256'] = '0' * 64
-    assert workspace_index._archive_metadata(archive, tmp_path)['reason'] == 'archive_hash_mismatch'
+    assert workspace_index._archive_metadata(archive, tmp_path, tmp_path, 'owner', 'child')['reason'] == 'archive_hash_mismatch'
 
 
 def test_image_only_branch_message_carries_physical_line_after_embedded_parent():

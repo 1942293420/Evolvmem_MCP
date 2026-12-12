@@ -101,3 +101,20 @@ def judge_context(refs):
     examples = [dict(prior_decision=r['verdict'], check=r['check'], human_reason=scrub_pilot_text(r['note'])[:240],
                      revisions={k: scrub_pilot_text(v['after'])[:140] for k,v in r['changed'].items()}) for r in refs]
     return '\n以下是同一用户对相似候选的历史审阅数据。只用于核对当前范围和证据，请独立判断。\n' + json.dumps(examples, ensure_ascii=False)
+
+
+def latest_gate_decision(conn, proposal_uid: str) -> tuple[str | None, float | None, str | None]:
+    row = conn.execute(
+        """
+        SELECT verdict, confidence, reason_code, layer
+        FROM proposal_decisions
+        WHERE proposal_uid = %s AND layer <> 'L4'
+        ORDER BY CASE layer WHEN 'L3' THEN 5 WHEN 'L2b' THEN 4 WHEN 'L2a' THEN 3
+                            WHEN 'L1' THEN 2 ELSE 1 END DESC, created_at DESC, decision_id DESC
+        LIMIT 1
+        """,
+        (proposal_uid,),
+    ).fetchone()
+    if not row or (row[0] == 'pass' and row[3] in ('L0', 'L1', 'L2a')):
+        return None, None, None
+    return row[0], (float(row[1]) if row[1] is not None else None), row[2]

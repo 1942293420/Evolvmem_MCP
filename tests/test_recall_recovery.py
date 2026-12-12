@@ -1085,10 +1085,14 @@ def test_recovery_keeps_dirty_when_the_atomic_swap_fails(test_config, monkeypatc
 
     test_config.embedding_dim = 3
 
-    def failing_replace(_src, _dst):
-        raise OSError('injected replace failure')
+    real_replace = cutover_vector.os.replace
+    attempts = []
+    def failing_replace(src, dst):
+        if str(dst) == str(test_config.context_vector_path):
+            attempts.append(str(dst))
+            raise OSError('injected replace failure')
+        return real_replace(src, dst)
 
-    monkeypatch.setattr(cutover_vector.os, 'replace', failing_replace)
     with ContextStore(test_config) as store:
         _make_store_item(test_config, store, identity_key='swap:fail', l0='swap l0')
         index = VectorIndex(test_config, path=test_config.context_vector_path)
@@ -1098,8 +1102,10 @@ def test_recovery_keeps_dirty_when_the_atomic_swap_fails(test_config, monkeypatc
         index.clear_dirty()
         index.mark_dirty()
 
+        monkeypatch.setattr(cutover_vector.os, 'replace', failing_replace)
         report = recover_context_vector(test_config, store, index, CountingEngine())
 
+        assert attempts == [str(test_config.context_vector_path)]
         assert report.status == 'failed'
         assert report.dirty is True
         assert index.is_dirty() is True

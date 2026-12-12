@@ -110,7 +110,7 @@ def run_continuity_backfill(
         conn.row_factory = dict_row
         pending = conn.execute(
             "SELECT u.device_id, u.session_id, u.sha256, u.project, u.declared_project, u.source_format, "
-            "u.archive_id, a.payload_path, a.payload_sha256, s.manifest_sha256, s.content_sha256, s.logical_bytes "
+            "u.source_order, u.received_at, u.archive_id, a.payload_path, a.payload_sha256, s.manifest_sha256, s.content_sha256, s.logical_bytes "
             "FROM em_runtime.lan_session_uploads u "
             "JOIN em_runtime.session_archives a ON a.id = u.archive_id "
             "LEFT JOIN em_runtime.session_archive_storage s ON s.archive_id=a.id "
@@ -168,7 +168,7 @@ def run_continuity_backfill(
                             "INSERT INTO em_runtime.context_items "
                             "(identity_key, content_type, project, scope, status, tier, tags, importance, confidence, "
                             "source_state, source_count, created_at, updated_at, experience_payload, projects, personal_general) "
-                            "VALUES (%s,'session_backfill',%s,'project','active','normal','[]',6.0,0.85,'verified',1,%s,%s,'','[]',0) RETURNING id",
+                            "VALUES (%s,'session_backfill',%s,'project','active','normal','[]',6.0,0.85,'observed',1,%s,%s,'','[]',0) RETURNING id",
                             (ident_key, proj, now_utc, now_utc),
                         ).fetchone()["id"]
                     )
@@ -184,35 +184,43 @@ def run_continuity_backfill(
                         (cid, layer_name, text, h, now_utc, now_utc),
                     )
 
+                # A capture is an observation of one chat, never a formal checkpoint.
+                # The job still journals each upload for incremental archive proofs.
+                ws_id = "ws-" + uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+                    ["chat-snapshot-v2", proj, ws_fp, sess_id], ensure_ascii=False,
+                )).hex[:16]
                 ws = conn.execute(
-                    "SELECT id, checkpoint_revision FROM em_runtime.continuity_workstreams WHERE project=%s AND workspace_fingerprint=%s AND status='open' LIMIT 1 FOR UPDATE",
-                    (proj, ws_fp),
+                    """INSERT INTO em_runtime.continuity_workstreams AS w
+                       (id,project,workspace_fingerprint,current_context_id,checkpoint_revision,
+                        state_version,status,repo_kind,created_at,updated_at)
+                       VALUES (%s,%s,%s,%s,1,1,'open','non_git',%s,%s)
+                       ON CONFLICT (id) DO UPDATE SET
+                         current_context_id=excluded.current_context_id,
+                         checkpoint_revision=w.checkpoint_revision+1, state_version=w.state_version+1,
+                         updated_at=excluded.updated_at
+                       WHERE w.status='open' AND w.current_context_id<>excluded.current_context_id
+                         AND w.project=excluded.project AND w.workspace_fingerprint=excluded.workspace_fingerprint
+                         AND EXISTS (SELECT 1 FROM em_runtime.context_items prev
+                                     WHERE prev.id=w.current_context_id AND prev.content_type='session_backfill')
+                         AND NOT EXISTS (
+                             SELECT 1 FROM em_runtime.lan_session_uploads old
+                             JOIN em_runtime.context_items prev ON prev.id=w.current_context_id
+                             WHERE old.device_id=%s AND old.session_id=%s
+                               AND prev.identity_key='backfill:'||old.device_id||':'||old.session_id||':'||left(old.sha256,16)
+                               AND COALESCE(old.source_order>%s,old.received_at>%s))
+                         AND NOT EXISTS (SELECT 1 FROM em_runtime.context_items checkpoint
+                                         WHERE checkpoint.identity_key='continuity:'||w.id)
+                       RETURNING checkpoint_revision""",
+                    (ws_id, proj, ws_fp, cid, now_utc, now_utc, dev_id, sess_id,
+                     row["source_order"], row["received_at"]),
                 ).fetchone()
-                if ws is None:
-                    ws_id = f"ws-{uuid.uuid5(uuid.NAMESPACE_URL, f'{proj}:{ws_fp}:{sess_id}').hex[:16]}"
-                    after_rev = 1
-                    conn.execute(
-                        "INSERT INTO em_runtime.continuity_workstreams "
-                        "(id, project, workspace_fingerprint, current_context_id, checkpoint_revision, state_version, status, repo_kind, created_at, updated_at) "
-                        "VALUES (%s,%s,%s,%s,1,1,'open','non_git',%s,%s) "
-                        "ON CONFLICT (id) DO UPDATE SET current_context_id=EXCLUDED.current_context_id, "
-                        "checkpoint_revision=GREATEST(em_runtime.continuity_workstreams.checkpoint_revision, EXCLUDED.checkpoint_revision), "
-                        "updated_at=EXCLUDED.updated_at",
-                        (ws_id, proj, ws_fp, cid, now_utc, now_utc),
-                    )
-                else:
-                    ws_id = ws["id"]
-                    after_rev = int(ws["checkpoint_revision"]) + 1
-                    conn.execute(
-                        "UPDATE em_runtime.continuity_workstreams SET current_context_id=%s, checkpoint_revision=%s, state_version=state_version+1, updated_at=%s WHERE id=%s",
-                        (cid, after_rev, now_utc, ws_id),
-                    )
+                if not ws:  # replay, or a user promoted this particular snapshot to a formal task
+                    ws = conn.execute(
+                        "SELECT checkpoint_revision FROM em_runtime.continuity_workstreams WHERE id=%s",
+                        (ws_id,),
+                    ).fetchone()
+                after_rev = int(ws["checkpoint_revision"])
 
-                conn.execute(
-                    "INSERT INTO em_runtime.continuity_focus (project, workspace_fingerprint, workstream_id, revision, updated_at) "
-                    "VALUES (%s,%s,%s,%s,%s) ON CONFLICT (project, workspace_fingerprint) DO UPDATE SET workstream_id=EXCLUDED.workstream_id, revision=EXCLUDED.revision, updated_at=EXCLUDED.updated_at",
-                    (proj, ws_fp, ws_id, after_rev, now_utc),
-                )
                 conn.execute(
                     "INSERT INTO em_runtime.lan_session_backfills (device_id, session_id, applied_revision, workstream_id) "
                     "VALUES (%s,%s,%s,%s) ON CONFLICT (device_id, session_id) DO UPDATE SET applied_revision=EXCLUDED.applied_revision, workstream_id=EXCLUDED.workstream_id",

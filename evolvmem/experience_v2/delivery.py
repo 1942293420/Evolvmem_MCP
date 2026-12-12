@@ -77,7 +77,8 @@ def confirm(conn, recipient, args, *, transport=False):
         conn.execute(
             """UPDATE retrieval_impressions SET delivery_state='delivered',
                delivered_at=GREATEST(created_at,LEAST(clock_timestamp(),%s)), delivery_evidence=%s
-               WHERE delivery_id=ANY(%s::uuid[]) AND delivery_state='offered'""",
+               WHERE delivery_id=ANY(%s::uuid[]) AND (delivery_state='offered'
+                  OR (delivery_state='delivered' AND delivery_evidence='agent_feedback_confirmed'))""",
             (stamp, "mcp_response_sent" if transport else "hook_output_written", ids),
         )
     return {"confirmed": len(ids)}

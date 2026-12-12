@@ -10,6 +10,10 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+from evolvmem.history_migration import operator as OP
+
+SCRATCH = os.environ.get('EVOLVMEM_TEST_TMP_ROOT') or tempfile.gettempdir()
+
 
 class CompletionBoundaries(unittest.TestCase):
     def test_three_added_domains_require_source_exit_and_current_generation(self):

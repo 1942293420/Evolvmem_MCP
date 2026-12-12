@@ -6,6 +6,8 @@ import math
 import re
 import time
 
+from .decision_context import CONCEPT_SCORE, HABIT_SCOPE_SQL, DecisionContext, decision_hint, matches_business_scope
+
 _FIELDS = (
     "id owner_id category problem solution reusable_experience origin kind misbelief "
     "scope evidence occurrence_count importance pinned status confidence_a confidence_b "
@@ -53,7 +55,7 @@ def _pg_platform_pattern(domain: str) -> str:
     return "(" + _PLATFORM_PATTERNS[domain].format(wb_l="(^|[^a-z0-9_])", wb_r="([^a-z0-9_]|$)") + ")"
 
 
-def _rank_score(row: dict) -> float:
+def _rank_score(row: dict, *, automatic=False) -> float:
     base = float(row["score"])
     bonus = 0.0
     if row.get("_project_match"):
@@ -63,8 +65,13 @@ def _rank_score(row: dict) -> float:
     ca = float(row.get("confidence_a") or 1.0)
     cb = float(row.get("confidence_b") or 1.0)
     use_cnt = int(row.get("use_count") or 0)
-    if use_cnt > 0 and (ca / max(1e-9, ca + cb)) >= 0.6:
-        bonus += 0.02
+    ratio = ca / max(1e-9, ca + cb)
+    if automatic and cb >= 3 and ratio < .45:
+        bonus -= .08
+    elif use_cnt > 0 and ratio >= .6:
+        stability = row.get("stability")
+        if not automatic or stability is None or float(stability) >= .45:
+            bonus += .02
     elif row.get("origin") == "legacy" and use_cnt == 0 and not row.get("pinned"):
         bonus -= 0.03
     return round(base + bonus, 6)
@@ -129,7 +136,7 @@ def _like(value):
 
 def _where(owner_ids, project, constraints, status, category, origin, kind,
            *, query: str = "", exclude_ids=None, enforce_domain_isolation: bool = True,
-           categories=None, project_exact: str | None = None):
+           categories=None, project_exact: str | None = None, allow_global_cost=False):
     clauses = ["n.owner_id = ANY(%s::text[])", "jsonb_typeof(n.scope)='object'",
                "n.scope @> %s::jsonb",
                "(n.valid_from IS NULL OR n.valid_from <= CURRENT_TIMESTAMP)",
@@ -162,8 +169,20 @@ def _where(owner_ids, project, constraints, status, category, origin, kind,
                 q_pat = "|".join(_pg_platform_pattern(d) for d in sorted(query_domains))
                 o_pat = "|".join(_pg_platform_pattern(d) for d in other_domains)
                 scope_blob = f"({_BLOB} || E'\\n' || n.scope::text)"
-                clauses.append(f"NOT (({scope_blob} ~* %s) AND NOT ({scope_blob} ~* %s))")
+                domain_clause = f"NOT (({scope_blob} ~* %s) AND NOT ({scope_blob} ~* %s))"
                 params.extend([o_pat, q_pat])
+                if allow_global_cost:
+                    # A universal pricing rule can spell out an exception for
+                    # another pair of platforms. Exclude only that exact clause
+                    # from the domain check, never the problem, scope or steps.
+                    exception = (r"(?:^|[。；，,;])\s*(?:第[0-9一二三四五六七八九十]+步)?只允许"
+                                 r"\s*[a-z0-9]+\s*(?:和|与|、|/)\s*[a-z0-9]+\s*互借(?=[，,。；;]|$)")
+                    domain_clause = (f"({domain_clause} OR (n.origin='manual' "
+                        "AND n.scope='{}'::jsonb AND n.problem ~ '^(各平台|全平台|所有平台|跨平台通用)' "
+                        "AND NOT ((n.problem || ' ' || n.solution || ' ' || coalesce(n.misbelief,'') || ' ' || "
+                        "regexp_replace(n.reusable_experience,%s,' ','gi')) ~* %s)))")
+                    params.extend([exception, o_pat])
+                clauses.append(domain_clause)
     if status == "all":
         clauses.append("(n.deleted_at IS NULL OR n.status='retired')")
     elif status == "retired":
@@ -395,17 +414,29 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
                   relative_floor: float | None = None,
                   relative_margin: float = 0.03,
                   categories: list[str] | tuple[str, ...] | None = None,
-                  project_exact: str | None = None) -> dict:
+                  project_exact: str | None = None, decision_context: bool = False,
+                  recipient_id: str | None = None, allow_project_reference: bool = True) -> dict:
     """Search all eligible notes and query variants in SQL, then fuse bounded relevant candidates."""
     constraints = {} if constraints is None else constraints
     _validate(owner_ids, query, query_vector, contract_id, constraints, status, limit,
               offset, deadline, min_similarity, project,
               min_keyword_score=min_keyword_score, min_keyword_matches=min_keyword_matches,
               relative_floor=relative_floor, relative_margin=relative_margin)
+    automatic = decision_context and status == "active" and not include_total
+    intent = DecisionContext.parse(query) if automatic else None
+    allow_global_cost = bool(intent and any(name == "select_cost_source" for name, _, _ in intent.concepts))
     where, params = _where(owner_ids, project, constraints, status, category, origin, kind,
                            query=query, exclude_ids=exclude_ids,
                            enforce_domain_isolation=enforce_domain_isolation,
-                           categories=categories, project_exact=project_exact)
+                           categories=categories, project_exact=project_exact, allow_global_cost=allow_global_cost)
+    if automatic:
+        recipient = recipient_id or (owner_ids[0] if len(owner_ids) == 1 else None)
+        scope_sql = HABIT_SCOPE_SQL
+        params.extend([recipient, project, project])
+        if not project.strip() and allow_project_reference:
+            scope_sql += " OR (n.owner_id=%s AND n.origin='manual' AND n.category='业务经验')"
+            params.append(recipient)
+        where += f" AND (n.kind IS DISTINCT FROM 'habit' OR ({scope_sql}))"
     terms = _terms(query)
     has_variants = bool(_execute(conn, "SELECT to_regclass('experience_query_variants') IS NOT NULL", [], deadline).fetchone()[0])
     diagnostics = {"mode": "hybrid" if query_vector is not None else "keywords_only",
@@ -606,6 +637,28 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
         diagnostics["pagination"] = "stable_exact_sql"
         return {**complete, "diagnostics": diagnostics}
     total = None
+    aliases, primary, procedures = {}, {}, {}
+    if intent:
+        diagnostics.update(concept_matches=0, stage_filtered=0)
+        for name, patterns, include_rule in intent.concepts:
+            if min_keyword_score > CONCEPT_SCORE or len(patterns) < min_keyword_matches:
+                continue
+            field = "(n.problem || ' ' || n.reusable_experience)" if include_rule else "n.problem"
+            matches = _execute(conn,
+                "SELECT n.owner_id,n.id,n.problem ~* ALL(%s::text[]) AS direct, "
+                "(n.origin='manual' AND n.owner_id=%s AND n.reusable_experience ~* ALL(%s::text[])) AS maintained "
+                f"FROM experience_notes n WHERE {where} AND {field} ~* ALL(%s::text[]) "
+                "ORDER BY direct DESC,maintained DESC,n.importance DESC,n.id,n.owner_id LIMIT %s",
+                [list(patterns), recipient, list(patterns), *params, list(patterns), min(24, budget)], deadline).fetchall()
+            for owner, nid, direct, maintained in matches:
+                key = (owner, nid)
+                aliases.setdefault(key, set()).add(name)
+                if direct:
+                    primary.setdefault(key, set()).add(name)
+                elif maintained:
+                    procedures.setdefault(key, set()).add(name)
+                candidates.setdefault(key, {})
+        diagnostics["concept_matches"] = len(aliases)
     if not candidates:
         return {"items": [], "total": total, "diagnostics": diagnostics}
     cosine_sql, cosine_params = _cosine_expression(literal,vector_where,vector_params)
@@ -622,6 +675,9 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
         key = (row["owner_id"], row["id"])
         if key not in candidates:
             continue
+        if intent and not intent.allows(row):
+            diagnostics["stage_filtered"] += 1
+            continue
         note_kw_ok = bool(row.pop("keyword_eligible"))
         var_kw_ok = bool(row.pop("var_kw_eligible"))
         note_kw = float(row["keyword_score"]) if note_kw_ok else 0.0
@@ -631,11 +687,19 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
         thr = relative_floor if (relaxed_key is not None and key == relaxed_key) else min_similarity
         valid_cos = [float(c) for c in (note_cos, var_cos) if c is not None and math.isfinite(c) and c >= thr]
         best_cos = max(valid_cos) if valid_cos else None
+        if (automatic and key == relaxed_key and best_cos is not None and best_cos < min_similarity
+                and key not in aliases and not (note_kw_ok or var_kw_ok)):
+            # A lone weak neighbour can be a clear leader in an unrelated
+            # corpus. Require a concrete shared term for this fallback only.
+            topic = _terms(row["problem"] + " " + row["reusable_experience"])
+            if set(terms).isdisjoint(topic):
+                diagnostics["stage_filtered"] += 1
+                continue
 
         matched = []
-        if note_kw_ok or var_kw_ok:
+        if note_kw_ok or var_kw_ok or key in aliases:
             matched.append("keyword")
-            row["keyword_score"] = max(note_kw, var_kw)
+            row["keyword_score"] = max(note_kw, var_kw, CONCEPT_SCORE if key in aliases else 0.0)
         else:
             row["keyword_score"] = 0.0
         if best_cos is not None:
@@ -655,12 +719,53 @@ def hybrid_search(conn, *, owner_ids: list[str], query: str, query_vector: list 
             scope = {}
         proj_norm = project.strip().lower()
         note_proj = str(scope.get("project") or scope.get("repo") or "").strip().lower()
+        if automatic and not proj_norm and row.get("kind") == "habit":
+            labels = {str(scope.get(k) or "").strip().lower() for k in ("project", "repo")} - {""}
+            if labels:
+                if len(labels) != 1 or not allow_project_reference:
+                    continue
+                label, = labels
+                if not matches_business_scope(
+                        label, query, intent, _extract_platform_domains, row, matched_actions=aliases.get(key, ())):
+                    continue
+                hint = decision_hint(row, recipient, query, reference=True)
+                if not hint:
+                    continue
+                row["_reference_hint"] = hint
         row["_project_match"] = bool(proj_norm) and note_proj == proj_norm
         row["match_types"] = matched
         row["score"] = max(row["keyword_score"], row["cosine"] or 0)
         fused.append(row)
-    fused.sort(key=lambda r: (-_rank_score(r), -r["score"], -len(r["match_types"]), -bool(r["pinned"]),
+    fused.sort(key=lambda r: (-_rank_score(r, automatic=bool(intent)), -r["score"], -len(r["match_types"]), -bool(r["pinned"]),
                               -r["importance"], r["owner_id"], r["id"]))
+    if aliases:
+        # Use the existing top-k budget for different requested steps before
+        # repeating one. A clear exact match keeps its normal priority.
+        # A cross-reference in one procedure should not displace the
+        # dedicated answer to another part of the question. Compute after
+        # filtering so an unavailable note cannot suppress a valid fallback.
+        # An owner's full maintained rule may answer the task directly
+        # even if its title only describes the incident that motivated it.
+        for key, topics in procedures.items():
+            primary.setdefault(key, topics)
+        dedicated = {name for row in fused
+                     for name in primary.get((row["owner_id"], row["id"]), ())}
+
+        def actions(row):
+            key = (row["owner_id"], row["id"])
+            return primary.get(key, set()) | (aliases.get(key, set()) - dedicated)
+
+        covered = set()
+        for pos in range(min(len(fused), limit + offset)):
+            def priority(row):
+                return _rank_score(row, automatic=True) + (.11 if actions(row) - covered else 0)
+            best = max(range(pos, len(fused)), key=lambda i: priority(fused[i]))
+            if best != pos:
+                fused.insert(pos, fused.pop(best))
+            covered.update(actions(fused[pos]))
+            if len(covered) == len(intent.concepts):
+                break
+        diagnostics["covered_actions"] = sorted(covered)
     for r in fused:
         r.pop("_project_match", None)
     _budget(conn, deadline)

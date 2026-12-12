@@ -512,6 +512,20 @@ class ConsoleService:
                 pg_experience_connected=pg_exp,
             )
 
+        if path == '/workflow-audience' and method == 'GET' and not inspect:
+            # Only the caller's own existing directed experience grants. Never
+            # inherit inspection rights or expose grants between third parties.
+            enabled = {u['id']: u['display_name'] for u in users if u['enabled']}
+            audience, incoming = [], {}
+            for (viewer, owner), grant in grants.items():
+                if viewer not in enabled or owner not in enabled or not grant['experience_read']:
+                    continue
+                if owner == actor['id'] and viewer != owner:
+                    audience.append({'id': viewer, 'display_name': enabled[viewer], 'revision': grant['revision']})
+                elif viewer == actor['id']:
+                    incoming[owner] = grant['revision']
+            return actor, '', '', (200, JSON, {'audience': audience, 'incoming': incoming})
+
         if path == '/me' and method == 'GET':
             libs = [_lib_view(o, perms(o))
                     for o in ordered if (o['enabled'] or actor['is_admin']) and any(perms(o))]

@@ -58,6 +58,7 @@ class HistorySessionSummary:
     source_digest: str = ""  # Immutable archive version, if supplied by the source.
     source_bytes: int | None = None  # Native full upload length when independently recorded.
     source_order: int | None = None  # Capture upload order, independent of a late arrival.
+    habit_scope_recovered: bool = False  # Local to an eligible, rechecked personal observation.
 
 
 @dataclass(frozen=True)

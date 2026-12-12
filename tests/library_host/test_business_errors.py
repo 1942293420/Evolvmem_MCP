@@ -16,7 +16,7 @@ class BusinessErrorHttpTests(unittest.TestCase):
 
     def call(self,arguments,request_id='business-error-request'):
         wire={'jsonrpc':'2.0','id':71,'method':'tools/call','params':{'name':'memory_add',
-            'arguments':dict(arguments,library_id=L,request_id=request_id)}}
+            'arguments':dict(arguments,library_id=L,project_key='synthetic-project',request_id=request_id)}}
         self.cleaned.clear()  # A prior request's completion is not this request.
         try:return self.request(wire)
         except (http.client.RemoteDisconnected,ConnectionResetError):
@@ -48,10 +48,12 @@ class BusinessErrorHttpTests(unittest.TestCase):
 
     def test_real_pending_intent_is_explicit_indeterminate_and_not_replayed(self):
         args=self.args()
-        payload=hashlib.sha256(json.dumps(args,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+        from evolvmem.library_project_acl import project_uuid
+        scoped = dict(version=2,project_key='synthetic-project',project_id=project_uuid('synthetic-project'),arguments=args)
+        payload=hashlib.sha256(json.dumps(scoped,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
         db=self.port.databases['content_0'][1]
-        db.execute('INSERT INTO lan_write_requests(library_id,principal_id,tool,request_id,payload_hash,created_at) VALUES(?,?,?,?,?,?)',
-            (L,P,'memory_add','business-error-request',payload,'2030-01-01 00:00:00'))
+        db.execute('INSERT INTO lan_write_requests(library_id,project_id,principal_id,tool,request_id,payload_hash,created_at) VALUES(?,?,?,?,?,?,?)',
+            (L,project_uuid('synthetic-project'),P,'memory_add','business-error-request',payload,'2030-01-01 00:00:00'))
         before=db.execute('SELECT * FROM lan_write_requests').fetchall()
         self.assert_business_error(self.call(args),'request_indeterminate')
         self.assertEqual([],db.execute('SELECT * FROM memories').fetchall())
@@ -63,7 +65,7 @@ class BusinessErrorHttpTests(unittest.TestCase):
             identity=self.host.authenticate(TOKEN);state=self.host._state()
             route=state.router.plan(identity,'memory_add',library_id=L)
             executor=PgBusinessExecutor(state.manager,self.host._config,
-                model_contract='synthetic-reviewed-contract',semantic_merge_enabled=True)
+                model_contract='synthetic-reviewed-contract',semantic_merge_enabled=True,project_key='synthetic-project')
             return executor.mutate(route,args,request_id='business-error-request')
 
     def test_direct_executor_keeps_conflict_and_indeterminate_exceptions(self):

@@ -1,0 +1,43 @@
+.wf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.wf-intro p, .wf-card p, .wf-empty p { margin: 6px 0 0; line-height: 1.7; }
+.wf-empty { padding: 42px 16px; text-align: center; }
+.wf-card { min-width: 0; overflow-wrap: anywhere; }
+.wf-card h3, .wf-empty h3 { font-size: 16px; margin: 0; }
+.wf-count { color: var(--brand); font-size: 13px; font-weight: 600; }
+.wf-card ol { list-style: decimal; margin: 10px 0 18px; padding-left: 26px; }
+.wf-card li { margin-top: 12px; line-height: 1.6; padding-left: 4px; }
+.wf-card li::marker { color: var(--brand); font-weight: 650; }
+.wf-card small { color: var(--ink-muted); font-size: 12px; display: block; }
+.wf-card pre { font-size: 13px; padding: 15px; border-radius: 10px; white-space: pre-wrap; background: var(--bg-subtle); }
+.wf-card summary { font-weight: 600; width: fit-content; cursor: pointer; padding-block: 10px; color: var(--brand); }
+.wf-card details { border-top: 1px solid var(--border, #dce3eb); }
+.wf-card details[open] { padding-bottom: 12px; }
+.wf-person { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.wf-person span { flex: 1 1 108px; }
+.wf-person .btn { max-width: 100%; white-space: normal; padding-block: 6px; height: auto; }
+
+/* Share the explanatory diagrams with the original console. */
+.principles-doc { line-height: 1.75; overflow-wrap: anywhere; }
+.principles-doc .page-head { flex-wrap: wrap; }
+.principles-doc .eyebrow { font-size: 12px; color: var(--brand); letter-spacing: .06em; }
+.principles-doc .muted, .principles-doc small { color: var(--ink-muted); }
+.principles-doc .principle-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.principles-doc .panel { padding: clamp(16px, 2vw, 32px); gap: 14px; max-width: 100%; min-width: 0; }
+.principles-doc h3 { margin: 14px 0 0; border-top: 1px solid var(--line); padding-top: 20px; }
+.principles-doc p { margin: 0; max-width: 82em; }
+.principles-doc ol { list-style: decimal; padding-left: 20px; }
+.principles-doc a { color: var(--brand); text-decoration: underline; }
+.principles-doc .diagram-flow { display: flex; align-items: stretch; gap: 12px; }
+.principles-doc .diagram-node { flex: 1; min-width: 0; border-radius: 10px; background: var(--bg-subtle); padding: 15px; }
+.principles-doc .diagram-node strong { display: block; font-weight: 650; color: var(--brand); }
+.principles-doc .diagram-node small { display: block; margin-top: 4px; font-size: 14px; }
+.principles-doc .diagram-arrow { align-self: center; color: var(--brand); }
+@media (max-width: 960px) {
+  .principles-doc .diagram-flow { flex-direction: column; gap: 8px; }
+  .principles-doc .diagram-arrow { transform: rotate(90deg); line-height: 1; }
+}

@@ -106,6 +106,7 @@
     S.clearing=true;
     try {
     S.epoch++; S.dataReady=false;
+    E.resetCelestial?.();
     if(E.discardExperienceEditor)E.discardExperienceEditor();
     if(E.resetOverlays)E.resetOverlays();
     E.state=cleanState();
@@ -128,9 +129,12 @@
     if(login){login.href=S.loginURL();login.hidden=!!S.scope && S.status!=='login';}
     if(logout){logout.hidden=!S.scope || S.status==='login';logout.disabled=false;}
     if(consoleLink)consoleLink.href=S.consoleURL;
-    const select=byId('ctx-lib-sel');if(select){select.disabled=!S.isReady() || !S.dataReady;select.hidden=select.disabled;}
-    const nav=byId('top-nav');if(nav)nav.hidden=!S.isReady() || !S.dataReady;
-    if(root.document && root.document.querySelectorAll)root.document.querySelectorAll('[data-act="open-cmd"],[data-act="open-diag"]').forEach(el=>{el.hidden=!S.isReady() || !S.dataReady;});
+    E.setWorkspaceReady(S.isReady() && S.dataReady);
+  };
+  E.setWorkspaceReady = ready => {
+    const select=byId('ctx-lib-sel');if(select){select.disabled=!ready;select.hidden=!ready;}
+    const nav=byId('top-nav');if(nav)nav.hidden=!ready;
+    if(root.document && root.document.querySelectorAll)root.document.querySelectorAll('[data-act="open-cmd"],[data-act="open-diag"]').forEach(el=>{el.hidden=!ready;});
   };
   S.syncRegDraft = (id, value) => {
     const v = String(value == null ? '' : value);
@@ -247,6 +251,7 @@
           if(me.central_sso===true){S.detected=true;}
           else if(resp.status===200 && typeof me.enabled==='boolean'){
             S.active=false;E.state=standaloneState;E.canWrite=standaloneCanWrite;delete E.session;
+            if(root.location?.hash)applyURLRoute();
             const controls=byId('auth-controls');if(controls)controls.hidden=true;
             return true;
           }else{S.block('unavailable');return false;}
@@ -291,7 +296,7 @@
       if(epoch!==S.epoch || library!==E.state.libraryCtx)return {status:409,data:{ok:false,error:'stale_response'}};
       if(valid && !valid() && ![401,403].includes(resp.status))return {status:409,data:{ok:false,error:'stale_response'}};
       const encoderFailure=resp.status===503 && method==='POST' && path==='/api/console-v2/experiences/write' && /^(experience_embedding_|embedding_)/.test(String(data.error || ''));
-      const refreshFailure=resp.status===503 && method==='GET' && options?.preserveOnError===true && /^\/api\/console-v2\/(experiences|overview|history|recall-analytics(?:\/chain)?)(\?|$)/.test(path);
+      const refreshFailure=resp.status===503 && method==='GET' && options?.preserveOnError===true && /^\/api\/console-v2\/(experiences|overview(?:\/stars)?|history|recall-analytics(?:\/chain)?)(\?|$)/.test(path);
       if(encoderFailure || refreshFailure || (reviewDecision && resp.status===503)){await S.check({resume:false});}
       if([401,403,503].includes(resp.status) && !encoderFailure && !refreshFailure && !(reviewDecision && resp.status===503)){
         S.block(resp.status===401?'login':resp.status===503?'unavailable':data.error==='account_pending'?'pending':data.error==='account_disabled'?'disabled':'forbidden');

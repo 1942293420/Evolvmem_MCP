@@ -1,6 +1,8 @@
 """Related requirements participate in the proof and in cache invalidation."""
 import json
 import pytest
+# These assertions concern the archive-by-archive rows retained before task coalescing.
+from tests.legacy_organization_fixture import legacy_stored_history
 from tests.test_cross_batch_context import config,service,craft,SESSION,enqueue,units,org
 from tests.unit_model_fixture import model_for,run_worker
 from evolvmem import ownership_reasoning as reasoning, organization_semantic_review as semantic
@@ -22,6 +24,8 @@ def prepared(service,monkeypatch):
 
 
 def test_reviewer_gets_verified_predecessor_and_changed_parent_invalidates_cache(service,monkeypatch):
+    from tests.review_embedding_fixture import ReviewEmbedding
+    service.embedding_engine = ReviewEmbedding()
     ta,tb,unit=prepared(service,monkeypatch)
     def judge(prompt,*a,**k):
         rows=json.loads(prompt.split('待判断资料：',1)[1]);r=rows[0]

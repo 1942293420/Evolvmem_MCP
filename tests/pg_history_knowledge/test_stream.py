@@ -1,4 +1,4 @@
-import test_knowledge
+from . import test_knowledge
 from copy import deepcopy
 from dataclasses import asdict
 from contextlib import closing
@@ -56,7 +56,8 @@ def parent(binding):
         tuple((t,0) for t in SM.TABLES),tuple((t,0) for t in SM.AUTO))
     pages=[dict(table=t,ordinal=i,chunk_key='s'+str(i).zfill(6),after=None,end=None,exhausted=True,row_count=0,
         native_hash='a'*64,input_hash=None,input_bytes=0) for i,t in enumerate(SM.TABLES)]
-    seq={t:dict(present=True,value=0,storage_type='integer') for t in SM.AUTO}
+    seq={t:dict(present=True,value=0,storage_type='integer',
+                autoincrement_ddl_verified=True,allocation_history_verified=False) for t in SM.AUTO}
     return SP.Plan(dict(format='history-sources-seven-manifest-v1',complete=True,sqlite_snapshot_token_resumable=False,
         source=binding,run=run.manifest,source_schema_hash=run.source_schema_hash,sequence=seq,highwaters_ready=True,input_bytes=0,pages=pages))
 

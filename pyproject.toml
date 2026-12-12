@@ -62,4 +62,8 @@ evolvmem = [
     "web_static/v2/*.html",
     "web_static/v2/styles/*.css",
     "web_static/v2/js/*.js",
+    "web_static/v2/assets/*.woff2",
+    "web_static/v2/assets/*.webp",
+    "web_static/v2/assets/*.svg",
+    "web_static/v2/assets/*.ico",
 ]

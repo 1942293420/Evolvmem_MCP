@@ -211,3 +211,13 @@ test('control view renders pending registration approval cards for admin',async(
  assert.match(html,/王五/);
  assert.match(html,/通过并自动注册/);
 });
+
+test('standalone and central sign in restore registered deep links and ignore unknown routes',async()=>{
+  for(const central of [true,false]) for(const route of ['principles','evolution','bogus-route']){
+    const h=harness(true);
+    h.context.location.hash='#'+route;
+    h.queue.push(central ? ready('user_identity') : {status:200,body:{enabled:true,authenticated:true}});
+    assert.equal(await h.E.session.check({resume:false}),true);
+    assert.equal(h.E.state.route,route==='bogus-route'?'overview':route);
+  }
+});

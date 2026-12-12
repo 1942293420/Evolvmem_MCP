@@ -2,6 +2,109 @@
 
 安装和入门请先读 [README](../README.md)。本页保留存储、生命周期、续接与参数的详细说明。
 
+## PostgreSQL 统一服务的任务断点和经验复用
+
+这一节描述统一服务版本。旧版 SQLite 兼容模式另见下文。部署状态、用户权限和迁移进度应从目标环境核对。仅凭磁盘上的代码或控制台示意图，不能认定功能已启用。
+
+### 从一台设备接到另一台设备
+
+| 模块 | 保存的事实 | 读取和更新规则 |
+|---|---|---|
+| 原文归档 | 对话快照、原生会话标识、摘要校验值 | 版本前进才更新自动快照。重复上传不产生第二次观察 |
+| 任务续接 | 任务编号、项目、正式摘要、下一步、检查点版本 | 按账号及授权库查找，排除回收站项目。保存时比较原版本，版本冲突时重新读取 |
+| 个人经验 | 适用范围、做法、有效期、状态、证据 | 查询只在获准范围内运行。主动推荐另查当前步骤、冷却和本次会话上限 |
+| 交付与效果 | 候选、回执、自报、可核验结果 | 检索、写出、采用和成功分开计数，缺证据保留未知 |
+| 流程草稿 | 实时计算的有序步骤和来源版本 | 只持久化共享指针。读取时重新核验来源、读者和有向授权版本 |
+
+```mermaid
+flowchart TD
+  Ask[继续任务] --> Auth[核对身份和项目范围]
+  Auth --> ID{指定任务编号}
+  ID -->|有| Exact[只读这个任务]
+  ID -->|无| Session[优先匹配同一原生会话 再查项目和工作区]
+  Session --> Unique{能唯一确定任务}
+  Unique -->|不能| Choose[列出候选 请用户选择 不改变焦点]
+  Unique -->|能| Read[读取正式断点]
+  Exact --> Read
+  Read --> Source{当前指针是自动快照}
+  Source -->|是| Find[同一项目和任务内找仍有效的正式摘要]
+  Find --> Check[标明来源 核对工作树和验证记录]
+  Source -->|否| Check
+  Check --> CAS{保存时版本相同}
+  CAS -->|否| Reread[重新读取并处理差异]
+  CAS -->|是| Next[保留未修改字段 写入新版本]
+```
+
+服务端在 `history_pg/continuity_selection.py` 选择来源。只有自动快照且找不到有效正式摘要时，会标记快照来源。明确的任务编号不会转向另一个任务。只读查找不抢占其他设备的焦点，也不批量改写历史指针。任务进度和聊天原文需要分别核对。
+
+### 从提示到可核验的结果
+
+```mermaid
+flowchart LR
+  Q[用户提问或工具失败] --> Filter[权限 项目 有效期 当前动作]
+  Filter --> Candidate[候选线索]
+  Candidate --> Ack{完整输出并收到回执}
+  Ack -->|否| Unknown[未确认交付]
+  Ack -->|是| Evidence{存在可定位的使用及结果证据}
+  Evidence -->|不足| Report[自报或待核验 不改变成败分]
+  Evidence -->|充分| Vote[每个会话最多一票]
+  Vote --> Score[更新置信度和稳定度]
+  Score --> Active{仍适合推荐}
+  Active -->|是| Next[下次相关任务可推荐]
+  Active -->|否| Pause[暂停主动推荐 保留人工检索与唤醒]
+```
+
+- `decision_context.py` 仅参与自动提示。先执行账号、项目、分类和平台约束，再用同一权限条件补充动作同义词。明确要求只读或暂不发送时，排除要求执行相应动作的步骤。文字匹配无法证明授权，所有实际写入和外发都仍要遵守原有权限。
+- Go 客户端在 Hook 输出完整写出后，仅确认实际写出的条目。断管和短写不能提前确认。主动 MCP 查找与展开沿用响应写出后的服务端回执。回执只能证明输出环节完成。
+- `native_commands.py` 只解析有明确边界的命令和结果，不执行原文。Antigravity 兼容带时间的标准回执和首行带退出码的旧短回执。短回执要求前后两条原生记录都标为 MODEL、DONE，输出不能为空，也不能嵌套另一份回执。多个并行调用、非相邻的 Antigravity 结果、未结束的命令和引用的输出均不能直接改变成败评分。报错与解决方法有冲突时保留人工核对入口。
+- `confidence.py` 以可定位的用户反馈、命令结果或本人校准为计分依据。助手自报和语义复核单列。效果面板分开新会话与回填，列出观察数、可判定数、分子和分母。分母为零时显示样本不足。
+- `personal_habits.py` 仅从原生用户发言抽取长期要求。一次纠正保留观察，至少两个独立会话同范围、同方向才形成候选。前后事件只保留定位信息。重复上传、助手转述和单次临时要求不能当作重复习惯。
+
+### 口语召回、习惯与返工观察
+
+```mermaid
+flowchart LR
+    Q[用户原话] --> I[识别业务对象、动作和限制]
+    I --> R[在可读项目中合并原词、语义和同义表达]
+    R --> M{对象与动作有依据}
+    M -->|仅凭较弱相似度且没有共同线索| X
+    M -->|是| F{适用且符合本次要求}
+    F -->|是| L[优先保留不同业务步骤的短提示]
+    F -->|否| X[跳过不相干的提示]
+    L --> D[按回执和原生证据分别统计投递、动作和用户确认]
+    Q --> O{本人长期纠正且归属明确}
+    O -->|是| C[按项目、规则和独立会话去重]
+    C -->|两份以上有效依据| P[个人待确认候选]
+    P -->|本人确认| H[生效习惯]
+    H --> A{本人、项目和已确认正文一致}
+    A -->|完整条件放得下| L
+    A -->|条件不完整| X
+    C -->|撤回后依据不足| W[停止接受过期候选]
+```
+
+- 自动提示经过 `decision_context.py` 的动作识别与限制检查。按用户实际说出的对象和动作检索适用规则，同一询问可覆盖多步。优先选能直接回答不同步骤的经验，避免一份说明里顺带提到另一项要求就算作已经答完。区分内部工作簿和对外附件。只靠相对领先补入的低分向量结果，需要共同的有效词或匹配到业务动作。“仅核对、只起草、别发群”等明确限制优先。主动搜索仍能查全有权访问的结果。提示不授予写入、共享或外发权限。
+- 客户端用固定上传快照确定本轮内容和末块。文件继续追加时，下一轮传新版本。短提示保留经验标识，长内容可按编号展开。服务器命中、客户端实际提示和结果采用分别验证。
+- `pipeline/habit_scope.py` 仅为个人习惯扫描核对未标项目的实时归档。设备、会话、最新已完成上传、内容摘要、原生记录和唯一有效项目必须一致。被排除、删除、冲突、旧快照和不明确来源跳过。读取时复核归属，不回写项目、不改变普通提炼范围。
+- `028_habit_withdrawals.sql` 保存撤回定位。从仍然有效的独立会话重新计算候选，待确认项证据不足时不能再接受。已确认或已驳回的决定继续保留。项目内的习惯短提示要匹配本人的审核记录和仍然有效的原文。优先使用本人维护的完整规则，保留条件和例外。没有空间完整显示时不产生这条投递。助手的说法、一次性要求、相反条件和重复上传不能增加独立支持数。
+- 进化工坊的返工观察只统计实时轨道，按同一项目、同一纠正规则或错误签名和会话去重。先查全部可见数据的首见时间，再将最近 30 天按中点分成前后各 15 天，窗口左闭右开。首次观察早于本次会话即计为重复。历史回填单列，缺样本不填零。分母是有记录的会话与规则或错误签名组合数，不能据此推断全部任务的返工率或节省工时。
+- 个人习惯只自动提示给本人。启动、提示词、上下文触发和置顶入口都检查项目与仓库，未绑定时只自动采用全局习惯。用户在当前提问中点明项目、平台或匹配明确的业务动作时，可查阅本人的手工业务习惯。跨项目参考必须同时显示“仅供核对”、限用项目、条件和完整做法，空间不足就跳过。跨平台费用分工只有在未绑定项目、本人手工维护的标题与规则开头都列出同一对平台、问题和经验都命中分工动作时，才会把另一平台的规则作为参考。仅凭向量相似、正文偶然提及或明确例外均排除。只查签收进度时跳过费用提示。共享阅读权限不改变个人默认行为。识别“做完任务以后”的顺序与“每次取值都要”的长期要求，保留目的地和例外。只让起草消息时，在短提示中注明不发送。
+- 多个指令共用一条 Antigravity 返回记录时，不把结果归给最后一个指令。解析规则修订后，使用原始归档的同一内容摘要在本地重新核对旧的动作匹配结果，逐条检查回执版本，保留本人和助手的反馈。原文有变化、已排除或无法一一对应时，不能据此新增成功记录。
+- 动作特征和返回码只能说明对应操作有执行记录。实际解决问题需要原话或其他独立验收。比较上线效果时单独核对投递时间、原生归档版本、动作与结果的一一对应关系，保留无法判断的记录。
+
+### 从重复成功到本人确认共享
+
+进化工坊的“流程草稿”按请求编译。最近 90 天同一项目中，至少两次独立会话以相同顺序验证 2 至 8 条仍生效的操作经验，才展示步骤与 `SKILL.md` 草稿。顺序取自归档中的证据行，不能由检索排序代替。只有自报、相同负载重复上传、步骤顺序有冲突、失败记录或来源编辑后缺少新验证时，均不能用来拼出该流程。证据量超过安全扫描上限时停止生成，防止截断后漏掉反例。
+
+作者应先核对草稿和敏感信息，再按成员明确确认共享。系统不自动安装、执行、发消息或授权。接收人必须同时拥有有效的经验阅读权和对应版本的共享记录。共享接口仅返回项目名、草稿标识、步骤、文件正文，原文、来源指针和其他接收人均不返回。撤回后刷新或再次下载会重查，已保存的副本无法收回。
+
+### 验证和升级注意事项
+
+通过经验库原有迁移器顺序应用 `026_habit_observation_links.sql` 和 `027_workflow_shares.sql`。前者保存纠正前后的事件索引，后者保存共享指针和版本，两者均不复制原始对话。升级前核验备份、迁移顺序与运行角色，先在隔离库验证。更新服务端和前端后，仍需单独验证签名客户端的实际输出回执。回退时恢复匹配的应用与客户端版本，保留新增表和核对记录。历史重放、正式迁移和发布各自需要对应的执行范围。
+
+网页工作原理入口为 `/#principles`。新版和兼容版共用 `web_static/principles.js`。浏览器测试使用隔离账号、临时库和本地回环地址。原文样本、测试库、模型、密钥和截图不进入源码导出。
+
+## SQLite 兼容模式
+
 Context Core is the canonical EvolvMem store once the run mode leaves `legacy`: every memory is one typed `ContextItem` and SQLite remains the content source of truth. In `compat`/`shadow`/`primary` modes the legacy `memories` table becomes a transactional legacy projection — one outer `BEGIN IMMEDIATE` writes the `ContextItem`, its three layers, the legacy projection row, and their ID mapping — so adapters that have not switched keep reading their old shapes while every canonical write lands in Context Core. Both vector indexes stay derived, independently dirty-able caches updated only after the SQLite commit; the Context Core cache is `context_vectors.usearch`, separate from the legacy `vectors.usearch` throughout the transition.
 
 Context Core's L0/L1/L2 names describe three bounded representations of one `ContextItem`, not the legacy stack's active/history/vector labels: L0 is the compact retrieval representation served by search, L1 is the bounded detailed representation rendered into session-start injection, and L2 retains the complete source/evidence representation, disclosed only by exact context ID. Default FTS/trigram indexes contain only L0 and L1; an explicit vector rebuild uses active, unexpired L0 only.

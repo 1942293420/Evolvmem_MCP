@@ -106,6 +106,9 @@ def test_host_hook_caps_timeout_and_preserves_true_session(monkeypatch):
     from evolvmem.experience_v2 import mcp_tools
     host = UnifiedMcpHost.__new__(UnifiedMcpHost)
     host.request_timeout_seconds, host.allow_sleep_probe = 5, False
+    host.control_store = object()
+    host._session_clients = {}
+    host._lock = threading.Lock()
     seen = {}
     host._resolve_user_id = lambda identity, **kw: "alice"
     host._exp_settings = lambda: object()
@@ -115,7 +118,7 @@ def test_host_hook_caps_timeout_and_preserves_true_session(monkeypatch):
         return {"results":[], "diagnostics":{}}
     monkeypatch.setattr(mcp_tools, "call_pg_experience_recall", recalled)
     started=time.monotonic(); output=[]
-    host.serve_rpc(SimpleNamespace(principal_id="p"), dict(jsonrpc="2.0",id=1,method="tools/call",
+    host.serve_rpc(SimpleNamespace(principal_id="p", device_id="test-device"), dict(jsonrpc="2.0",id=1,method="tools/call",
         params=dict(name="experience_recall",arguments=dict(query="q",mode="hook",timeout_ms=1800,
                                                           session_id="real",workstream_id="wrong"))),
         publish=output.append)
@@ -166,6 +169,9 @@ def test_host_honors_small_timeout_without_enlarging_budget(monkeypatch):
     from evolvmem.experience_v2 import mcp_tools
     host=UnifiedMcpHost.__new__(UnifiedMcpHost)
     host.request_timeout_seconds,host.allow_sleep_probe=5,False
+    host.control_store = object()
+    host._session_clients = {}
+    host._lock = threading.Lock()
     seen={}
     host._resolve_user_id=lambda identity,**kw: "alice"
     host._experience_owners=lambda uid,deadline: (["alice"],"")
@@ -174,7 +180,7 @@ def test_host_honors_small_timeout_without_enlarging_budget(monkeypatch):
         seen.update(kwargs); return {"results":[]}
     monkeypatch.setattr(mcp_tools,"call_pg_experience_recall",recalled)
     started=time.monotonic()
-    host.serve_rpc(SimpleNamespace(principal_id="p"),
+    host.serve_rpc(SimpleNamespace(principal_id="p", device_id="test-device"),
         dict(id=1,method="tools/call",params=dict(name="experience_recall",
              arguments=dict(query="q",mode="hook",session_id="session",timeout_ms=120))),publish=lambda x:None)
     assert 0<seen["deadline"]-started<.13
@@ -348,6 +354,9 @@ def test_http_auth_and_tool_share_original_budget(monkeypatch):
     principal=str(uuid.uuid4());seen={}
     host=UnifiedMcpHost.__new__(UnifiedMcpHost)
     host.owner_id="alice";host.request_timeout_seconds=5;host.allow_sleep_probe=False
+    host.control_store = object()
+    host._session_clients = {}
+    host._lock = threading.Lock()
     host.tokens={hashlib.sha256(b"synthetic").hexdigest():{"user_id":"alice","device_id":"d"}}
     host._lock=threading.Lock();host._principal_to_user={}
     def rows(sql,params,deadline):

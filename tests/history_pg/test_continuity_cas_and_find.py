@@ -46,7 +46,7 @@ def pg_continuity():
     if not admin_dsn:
         pytest.skip("Stage 5 PG test container password unavailable")
     tmp_db = f"test_cont_{uuid.uuid4().hex[:10]}"
-    sql_dir = Path("/home/jiangli/.worktrees/evolvmem-evolution/evolvmem/history_pg/sql")
+    sql_dir = Path(__file__).resolve().parents[2] / "evolvmem/history_pg/sql"
     with psycopg.connect(admin_dsn, autocommit=True) as admin:
         admin.execute(f'CREATE DATABASE "{tmp_db}"')
     try:

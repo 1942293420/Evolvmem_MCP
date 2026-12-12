@@ -1,12 +1,16 @@
 """HTTP route dispatcher for /v2 static assets and /api/console-v2/* endpoints."""
 from __future__ import annotations
 
+from functools import lru_cache
+import gzip
 from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from evolvmem.web_v2.api_handbook import handbook_request
+from evolvmem.web_v2.api_workflows import workflows_request
+from evolvmem.web_v2.api_stars import get_stars
 from evolvmem.web_v2.api_history_images import handle_history_image
 from evolvmem.web_v2.api_history_raw import serve_history_raw
 from evolvmem.web_v2.api_client_fleet import (
@@ -68,14 +72,35 @@ _MIME_TYPES = {
     '.ico': 'image/x-icon',
     '.png': 'image/png',
     '.webp': 'image/webp',
+    '.woff2': 'font/woff2',
 }
 
 
-def _send_bytes(handler: Any, status: int, content_type: str, data: bytes, *, filename: str = '') -> None:
+@lru_cache(maxsize=64)
+def _gzip_static(raw: bytes) -> bytes:
+    """Only immutable, account-independent JS and CSS reach this cache."""
+    return gzip.compress(raw, compresslevel=4, mtime=0)
+
+
+def _accepts_gzip(header: str) -> bool:
+    match = re.search(
+        r'(?:^|,)\s*gzip\s*(?:;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?\s*(?=,|$)',
+        header, re.IGNORECASE,
+    )
+    return bool(match and (match[1] is None or float(match[1]) > 0))
+
+
+def _send_bytes(handler: Any, status: int, content_type: str, data: bytes, *,
+                filename: str = '', static_text: bool = False) -> None:
     handler.send_response(status)
     handler.send_header('Content-Type', content_type)
+    if static_text:
+        handler.send_header('Vary', 'Accept-Encoding')
+        if _accepts_gzip(handler.headers.get('Accept-Encoding', '')):
+            data = _gzip_static(data)
+            handler.send_header('Content-Encoding', 'gzip')
     handler.send_header('Content-Length', str(len(data)))
-    handler.send_header('Cache-Control', 'no-store')
+    handler.send_header('Cache-Control', 'private, max-age=604800' if content_type == 'font/woff2' else 'no-store')
     handler.send_header('X-Content-Type-Options', 'nosniff')
     if filename:
         handler.send_header('Content-Disposition', f'attachment; filename="{filename}"')
@@ -97,7 +122,8 @@ def _serve_v2_static(handler: Any, req_path: str) -> bool:
     raw = target.read_bytes()
     if rel == 'index.html' and b'<base ' not in raw:
         raw = raw.replace(b'<head>', b'<head><base href="/v2/">', 1)
-    _send_bytes(handler, 200, _MIME_TYPES[target.suffix], raw)
+    _send_bytes(handler, 200, _MIME_TYPES[target.suffix], raw,
+                static_text=target.suffix in {'.js', '.css'} and len(raw) > 1024)
     return True
 
 
@@ -113,6 +139,8 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
             res = {**res, 'policy': {**(res.get('policy') or {}), **policy.as_dict()}}
         return st, res if isinstance(res, dict) else {'ok': False, 'error': 'unexpected_response'}
 
+    if method == 'GET' and rel == '/overview/stars':
+        return 200, get_stars(console, session, params)
     if method == 'GET' and rel == '/overview':
         return 200, get_overview(console, policy, session, params)
     if method == 'GET' and rel == '/recall-analytics':
@@ -174,6 +202,10 @@ def _dispatch_api(console: Any, policy: Any, method: str, rel: str, params: dict
         return 200, post_gate_control(console, session, params)
     if rel == '/pitfall-binding' and method in ('GET', 'POST'):
         return 200, binding_request(console, session, params, update=method == 'POST')
+    if method == 'GET' and rel == '/workflows':
+        return 200, workflows_request(console, session, params)
+    if method == 'POST' and rel == '/workflows/share':
+        return 200, workflows_request(console, session, params, change=True)
     if method == 'GET' and rel == '/handbook/preview':
         return 200, handbook_request(console, session, params)
     if method == 'POST' and rel == '/handbook/publish':

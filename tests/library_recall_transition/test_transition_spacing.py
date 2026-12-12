@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import test_transition as base
+from . import test_transition as base
 from evolvmem.library_host import LibraryHost
 from evolvmem.library_foundation import AuthorityRouter, AuthorizationSnapshot, FoundationError
 from evolvmem.library_catalog.adapter import RecallPinRefusal

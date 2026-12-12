@@ -30,7 +30,7 @@ class RuntimePoolTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        self.settings = SimpleNamespace(owner_data_dir=root / 'owner', data_dir=root / 'lan')
+        self.settings = SimpleNamespace(users=('jiangli', 'kane'), owner_user='jiangli', owner_data_dir=root / 'owner', data_dir=root / 'lan')
         for relative, value in [('owner/memory.db', 7), ('lan/users/kane/memory.db', 12), ('lan/public/memory.db', 19)]:
             path = root / relative
             path.parent.mkdir(parents=True)

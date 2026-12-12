@@ -175,7 +175,10 @@ class UnitProvider:
         if '任务资料整理员' in prompt:
             records=json.loads(prompt.split('本批原文：',1)[1])
             def entry(r):return {'text':r['content'][:100],'evidence':[{'message':r['id'],'quote':r['content'][:100]}]}
-            return json.dumps({'requirement':entry(records[0]),'analysis':None,
+            # A batch can start with an assistant update. Only an actual
+            # user request is admissible as the requirement in this narrative.
+            request = next((r for r in records if r['role'] in ('user','unknown')), None)
+            return json.dumps({'requirement':entry(request) if request else None,'analysis':None,
                 'steps':[entry(r) for r in records[1:-1]],'result':entry(records[-1]),
                 'outstanding':[],'state':'unknown'},ensure_ascii=False)
         if '你是业务资料归类核对员' in prompt:

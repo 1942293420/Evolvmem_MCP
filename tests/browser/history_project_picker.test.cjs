@@ -6,7 +6,7 @@ const assets = process.env.CONSOLE_V2_ROOT || (fs.existsSync(repoAssets) ? repoA
 function client(fetch) {
   const context = vm.createContext({ console, setTimeout, clearTimeout, fetch, location: { protocol: 'http:', hash: '' } });
   const html = fs.readFileSync(path.join(assets, 'index.html'), 'utf8');
-  for (const [, file] of html.matchAll(/<script src="([^"]+)"/g)) {
+  for (const [, file] of html.matchAll(/<script src="([^"?]+)(?:\?[^"]*)?"/g)) {
     if (file.endsWith('sso-session.js')) continue;
     vm.runInContext(fs.readFileSync(path.join(assets, file), 'utf8'), context, { filename: file });
   }
@@ -64,11 +64,13 @@ test('history renders a dedicated project finder and retains separate conversati
 
 test('folder picker searches full workspace paths and distinguishes identical leaf names', () => {
   const E = client();
+  E.state.histGrouping = 'workspace';
   const folders = [
     { key: 'workspace-a', title: '日发货', workspacePath: 'C:\\业务\\TK\\日发货', blocks: 2 },
     { key: 'workspace-b', title: '日发货', workspacePath: 'D:\\业务\\TEMU\\日发货', blocks: 3 },
   ];
   assert.equal(E.filterHistoryProjects(folders, 'temu 日发货')[0]?.key, 'workspace-b');
+  E.state.histGrouping = 'workspace';
   E.state.historyProjects = folders; E.state.histProjectOpen = true;
   const html = E.renderHistoryProjectPicker();
   for (const folder of folders) assert.ok(html.includes(folder.workspacePath));
@@ -91,7 +93,7 @@ test('workspace history requests use opaque keys, retain paths, and leave turns 
     return { status: 200, json: async () => data };
   });
   E.state.apiMode = 'live'; E.state.ownerId = E.state.libraryCtx = 'owner'; E.canWrite = () => true;
-  E.state.histScope = 'projects'; E.state.histQuery = '';
+  E.state.histGrouping = 'workspace'; E.state.histScope = 'projects'; E.state.histQuery = '';
   await E.api.loadHistory();
   assert.equal(E.state.historyProjects[0].workspacePath, 'C:\\业务\\TK\\日发货');
   assert.equal(E.state.historyProjects[0].kind, 'workspace');
@@ -119,6 +121,7 @@ test('folder management keeps legacy project restores separate from workspace ac
   const bodies = [];
   const E = client(async (_url, opts) => { bodies.push(JSON.parse(opts.body)); return { status: 200, json: async () => ({ ok: true }) }; });
   E.state.apiMode = 'live';
+  E.state.histGrouping = 'workspace';
   E.state.historyProjects = [{ key: 'folder', title: '目录', kind: 'workspace', workspacePath: 'C:\\目录' }, { key: 'old', title: '旧项目', kind: 'project', deleted: true }];
   E.api.loadHistory = async () => {};
   await E.api.manageHistoryProject('delete', 'folder', '目录');
@@ -129,6 +132,7 @@ test('folder management keeps legacy project restores separate from workspace ac
 
 test('live history explains Codex folders and renders the selected transcript workspace path', () => {
   const E = client(); E.state.apiMode = 'live'; E.state.histScope = 'projects'; E.state.histQuery = '';
+  E.state.histGrouping = 'workspace';
   E.state.historyProjects = [{ key: 'folder', title: '日发货', workspacePath: 'C:\\业务\\TK\\日发货', blocks: 1, kind: 'workspace' }];
   E.state.historyBlocks = [{ id: 'block', project: 'folder', workspacePath: 'C:\\业务\\TK\\日发货', title: '对话', transcript: [], turns: 0 }];
   E.state.selectedBlockId = 'block'; E.state.selectedProjectKey = 'folder';
@@ -136,5 +140,5 @@ test('live history explains Codex folders and renders the selected transcript wo
   assert.match(html, /Codex 实际工作文件夹/);
   assert.match(html, /无可靠工作文件夹.*未归属/);
   assert.ok(html.includes('C:\\业务\\TK\\日发货'));
-  let detail; E.openModal=(_title,body)=>{detail=body;}; E.applyAction('history-source-info',{id:'block'}); assert.match(detail,/工作文件夹/); assert.ok(detail.includes('C:\\业务\\TK\\日发货'));
+  let detail; E.openModal=(_title,body)=>{detail=body;}; E.applyAction('history-source-info',{id:'block'}); assert.match(detail,/原始工作目录/); assert.ok(detail.includes('C:\\业务\\TK\\日发货'));
 });

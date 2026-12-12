@@ -2931,7 +2931,12 @@ function Get-LocalSyncChain($Config) {
         }
         elseif ($captured -gt 0) {
             $capture.state = 'success'; $capture.reason = 'local_capture_receipt'
-            $capture.evidence_at = [string](Get-Value $worker 'last_finished_utc' '')
+            # PowerShell 7 can decode ISO JSON strings as DateTime. Keep
+            # the UTC evidence time independent of the machine's culture.
+            $finished = Get-Value $worker 'last_finished_utc' ''
+            $capture.evidence_at = if ($finished -is [DateTime]) {
+                $finished.ToUniversalTime().ToString('o')
+            } else { [string]$finished }
             $capture.backlog = 0
         }
         else {

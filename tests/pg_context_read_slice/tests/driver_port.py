@@ -50,7 +50,7 @@ CREATE TABLE context_project_resolutions(library_id,project_id,item_id,resolutio
 CREATE TABLE vector_outbox(library_id,project_id,index_kind,entity_id,action,entity_revision,content_hash,
  model_contract,created_at,UNIQUE(library_id,index_kind,entity_id,entity_revision,action,model_contract));
 CREATE TABLE lan_write_requests(library_id,project_id,principal_id,tool,request_id,payload_hash,created_at,
- result_json,completed_at,UNIQUE(library_id,principal_id,tool,request_id));
+ result_json,completed_at,UNIQUE(library_id,project_id,principal_id,tool,request_id));
 '''
 
 
@@ -73,15 +73,19 @@ class Port:
         self.peak = 0
         self.lock = threading.RLock()
         for i, lib in enumerate((L, L2)):
+            from evolvmem.library_project_acl import project_uuid
             self.rows[lib] = dict(credential_id=C,principal_id=P,device_id=D,
                 credential_digest=DIGEST,credential_epoch=3,principal_epoch=2,device_epoch=4,
                 credential_active=True,principal_active=True,device_active=True,expires_at=None,
-                library_id=lib,kind='device',backend='postgres',connection_ref='synthetic.'+str(i),
+                library_id=lib,kind='project',backend='postgres',connection_ref='synthetic.'+str(i),
                 policy_epoch=7,route_epoch=11,authority_state='pg_active',acl_state='ready',
-                write_backend='postgres',project_id=None,library_device_id=D,
+                write_backend='postgres',project_id=project_uuid('synthetic-project'),library_device_id=None,
                 owner_principal_id=P,library_active=True,permission='write')
             db = sqlite3.connect(':memory:',check_same_thread=False,isolation_level=None)
             db.executescript(DDL)
+            db.create_function('octet_length',1,lambda text:len(text.encode()) if text is not None else None)
+            db.execute('INSERT INTO context_project_registry VALUES(?,?,?,?,?)',
+                       (lib,'synthetic-project','active',1,self.rows[lib]['project_id']))
             self.databases['content_'+str(i)] = (lib,db)
 
     def close(self):
@@ -195,13 +199,26 @@ class Cursor:
             return self.values([(P,raw.lib,row['policy_epoch'],row['route_epoch'],
                 row['permission'],row['authority_state'],row['acl_state'])])
         if 'em_security.session_credential()' in sql: return self.values([(C,D,3)])
+        if 'em_security.resolve_project_scope(' in sql:
+            from evolvmem.library_project_acl import project_uuid
+            library, key, action = params
+            if library != raw.lib or key != 'synthetic-project' or action not in ('read', 'write', 'admin'):
+                return self.values([])
+            return self.values([(project_uuid(key), key, row['policy_epoch'], row['route_epoch'])])
+        from tests.native_read_port import native_rows
+        native = native_rows(self, sql, params, row)
+        if native is not None:
+            return native
         # The test-only effect port executes repository SQL against tiny SQLite
         # tables; casts/to_jsonb are adapted, never shipped in runtime code.
+        with_extra = ('SELECT to_jsonb(c),l.content' in sql or
+                      'SELECT to_jsonb(m),mm.context_item_id' in sql)
         projected=bool(re.search(r'SELECT to_jsonb\([mc]\)',sql))
         sql=re.sub(r'SELECT to_jsonb\(([mc])\)',r'SELECT \1.*',sql)
         sql=sql.replace('em_content.','').replace('%s','?').replace('::jsonb','').replace('::text','')
         sql=sql.replace("result_json->>'context_id'=?", "CAST(json_extract(result_json,'$.context_id') AS TEXT)=?")
-        if raw.read_only and not sql.lstrip().upper().startswith('SELECT'):
+        if raw.read_only and not (sql.lstrip().upper().startswith('SELECT') or
+                                  sql.startswith('WITH wanted(identity_key,project,scope) AS (VALUES ')):
             raise AssertionError('write in read-only port transaction')
         cursor=raw.db.execute(sql,params)
         if cursor.description is None:
@@ -211,11 +228,11 @@ class Cursor:
         if projected:
             result=[]
             for values in rows:
-                value=dict(zip(names,values))
+                value=dict(zip(names[:-1],values[:-1])) if with_extra else dict(zip(names,values))
                 if 'context_items' in sql:
                     value['tags']=json.loads(value['tags']);value['projects']=json.loads(value['projects'])
                     value['personal_general']=bool(value['personal_general'])
-                result.append((value,))
+                result.append((value, values[-1]) if with_extra else (value,))
             return self.values(result)
         if 'result_json' in names:
             index=names.index('result_json')

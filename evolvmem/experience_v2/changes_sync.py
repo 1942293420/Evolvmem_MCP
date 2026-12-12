@@ -9,6 +9,8 @@ from typing import Any
 
 import psycopg
 
+from .catalog_summary import _fetch_l0_pinned_rows, experience_catalog_summary
+from .decision_context import DecisionContext, decision_hint, reviewed_habit_hints, startup_habits
 from .outcome_rules import command_keys
 
 _CHANNEL_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
@@ -154,6 +156,7 @@ def changes_since(
 def _shrink_preview_to_budget(preview: dict[str, Any], max_chars: int) -> dict[str, Any] | None:
     """Trim only long text fields on the #1 hit when a caller passes a tight max_chars."""
     trimmed = dict(preview)
+    trimmed.pop("decision_hint", None)
     for sol_cap, exp_cap, prob_cap in ((600, 300, 240), (320, 160, 180), (160, 80, 120), (80, 40, 80)):
         trimmed['problem'] = str(preview.get('problem') or '')[:prob_cap]
         trimmed['solution'] = str(preview.get('solution') or '')[:sol_cap]
@@ -219,6 +222,11 @@ def _append_preview_and_impression(
     from evolvmem.experience_v2.hybrid_search import _budget
 
     cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
+    if used_chars + cost > max_chars and note.get("kind") == "habit" and "decision_hint" in preview:
+        return used_chars
+    if used_chars + cost > max_chars and "decision_hint" in preview:
+        preview.pop("decision_hint")
+        cost = len(json.dumps(preview, ensure_ascii=False, separators=(',', ':')))
     if used_chars + cost > max_chars:
         if not selected:
             fitted = _shrink_preview_to_budget(preview, max_chars)
@@ -240,102 +248,6 @@ def _append_preview_and_impression(
          preview['delivery_id'], owner_id, project, note['score'], list(note['match_types']), command_keys(preview['solution'])),
     )
     return used_chars
-
-
-def _fetch_l0_pinned_rows(
-    conn,
-    owner_ids: list[str],
-    project: str,
-    limit: int,
-) -> list[tuple[str, str, str, str]]:
-    if not owner_ids or limit <= 0:
-        return []
-    proj = str(project or '').strip()
-    cur = conn.execute(
-        """SELECT id, category, problem, reusable_experience
-             FROM experience_notes
-            WHERE owner_id = ANY(%s::text[])
-              AND status = 'active'
-              AND deleted_at IS NULL
-              AND pinned = TRUE
-              AND (valid_from IS NULL OR valid_from <= CURRENT_TIMESTAMP)
-              AND (valid_until IS NULL OR valid_until > CURRENT_TIMESTAMP)
-              AND (coalesce(scope->>'project', scope->>'repo', '') = ''
-                   OR (%s <> '' AND lower(btrim(coalesce(scope->>'project', scope->>'repo', ''))) = lower(btrim(%s))))
-            ORDER BY CASE WHEN %s <> '' AND lower(btrim(coalesce(scope->>'project', scope->>'repo', ''))) = lower(btrim(%s))
-                          THEN 0 ELSE 1 END,
-                     importance DESC, updated_at DESC, id ASC
-            LIMIT %s""",
-        (owner_ids, proj, proj, proj, proj, int(limit)),
-    )
-    return list(cur.fetchall() or [])
-
-
-def experience_catalog_summary(
-    conn,
-    *,
-    owner_ids: list[str],
-    project: str = '',
-    pinned_enabled: bool = True,
-    pinned_limit: int = 5,
-    pinned_max_chars: int = 500,
-) -> dict[str, Any]:
-    """Return read-only active experience counts by category and optional L0 pinned ironclad rules."""
-    owners = list(dict.fromkeys(str(o).strip() for o in (owner_ids or []) if str(o).strip()))
-    if not owners:
-        return {'total': 0, 'by_category': {}, 'habit_count': 0, 'project_count': 0, 'pinned_rules': []}
-    proj = str(project or '').strip()
-    rows = conn.execute(
-        """SELECT category,
-                  count(*)::int AS cnt,
-                  count(*) FILTER (WHERE kind = 'habit')::int AS habit_cnt,
-                  count(*) FILTER (
-                      WHERE %s <> '' AND lower(btrim(COALESCE(scope->>'project', scope->>'repo', ''))) = lower(btrim(%s))
-                  )::int AS proj_cnt
-             FROM experience_notes
-            WHERE owner_id = ANY(%s::text[])
-              AND status = 'active'
-              AND deleted_at IS NULL
-              AND (valid_from IS NULL OR valid_from <= CURRENT_TIMESTAMP)
-              AND (valid_until IS NULL OR valid_until > CURRENT_TIMESTAMP)
-            GROUP BY category
-            ORDER BY cnt DESC, category ASC""",
-        (proj, proj, owners),
-    ).fetchall()
-    by_category: dict[str, int] = {}
-    total = habit_count = project_count = 0
-    for cat, cnt, hcnt, pcnt in rows:
-        c_int = int(cnt or 0)
-        if cat:
-            by_category[str(cat)] = c_int
-        total += c_int
-        habit_count += int(hcnt or 0)
-        project_count += int(pcnt or 0)
-    pinned_rules: list[dict[str, str]] = []
-    if pinned_enabled and pinned_limit > 0 and pinned_max_chars > 0:
-        used_chars = 0
-        for nid, cat, problem, reusable in _fetch_l0_pinned_rows(conn, owners, proj, int(pinned_limit)):
-            rule_text = ' '.join(str(reusable or problem or '').split())[:80]
-            if not rule_text:
-                continue
-            if used_chars + len(rule_text) > pinned_max_chars:
-                if not pinned_rules and pinned_max_chars > 0:
-                    rule_text = rule_text[:pinned_max_chars]
-                else:
-                    break
-            used_chars += len(rule_text)
-            pinned_rules.append({
-                'id': str(nid),
-                'category': str(cat or ''),
-                'rule': rule_text,
-            })
-    return {
-        'total': total,
-        'by_category': by_category,
-        'habit_count': habit_count,
-        'project_count': project_count,
-        'pinned_rules': pinned_rules,
-    }
 
 
 def get_pg_experiences_by_ids(
@@ -514,6 +426,25 @@ def recall_pg_experiences(
         raise TimeoutError('experience_recall_deadline_exceeded')
 
     exclude_ids: list[str] = []
+    if channel == 'context-trigger' and session_id:
+        # An emission may contain several items. Count confirmed batches rather
+        # than notes, excluding prompt-submit, MCP reads and pending deliveries.
+        cap = eff_tuning['context_max_per_session']
+        cooldown = eff_tuning['context_cooldown_seconds']
+        if cap or cooldown:
+            _budget(conn, until)
+            emissions, age = conn.execute(
+                """SELECT count(DISTINCT created_at),extract(epoch FROM clock_timestamp()-max(delivered_at))
+                FROM retrieval_impressions WHERE recipient_id=%s AND session_id=%s
+                  AND channel='context-trigger' AND delivery_state='delivered'
+                  AND delivery_evidence='hook_output_written' AND delivery_id IS NOT NULL""",
+                (owner_id, session_id),
+            ).fetchone()
+            reason = ('context_max_per_session' if cap and emissions >= cap else
+                      'context_cooldown' if cooldown and age is not None and age < cooldown else '')
+            if reason:
+                return dict(results=[], used_chars=0, source='pg_experience_v2',
+                            diagnostics=dict(channel=channel,suppressed=reason))
     if mode == 'hook' and session_id:
         _budget(conn, until)
         rows = conn.execute(
@@ -524,7 +455,7 @@ def recall_pg_experiences(
         exclude_ids = [str(r[0]) for r in rows if r and r[0]]
     if channel == 'context-trigger' and eff_tuning['l0_pinned_enabled'] and int(eff_tuning['l0_pinned_limit']) > 0:
         _budget(conn, until)
-        pinned_rows = _fetch_l0_pinned_rows(conn, owners, project, int(eff_tuning['l0_pinned_limit']))
+        pinned_rows = _fetch_l0_pinned_rows(conn, owners, project, int(eff_tuning['l0_pinned_limit']), owner_id)
         pinned_ids = [str(r[0]) for r in pinned_rows if r and r[0]]
         if pinned_ids:
             exclude_ids = list(dict.fromkeys([*exclude_ids, *pinned_ids]))
@@ -546,6 +477,9 @@ def recall_pg_experiences(
         vector, contract = None, None
     encoded = time.monotonic()
     extra_search_kw: dict[str, Any] = {}
+    if mode == 'hook' and channel in ('session-start', 'prompt-submit', 'context-trigger'):
+        extra_search_kw.update(decision_context=True, recipient_id=owner_id,
+                               allow_project_reference=channel == "prompt-submit")
     if channel == 'context-trigger' and cat_filter is None:
         extra_search_kw['categories'] = eff_tuning['context_categories']
     result = hybrid_search(
@@ -562,30 +496,7 @@ def recall_pg_experiences(
     seen_keys: set[tuple[str, str]] = set()
     if channel == 'session-start':
         _budget(conn, until)
-        proj_norm = project.strip()
-        excl_sql = ' AND n.id <> ALL(%s)' if exclude_ids else ''
-        excl_params = [exclude_ids] if exclude_ids else []
-        cur = conn.execute(
-            f"""SELECT n.id, n.owner_id, n.category, n.kind, n.origin, n.problem, n.solution,
-                       n.reusable_experience, n.scope, n.evidence, n.occurrence_count
-                  FROM experience_notes n
-                 WHERE n.owner_id = ANY(%s)
-                   AND n.deleted_at IS NULL
-                   AND n.status = 'active'
-                   AND n.kind = 'habit'
-                   AND (coalesce(n.scope->>'project', n.scope->>'repo', '') = ''
-                        OR (%s <> '' AND lower(coalesce(n.scope->>'project', n.scope->>'repo', '')) = lower(%s)))
-                   {excl_sql}
-                 ORDER BY CASE WHEN %s <> '' AND lower(coalesce(n.scope->>'project', n.scope->>'repo', '')) = lower(%s)
-                               THEN 0 ELSE 1 END,
-                          n.pinned DESC, n.importance DESC, n.updated_at DESC, n.id ASC
-                 LIMIT 4""",
-            (owners, proj_norm, proj_norm, *excl_params, proj_norm, proj_norm),
-        )
-        cols = [d.name for d in cur.description]
-        for r in cur.fetchall():
-            item = dict(zip(cols, r))
-            item.update(score=1.0, keyword_score=1.0, cosine=None, match_types=['keyword'], _habit_startup=True)
+        for item in startup_habits(conn, owners, owner_id, project, exclude_ids):
             key = (str(item['owner_id']), str(item['id']))
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -597,7 +508,16 @@ def recall_pg_experiences(
             merged_items.append(item)
 
     selected, used_chars = [], 0
+    confirmed_hints = {}
+    if mode == "hook" and channel in ("prompt-submit", "session-start"):
+        _budget(conn, until)
+        confirmed_hints = reviewed_habit_hints(conn, merged_items, owner_id, project, query)
+    startup_intent = None
+    if channel == 'session-start' and mode == 'hook':
+        startup_intent = DecisionContext.parse(query)
     for note in merged_items:
+        if startup_intent and note.get('_habit_startup') and not startup_intent.allows(note):
+            continue
         match_reason = (
             '个人常驻习惯' if note.get('_habit_startup')
             else 'PG关键词与语义匹配' if len(note['match_types']) == 2
@@ -606,6 +526,18 @@ def recall_pg_experiences(
         preview = _build_experience_preview(
             note, project=project, observed=observed, match_reason=match_reason,
         )
+        if note.get("owner_id") == owner_id and note["id"] in confirmed_hints:
+            if not confirmed_hints[note["id"]]:
+                continue
+            preview["decision_hint"] = confirmed_hints[note["id"]]
+        elif mode == "hook" and channel == "prompt-submit":
+            hint = note.get("_reference_hint") or decision_hint(note, owner_id, query)
+            if note.get("_reference_hint"):
+                # Clients predating decision_hint also need the scope before the rule.
+                preview["reusable_experience"] = hint
+                preview["adaptation_required"] = True
+            if hint:
+                preview["decision_hint"] = hint
         used_chars = _append_preview_and_impression(
             conn,
             selected=selected,

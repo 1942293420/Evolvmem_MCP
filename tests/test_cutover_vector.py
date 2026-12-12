@@ -807,7 +807,10 @@ def test_replace_failure_after_the_guard_keeps_the_old_bytes(test_config, monkey
     engine = DocumentEmbeddingEngine({"early l0": [1, 0, 0], "late l0": [0, 1, 0]})
     index_overwrite_attempts = []
 
+    real_replace = os.replace
     def failing_replace(src, dst):
+        if Path(dst) != test_config.context_vector_path:
+            return real_replace(src, dst)
         # The at-risk instant: os.replace is about to overwrite the live file.
         index_overwrite_attempts.append(Path(dst).read_bytes() == formal_bytes)
         raise OSError("injected replace failure")
@@ -1182,7 +1185,7 @@ def test_a_write_that_lands_at_the_transaction_boundary_is_not_published(
 
         original_replace = os.replace
         def recording_replace(src, dst):
-            if str(dst).endswith('.usearch'):
+            if Path(dst) == test_config.context_vector_path:
                 replace_attempts.append(str(dst))
                 raise AssertionError("the swap must not run against stale truth")
             return original_replace(src, dst)

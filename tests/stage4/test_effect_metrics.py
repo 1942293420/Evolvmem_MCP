@@ -62,6 +62,31 @@ def test_observed_repeats_are_cohorted_by_first_session_and_track(pg_s4_migrated
     assert sample(data,'tokens_per_entry','live') == (None,0,None)
 
 
+def test_rework_windows_count_live_sessions_once_and_preserve_observation_gaps(pg_s4_migrated):
+    conn = pg_s4_migrated[0]
+    now = datetime.now(timezone.utc)
+    for i,(owner,track,session,project,days) in enumerate((
+        ('alice','live','first','p',33),
+        ('alice','live','second','p',21), ('alice','live','second','p',3),
+        ('alice','live','third','p',1), ('alice','live','fourth','q',1),
+        ('alice','backfill','replay','p',2), ('bob','live','other','p',2),
+    )):
+        conn.execute("""INSERT INTO experience_pitfall_events(owner_id,project,session_id,
+            event_key,signature,source_track,observed_at) VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            (owner, project, session, sha256(str(i).encode()).hexdigest(),
+             'p1-code-'+sha256(b'shared').hexdigest(), track, now-timedelta(days=days)))
+    view = effect_metrics.dashboard(conn,'alice')
+    windows = view['rework_windows']
+    assert windows['days_per_period'] == 15
+    assert view['window']['start'] < windows['split_at'] < view['window']['end']
+    assert windows['repeat_pitfall']['previous'] == effect_metrics.measurement(1,1)
+    assert windows['repeat_pitfall']['recent'] == effect_metrics.measurement(1,2)
+    assert windows['repeat_correction']['previous']['status'] == 'insufficient'
+    assert windows['repeat_correction']['recent']['value'] is None
+    assert sample(view, 'repeat_pitfall', 'live') == (2,3,pytest.approx(200/3))
+    assert sample(view, 'repeat_pitfall', 'backfill') == (0,1,0)
+
+
 def test_verified_hook_use_and_model_results_exclude_unknowns_and_other_owners(pg_s4_migrated):
     conn = pg_s4_migrated[0]
     live = _seed_proposal(conn, owner_id='alice', state='accepted')
@@ -227,7 +252,9 @@ def test_owner_hold_guards_fixed_and_calibrated_gates_and_resumes_from_new_sampl
     assert gates.owner_control(conn,'other')['revision'] == 0
     assert gates.admission_mode(conn,owner,'backfill','业务经验','new') == 'review'
     old = _seed_active_note(conn,owner_id=owner,category=category,problem='DNS',embedding_3d=[0.98,0.2,0])
-    uid = _propose_candidate(conn,req_id='held-dup',problem='DNS',solution='测试方案',reusable='操作规则')
+    # Match the full rule (including type), not just its high-cosine DNS topic.
+    conn.execute("UPDATE experience_notes SET kind='env_fact' WHERE id=%s", (old,))
+    uid = _propose_candidate(conn,req_id='held-dup',problem='DNS',solution='固定 resolv.conf 与 daemon DNS 地址',reusable='容器域名解析异常优先检查 daemon DNS 配置')
     result = run_l1_dedupe(conn,uid,embedder=_DeterministicEmbedder(),ticket_issuer=TicketIssuer(SECRET,gate_id='L1'),
                            writer=ExperienceWriter(SECRET),gate_mode='auto')
     assert result['held_for_review']
@@ -248,7 +275,7 @@ def test_owner_hold_guards_fixed_and_calibrated_gates_and_resumes_from_new_sampl
     seed(conn,1,owner=owner,category=category)
     assert gates.evaluate_group(conn,owner,'live',category)['mode'] == 'partial'
     if not calibration_enabled:
-        uid = _propose_candidate(conn,req_id='fixed-review-duplicate',problem='DNS',solution='测试方案',reusable='操作规则')
+        uid = _propose_candidate(conn,req_id='fixed-review-duplicate',problem='DNS',solution='固定 resolv.conf 与 daemon DNS 地址',reusable='容器域名解析异常优先检查 daemon DNS 配置')
         duplicate = run_l1_dedupe(conn,uid,embedder=_DeterministicEmbedder(),ticket_issuer=TicketIssuer(SECRET,gate_id='L1'),
                                   writer=ExperienceWriter(SECRET),gate_mode={category:'review'})
         assert duplicate.get('held_for_review')
@@ -313,3 +340,44 @@ def test_first_owner_switch_serializes_with_an_inflight_fixed_admission(pg_s4_mi
             conn.commit()
         assert work.result(timeout=5)['force_review'] is True
     assert gates.admission_mode(conn,owner,'live','业务经验','next') == 'review'
+
+
+
+def test_coverage_keeps_unknowns_clients_and_manual_sources_visible(pg_s4_migrated):
+    db = pg_s4_migrated[0]
+    live = _seed_proposal(db, owner_id='alice', state='accepted')
+    for note, uid in [('a', live), ('b', None)]:
+        db.execute("""INSERT INTO experience_notes(id,owner_id,category,problem,solution,reusable_experience,proposal_uid)
+            VALUES (%s,'alice','业务经验','问题','做法','经验',%s)""", (note,uid))
+    evidence = dict(source=dict(archive_id=4, sha256='a'*64),
+                    evidence=[dict(kind='call',line=10), dict(kind='result',line=11)])
+    for nid, client, result in [
+        ('a','codex',dict(**evidence, adoption='used', outcome='success', reason='rule_signature_matched_succeeded')),
+        ('a','codex',dict(reason='agent_explicit_report',adoption='used',outcome='success')),
+        ('a','codex',dict(adoption='unknown')),
+        ('b','other',dict(**evidence, adoption='used', outcome='failure',reason='rule_signature_matched_failed',
+                          agent_report=dict(adoption='used',outcome='success',reason='agent_explicit_report'))),
+        ('b','other',dict(adoption='inapplicable')),
+    ]:
+        db.execute("""INSERT INTO retrieval_impressions(owner_id,item_uid,session_id,agent_client,channel,delivery_id,
+            recipient_id,delivery_state,delivered_at,delivery_evidence,usage_result)
+            VALUES ('alice',%s,'session',%s,'prompt-submit',%s,'alice','delivered',now(),'hook_output_written',%s)""",
+            (nid,client,uuid4(),Jsonb(result)))
+    data = effect_metrics.dashboard(db, 'alice')
+    assert sample(data, 'injection_use', 'live') == (1,1,100)
+    stats = data['delivery_evidence']
+    assert stats['total']['delivered'] == 5 and stats['total']['assessable'] == 2
+    assert stats['total']['coverage_pct'] == 40 and stats['total']['unknown'] == 3
+    assert stats['total']['succeeded'] == stats['total']['failed'] == 1
+    assert stats['total']['agent_reports'] == 2
+    assert stats['total']['inapplicable'] == 1
+    assert stats['total']['signature_only'] == 2
+    assert stats['total']['owner_verdicts'] == stats['total']['user_confirmed'] == 0
+    assert stats['total']['report_disagreements'] == 1
+    assert stats['tracks']['untracked']['delivered'] == 2
+    assert stats['tracks']['backfill']['coverage_pct'] is None
+    assert stats['clients']['codex']['coverage_pct'] == pytest.approx(100/3)
+    assert stats['clients']['other']['failed'] == 1
+    assert data['observation_health']['pitfall']['recent_sessions'] == 0
+    assert data['observation_health']['correction']['last_seen'] is None
+    assert effect_metrics.dashboard(db,'bob')['delivery_evidence']['total']['delivered'] == 0

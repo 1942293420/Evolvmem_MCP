@@ -38,12 +38,20 @@ class Boundaries(unittest.TestCase):
     def test_final_model_query_prefix_drift_rejects(self):
         self.f.seed('model','Model registration is current.')
         self.f.after_initial = lambda:setattr(self.f,'registered_model',replace(self.f.contract,query_prefix='different'))
-        with self.assertRaisesRegex(VectorError,'registered_vector_model_required'):self.f.search()
+        with self.assertRaisesRegex(VectorError,'registered_project_vector_model_required'):self.f.search()
+
+    def test_borrowed_engine_must_supply_the_live_revision(self):
+        self.f.seed('revision','A config alone cannot attest model bytes.')
+        del self.f.engine.model_revision
+        with self.assertRaisesRegex(VectorError,'embedding_model_revision_unavailable'):
+            self.f.search()
+        self.assertFalse(any('ORDER BY embedding <=>' in sql for _,sql,_ in self.f.port.calls))
 
     def test_actual_engine_config_change_during_encode_rejects_before_ann(self):
         self.f.seed('engine','Loaded engine must attest itself.')
         other = deepcopy(self.f.config); other.embedding_model_filename = 'another-model.gguf'
-        def encode(text):
+        def encode(text, *, deadline):
+            self.assertIsNotNone(deadline)
             self.f.engine.config=other
             return self.f.query_vector.values
         self.f.engine.encode_query=encode
@@ -51,14 +59,47 @@ class Boundaries(unittest.TestCase):
         self.assertFalse(any('ORDER BY embedding <=>' in sql for _,sql,_ in self.f.port.calls))
 
     def test_source_domain_relation_even_empty_remains_unsupported(self):
-        self.f.seed('domain','Unsupported history cannot silently become independent.')
+        ident = self.f.seed('domain','Unsupported history cannot silently become independent.')
         self.f.port.databases['content_0'][1].execute('CREATE TABLE unit_derivations(id)')
-        with self.assertRaisesRegex(FoundationError,'unsupported_recall_qualification_domain'):self.f.search()
+        # The legacy read slice still rejects an unsupported relation, even
+        # when the candidate was supplied by vector rather than lexical search.
+        self.f.mirror()
+        batch = self.f.candidates(self.f.request(), vector=({'id':ident,'distance':.1},))
+        with self.assertRaisesRegex(FoundationError,'unsupported_recall_qualification_domain'):
+            self.f.recall(batch)
 
     def test_receipt_invisible_or_absent_remains_unsupported(self):
-        self.f.seed('receipt','A vector is not current-source eligibility.')
+        ident = self.f.seed('receipt','A vector is not current-source eligibility.')
         self.f.port.databases['content_0'][1].execute('DELETE FROM lan_write_requests')
-        with self.assertRaisesRegex(FoundationError,'unsupported_recall_origin'):self.f.search()
+        self.f.mirror()
+        batch = self.f.candidates(self.f.request(), vector=({'id':ident,'distance':.1},))
+        with self.assertRaisesRegex(FoundationError,'unsupported_recall_origin'):
+            self.f.recall(batch)
+
+    def test_native_vector_requires_current_source_and_project(self):
+        ident = self.f.seed('current','Native vectors alone never prove source currency.')
+        db = self.f.port.databases['content_0'][1]
+        self.assertTrue(self.f.search())
+        db.execute("UPDATE context_project_registry SET status='withdrawn'")
+        self.assertEqual((),self.f.search())
+        db.execute("UPDATE context_project_registry SET status='active'")
+        db.execute('UPDATE context_items SET source_count=1 WHERE id=?',(ident,))
+        with self.assertRaisesRegex(FoundationError,'qualification_source_count_mismatch'):
+            self.f.search()
+
+    def test_filtered_neighbor_cannot_hide_a_current_hit_or_be_revived(self):
+        keep = self.f.seed('kept','This projection remains current.')
+        stale = self.f.seed('stale','This projection belongs to a withdrawn source.')
+        db = self.f.port.databases['content_0'][1]
+        db.execute('UPDATE context_items SET source_count=1 WHERE id=?',(stale,))
+        db.execute("INSERT INTO context_sources(library_id,project_id,item_id,source_kind,source_ref,extraction_version) "
+                   "SELECT library_id,project_id,id,'migration','stale','retired' FROM context_items WHERE id=?",(stale,))
+        self.assertEqual([keep],[r.id for r in self.f.search()])
+        published = []
+        self.f.after_initial=lambda:db.execute("UPDATE context_sources SET extraction_version='legacy-write.v1'")
+        with self.assertRaisesRegex(FoundationError,'recall_selected_changed'):
+            self.f.search(publish=published.append)
+        self.assertFalse(published)
 
     def test_selected_effective_until_crosses_without_commit_rejects(self):
         ident = self.f.seed('time','Temporal predicates are rerun.')
@@ -76,7 +117,7 @@ class Boundaries(unittest.TestCase):
     def test_final_nonempty_supported_source_mutation_rejects(self):
         ident=self.f.seed('source','Supported source bytes are independently checked.')
         db=self.f.port.databases['content_0'][1]
-        db.execute("INSERT INTO context_sources(library_id,item_id,source_kind,source_ref,extraction_version) VALUES(?,?,'migration','synthetic-source','legacy-write.v1')",(L,ident))
+        db.execute("INSERT INTO context_sources(library_id,project_id,item_id,source_kind,source_ref,extraction_version) VALUES(?,(SELECT project_id FROM context_items WHERE id=?),?,'migration','synthetic-source','legacy-write.v1')",(L,ident,ident))
         db.execute('UPDATE context_items SET source_count=1 WHERE id=?',(ident,))
         self.assertTrue(self.f.search())
         self.f.after_initial=lambda:db.execute("UPDATE context_sources SET source_ref='changed-source'")
@@ -88,7 +129,7 @@ class Boundaries(unittest.TestCase):
         with self.f.host.request_scope():
             identity=self.f.host.authenticate(TOKEN);state=self.f.host._state()
             route=state.router.plan(identity,'context_read',library_id=L)
-            port=VectorPort(state.manager,(route,),self.f.contract,embedding_provider=BorrowedEmbeddingProvider(self.f.engine))
+            port=VectorPort(state.manager,(route,),self.f.contract,project_key='synthetic-project',embedding_provider=BorrowedEmbeddingProvider(self.f.engine))
             guard_state=port.guard._state();deadline=guard_state.deadline
             read=PgVectorContextRecall(port,self.f.config,clock=lambda:self.f.now)
             first=read.search(L,self.f.request(),candidate_limit=20)

@@ -1,17 +1,9 @@
 """Small new candidate-only checks. They do not connect to PostgreSQL."""
 import hashlib
 import json
-from pathlib import Path
-import sys
-import types
 import unittest
 from uuid import UUID
 
-ROOT = Path(__file__).resolve().parents[2]
-# Load real foundation/catalog values without EvolvMem's heavy application init.
-package = types.ModuleType('evolvmem')
-package.__path__ = [str(ROOT/'evolvmem')]
-sys.modules['evolvmem'] = package
 from evolvmem.library_foundation import ConnectionBinding, FoundationError, RequestIdentity
 from evolvmem.library_catalog import AclIntent, AclOperation, ControlBinding, VerifiedProjection
 from evolvmem.library_project_acl import ProjectAclIntent, ProjectAclCoordinator, project_uuid

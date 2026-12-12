@@ -41,7 +41,7 @@ class PgRead(unittest.TestCase):
         self.p.rows['basis']=[{'stale':True}]
         with self.assertRaisesRegex(FoundationError,'basis_reconciliation_required'):self.q.eligible(1)
     def test_production_cannot_borrow_quarantine_port(self):
-        with self.assertRaisesRegex(FoundationError,'read_session_required'):PgEligibilityRead(self.p)
+        with self.assertRaisesRegex(FoundationError,'read_session_required'):PgEligibilityRead(self.p, None)
     def test_raw_text_malformed_behavior_and_explicit_unsupported(self):
         self.p.rows['eligibility'][0]['learning_payload']='not json'
         self.assertTrue(self.q.eligible(1))

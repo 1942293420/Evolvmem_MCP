@@ -177,3 +177,76 @@ def test_non_test_validation_command_requires_verified_recovery_for_success():
     r=evaluate([row(0,'task_started'),*check(4,0,'only'),row(7,'task_complete')],[exp])
     assert (r['adoption'],r['outcome'])==('used','unknown')
     assert not rules.command_keys('echo billing')
+
+
+def test_codex_structured_single_shell_response_keeps_command_pair_and_rejects_multiple_chunks():
+    call,out=command(4,0)
+    call["payload"]=dict(type="custom_tool_call",call_id="z",name="exec",
+                         input='text(await tools.exec_command('+json.dumps({"cmd":CMD})+'))')
+    payload=[dict(type="input_text",text="Script completed\nWall time 1.1 seconds\nOutput:\n"),
+             dict(type="input_text",text=json.dumps(dict(chunk_id="c1",exit_code=0,output="1 passed",wall_time_seconds=1.0)))]
+    out["payload"]=dict(type="custom_tool_call_output",call_id="z",output=payload)
+    assert evaluate([call,out,row(9,"task_complete")])["outcome"]=="success"
+    payload.append(payload[1])
+    assert evaluate([call,out,row(9,"task_complete")])["outcome"]=="unknown"
+
+
+def test_antigravity_only_credits_unambiguous_native_command_envelopes():
+    def run(kind):
+        stamp = '2026-11-18T08:00:05Z'
+        calls = [dict(name='run_command', args={'CommandLine': json.dumps(CMD)})]
+        output = f'Created At: {stamp}\nCompleted At: {stamp}\nCommand exited with code 0.\n\nCommand output:\n1 passed'
+        rows = [
+            dict(type='USER_INPUT', source='USER_EXPLICIT', created_at='2026-11-18T08:00:01Z', content='检查'),
+            dict(type='PLANNER_RESPONSE', step_index=9, created_at='2026-11-18T08:00:04Z', tool_calls=calls),
+            dict(type='GENERIC', step_index=10, created_at=stamp, source='MODEL', status='DONE', content=output),
+            dict(type='PLANNER_RESPONSE', step_index=11, created_at='2026-11-18T08:00:06Z', status='DONE'),
+        ]
+        if kind == 'parallel':
+            calls.insert(0, dict(name='run_command', args={'CommandLine':'another'}))
+        if kind == 'quoted':
+            rows[2]['content'] = 'log excerpt\n' + output
+        if kind == 'gap':
+            rows[2]['step_index'] = 20
+        if kind == 'nonadjacent':
+            rows.insert(2, {})
+        if kind == 'untrusted':
+            rows[2]['source'] = 'USER_EXPLICIT'
+        if kind == 'unfinished':
+            rows[2]['status'] = 'RUNNING'
+        if kind == 'different_folder':
+            calls[0]['args']['Cwd'] = '"/other"'
+            rows.insert(0, dict(type='antigravity_session',cwd='/demo'))
+        return rules.attribute(rows,rules.ANTIGRAVITY_FORMAT,[exposure()])[TOKEN]['outcome']
+
+    assert run('real') == 'success'
+    for kind in ('parallel', 'quoted', 'gap', 'nonadjacent', 'untrusted', 'unfinished', 'different_folder'):
+        assert run(kind) == 'unknown', kind
+
+
+def test_antigravity_compact_exit_requires_one_native_record_without_nested_statuses():
+    def run(content, **overrides):
+        planner = dict(type='PLANNER_RESPONSE', step_index=3, created_at='2026-11-18T08:00:04Z',
+                       source='MODEL', status='DONE',
+                       tool_calls=[dict(name='run_command', args={'CommandLine': json.dumps(CMD)})])
+        planner.update(overrides)
+        rows = [
+            dict(type='USER_INPUT', source='USER_EXPLICIT', created_at='2026-11-18T08:00:01Z', content='检查'),
+            planner,
+            dict(type='GENERIC', step_index=4, created_at='2026-11-18T08:00:05Z', source='MODEL',
+                 status='DONE', content=content),
+            dict(type='PLANNER_RESPONSE', step_index=5, created_at='2026-11-18T08:00:06Z', status='DONE'),
+        ]
+        return rules.attribute(rows, rules.ANTIGRAVITY_FORMAT, [exposure()])[TOKEN]['outcome']
+
+    compact = 'Command exited with code 0.\n3 passed in 0.12s'
+    assert run(compact) == 'success'
+    assert run('Command exited with code 1.\r\n1 failed in 0.12s') == 'failure'
+    for overrides in ({'source': 'USER_EXPLICIT'}, {'status': 'RUNNING'}, {'error': 'timeout'}):
+        assert run(compact, **overrides) == 'unknown'
+    for text in ('log\n' + compact, compact + '\nCommand exited with code 1.',
+                 compact + '\n  Process exited with code 1.', compact + '\rCommand exited with code -1.',
+                 'Command exited with code 0.\n', 'Command exited with code 0.\n\nCommand output:\n' + compact,
+                 'Command exited with code 0.\nCreated At: 2026-11-18T08:00:05Z\n' + compact,
+                 'Command exited with code 0.\nCommand output:\n3 passed'):
+        assert run(text) == 'unknown'

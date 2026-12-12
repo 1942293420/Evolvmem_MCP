@@ -6,7 +6,7 @@ from evolvmem.config import Config
 from evolvmem.library_host import LibraryHost
 from evolvmem.library_catalog import ControlBinding
 from evolvmem.library_foundation import ConnectionBinding, FoundationError
-from test_history_repository import LIB,PROJECT,CONTRACT,session
+from .test_history_repository import LIB,PROJECT,CONTRACT,session
 
 
 def host(**options):

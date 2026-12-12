@@ -23,13 +23,9 @@ VERIFIED_USAGE = """
             AND (
                 (usage_result->>'reason' IN ('user_reported_success','user_reported_failure','user_corrected_method')
                  AND usage_result @? '$.evidence[*] ? (@.kind == "user" && @.line.type() == "number" && @.line >= 1)')
-                OR (usage_result->>'reason' IN ('command_recovered','failed_then_passed','targeted_test_passed','verification_failed','rule_signature_matched_succeeded','rule_signature_matched_failed')
+                OR (usage_result->>'reason' IN ('command_recovered','failed_then_passed','targeted_test_passed','verification_failed')
                  AND usage_result @? '$.evidence[*] ? (@.kind == "result" && @.line.type() == "number" && @.line >= 1)')
             )
-        )
-        OR (
-            usage_result->>'reason' = 'agent_explicit_report'
-            AND usage_result @? '$.evidence[*] ? (@.kind == "agent_report")'
         )
         OR (
             usage_result->>'reason' = 'owner_manual_feedback'
@@ -39,9 +35,16 @@ VERIFIED_USAGE = """
     AND usage_result->>'outcome' IN ('success','failure')
 """
 
+# Adoption is a separate count. An agent can attest to using a suggestion,
+# but a self-report or an incidental command exit cannot vote on its success.
 VERIFIED_USE_EVENT = """
     delivery_state='delivered' AND recipient_id IS NOT NULL AND session_id <> ''
-    AND delivered_at IS NOT NULL AND usage_result->>'adoption'='used'
+    AND delivered_at IS NOT NULL AND ((
+        coalesce(usage_result->>'adoption','unknown')='unknown'
+        AND usage_result->'agent_report'->>'adoption'='used'
+        AND usage_result->'agent_report'->>'reason'='agent_explicit_report'
+        AND usage_result @? '$.agent_report.evidence[*] ? (@.kind == "agent_report")'
+    ) OR (usage_result->>'adoption'='used'
     AND (
         (
             usage_result->'source'->>'archive_id' IS NOT NULL
@@ -63,12 +66,12 @@ VERIFIED_USE_EVENT = """
             usage_result->>'reason' = 'owner_manual_feedback'
             AND usage_result @? '$.evidence[*] ? (@.kind == "owner_manual")'
         )
-    )
+    )))
 """
 
 
 def usage_stats(db, owner, note):
-    # A wake or content revision starts a new confidence period, while use_count tracks total verified uses.
+    # A wake or content revision starts a new confidence period, while use_count includes reported adoption.
     rows = db.execute(f"""
         WITH boundary AS (
             SELECT max(created_at) AS at FROM experience_events

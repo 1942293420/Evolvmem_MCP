@@ -8,16 +8,10 @@ import threading
 import unittest
 from uuid import UUID
 
-ROOT=Path(os.environ.get('EVOLVMEM_TEST_SOURCE_ROOT',str(Path(__file__).resolve().parents[2])))
-OVERLAY=os.environ.get('EVOLVMEM_TEST_OVERLAY')
-PATHS=([Path(OVERLAY)/'evolvmem'] if OVERLAY else [])+[ROOT/'evolvmem']
-package=ModuleType('evolvmem');package.__path__=[str(p) for p in PATHS];sys.modules['evolvmem']=package
-business=ModuleType('evolvmem.pg_business_core');business.__path__=[str(p/'pg_business_core') for p in PATHS]
-sys.modules[business.__name__]=business
-wire=ModuleType('evolvmem.pg_business_core.wire')
+from unittest.mock import patch
+
 class ForbiddenWire:
     def __init__(self,*args,**kwargs):raise AssertionError('denial_reached_business_wire')
-wire.LegacyWire=ForbiddenWire;sys.modules[wire.__name__]=wire
 
 from evolvmem.library_foundation import AuthorizedRoute,LibraryDescriptor,RequestIdentity,FoundationError
 from evolvmem.library_foundation.sessions import SessionManager,DatabaseRole,DatabaseCredential,ContentSessionState
@@ -29,6 +23,7 @@ from evolvmem.config import Config
 
 def uid(value):return str(UUID(int=value))
 
+@patch('evolvmem.pg_business_core.executor.LegacyWire', ForbiddenWire)
 class DenialBoundary(unittest.TestCase):
     def test_project_denial_is_published_inside_original_lease_only(self):
         for tool in ('context_read','memory_add','memory_replace','memory_remove'):

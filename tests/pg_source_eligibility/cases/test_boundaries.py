@@ -26,7 +26,7 @@ class Boundaries(unittest.TestCase):
                 return (1,)  # endless synthetic raw driver: runtime must bound it
             def close(self):self.closed=True
         raw=Cursor();guard=SyncRequestDeadlineGuard()
-        cursor=GuardedCursor(SimpleNamespace(guard=guard,kind='content',retired=False),raw)
+        cursor=GuardedCursor(SimpleNamespace(guard=guard,kind='content',retired=False,_open_cursors=1),raw)
         class Port:
             def execute(self,sql,params):return cursor
         scope=H._QuarantineRead(Port(),BINDING)
@@ -35,6 +35,7 @@ class Boundaries(unittest.TestCase):
             try:self.assertEqual([(1,)]*513,scope._execute('known fixture test'))
             finally:guard._unregister(cursor.connection)
         self.assertEqual(513,raw.count);self.assertTrue(raw.closed)
+        self.assertEqual(0,cursor.connection._open_cursors)
     def test_timeout_contract_and_actual_readonly_owner_required(self):
         port=SqlPort(None);original=port.execute
         for slot,value in ((2,'off'),(3,'read committed'),(4,True),(5,True),(6,True),(9,False),(10,False),(11,False)):

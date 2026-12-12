@@ -10,13 +10,6 @@ from unittest.mock import patch
 from uuid import UUID
 
 ROOT=Path(__file__).resolve().parents[2]
-package=types.ModuleType('evolvmem'); package.__path__=[str(ROOT/'evolvmem')]
-sys.modules['evolvmem']=package
-for name in ('library_project_acl','pg_business_core'):
-    item=types.ModuleType('evolvmem.'+name)
-    item.__path__=[str(ROOT/'evolvmem'/name)]
-    sys.modules[item.__name__]=item
-
 from evolvmem.library_foundation import AuthorizedRoute, LibraryDescriptor, RequestIdentity, FoundationError
 from evolvmem.library_foundation.sessions import LibrarySession
 from evolvmem.library_project_acl.coordinator import project_uuid, ProjectAclIntent, ProjectAclCoordinator

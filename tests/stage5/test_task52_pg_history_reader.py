@@ -191,3 +191,75 @@ def test_pg_history_reader_cas_nested_trash_and_dedupe(tmp_path: Path) -> None:
             conn.execute("DELETE FROM em_runtime.lan_session_uploads WHERE device_id='dev-52' AND session_id='ext-new-52'")
             conn.execute("DELETE FROM em_runtime.session_archives WHERE id IN (99010, 99011, 99012)")
             conn.commit()
+
+
+def test_habit_scope_uses_only_one_matching_live_head_and_rechecks_before_read(tmp_path):
+    """Recovered scope never modifies the archive or broadens ordinary retrieval."""
+    from evolvmem.experience_v2.pipeline.habit_scope import verified_projects
+
+    cas_dir = tmp_path / "cas"
+    cas_dir.mkdir()
+    cfg = _cfg(cas_dir)
+    ensure_databases_exist(cfg)
+    apply_history_schemas(cfg)
+    raw = (json.dumps({"type":"event_msg","payload":{"type":"user_message",
+                  "message":"不对，先核对原表再算利润"}}) + "\n").encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    path = cas_dir / sha[:2] / (sha + ".jsonl")
+    path.parent.mkdir()
+    path.write_bytes(raw)
+    aid = 99266
+    ref = "archive:99266"
+    with cfg.connect(cfg.history_migration_db) as c:
+        c.execute("INSERT INTO em_history.projects(project) VALUES ('scoped-habit')")
+        c.execute("INSERT INTO em_runtime.context_project_registry(project) VALUES ('scoped-habit')")
+        c.execute("""INSERT INTO em_history.blocks(block_id,adapter,native_session_id,device_id,source_archive_ids)
+            VALUES ('scope-block','codex','scope-sid','scope-dev','[99266]')""")
+        c.execute("""INSERT INTO em_history.block_projects(block_id,project,evidence)
+            VALUES ('scope-block','scoped-habit','live_sync')""")
+        c.execute("""INSERT INTO em_runtime.session_archives
+            (id,project,adapter,external_session_id,payload_path,payload_sha256,state,expires_at,created_at,device_id,cas_blob_sha256)
+            VALUES (99266,'','codex','scope-ext',%s,%s,'available','','2026-12-02T00:00:00Z','scope-dev',%s)""",
+            (str(path),sha,sha))
+        c.execute("""INSERT INTO em_runtime.lan_session_uploads
+            (archive_id,device_id,session_id,sha256,project,received_at,total_bytes,received_bytes)
+            VALUES (99266,'scope-dev','scope-sid',%s,'scoped-habit',1,%s,%s)""",(sha,len(raw),len(raw)))
+        c.execute("""INSERT INTO em_runtime.lan_session_heads(device_id,session_id,sha256)
+            VALUES ('scope-dev','scope-sid',%s)""",(sha,))
+        assert verified_projects(c,[aid])=={aid:"scoped-habit"}
+        for change in [
+            "UPDATE em_runtime.lan_session_heads SET sha256='new-head' WHERE device_id='scope-dev'",
+            "UPDATE em_runtime.lan_session_uploads SET attribution_reason='subagent_session' WHERE archive_id=99266",
+            "UPDATE em_runtime.session_archives SET payload_sha256='other' WHERE id=99266",
+            "UPDATE em_runtime.lan_session_uploads SET received_bytes=0 WHERE archive_id=99266",
+            "UPDATE em_runtime.context_project_registry SET status='inactive' WHERE project='scoped-habit'",
+            "UPDATE em_history.blocks SET source_archive_ids='[99266,99123]' WHERE block_id='scope-block'",
+            "UPDATE em_history.blocks SET native_session_id='other' WHERE block_id='scope-block'",
+            "INSERT INTO em_history.block_projects VALUES ('scope-block','other','manual')",
+            "INSERT INTO em_history.management_trash(kind,project,key) VALUES ('project','','scoped-habit')",
+            "INSERT INTO em_history.management_trash(kind,project,key) VALUES ('block','','scope-block')",
+            "INSERT INTO em_history.management_trash(kind,project,key) VALUES ('project_block','scoped-habit','scope-block')",
+        ]:
+            with c.transaction(force_rollback=True):
+                c.execute(change)
+                assert not verified_projects(c,[aid]),change
+        c.commit()
+    try:
+        reader=PgHistoryReader(cfg,user_id="jiangli")
+        assert reader.get_session(ref).summary.project==""
+        rows=reader.list_habit_sessions(since="2026-12-01T00:00:00Z",limit=50,offset=0)
+        selected=next(s for s in rows if s.source_ref==ref)
+        assert selected.project=="scoped-habit"
+        assert reader.get_habit_session(selected).summary.project=="scoped-habit"
+        assert reader.get_session(ref).summary.project==""
+        with cfg.connect(cfg.history_migration_db) as c:
+            c.execute("DELETE FROM em_history.block_projects WHERE block_id='scope-block'")
+        assert reader.get_habit_session(selected) is None
+    finally:
+        with cfg.connect(cfg.history_migration_db) as c:
+            c.execute("DELETE FROM em_history.blocks WHERE block_id='scope-block'")
+            c.execute("DELETE FROM em_history.projects WHERE project='scoped-habit'")
+            c.execute("DELETE FROM em_runtime.context_project_registry WHERE project='scoped-habit'")
+            c.execute("DELETE FROM em_runtime.lan_session_heads WHERE device_id='scope-dev'")
+            c.execute("DELETE FROM em_runtime.lan_session_uploads WHERE archive_id=99266")
+            c.execute("DELETE FROM em_runtime.session_archives WHERE id=99266")

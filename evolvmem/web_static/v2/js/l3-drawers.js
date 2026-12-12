@@ -636,12 +636,15 @@
       return openEvidenceBox(ev ? ev.ref : (d.ref || ""), ev ? ev.quote : "");
     }
     if (act === "open-exp-meta" || act === "open-exp-l3" || act === "open-exp-trace" || act === "open-exp-history" || act === "open-exp-relations") {
-      const x = s.experiences.find(function (i) { return i.id === (d.id || s.selectedExpId); });
+      const x = s.experiences.find(function (i) { return i.id === (d.id || s.selectedExpId); }) ||
+        (act === "open-exp-trace" && E.getVisibleStar?.(d.id));
       if (!x) return;
-      openD("经验全链路追溯与关联图谱 · " + x.id, renderExpTraceHtml(x, { _loading: s.apiMode === "live" }), "三级溯源 · 正式库条目");
+      openD("经验全链路追溯与关联图谱 · " + x.id, x.revision == null && s.apiMode === "live"
+        ? '<div role="status">正在读取经验详情…</div>'
+        : renderExpTraceHtml(x, { _loading: s.apiMode === "live" }), "三级溯源 · 正式库条目");
       const token = drawerToken();
       if (s.apiMode === "live" && E.api && E.api.fetchExpTrace) {
-        E.api.fetchExpTrace(x.id).then(function (tr) { writeDrawer(token, tr ? renderExpTraceHtml(x, tr) : E.unavailablePanel("经验溯源读取失败", "完整链路尚未核验，请重试。")); }).catch(function () { writeDrawer(token, E.unavailablePanel("经验溯源读取失败", "完整链路尚未核验，请重试。")); });
+        E.api.fetchExpTrace(x.id).then(function (tr) { writeDrawer(token, tr && (tr.normalizedNote || x.revision != null) ? renderExpTraceHtml(tr.normalizedNote || x, tr) : E.unavailablePanel("经验溯源读取失败", "完整链路尚未核验，请重试。")); }).catch(function () { writeDrawer(token, E.unavailablePanel("经验溯源读取失败", "完整链路尚未核验，请重试。")); });
       }
       return;
     }

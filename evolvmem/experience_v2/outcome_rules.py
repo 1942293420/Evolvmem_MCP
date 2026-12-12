@@ -11,6 +11,7 @@ import posixpath
 import re
 
 from evolvmem.transcript_formats import ANTIGRAVITY_FORMAT, CODEX_FORMAT, DSH_FORMAT
+from .native_commands import agy_result, codex_args, codex_result
 
 # Only literal, scoped verification invocations. Store their hashes, never arguments.
 _RUNNER = re.compile(r'(?:python(?:3)? -m pytest|pytest|go test|cargo test|dotnet test|npm (?:run )?test) ')
@@ -219,20 +220,11 @@ def _codex(row, line):
         msg = _parts(data)
         if msg and not msg.lstrip().startswith(('<','# AGENTS.md instructions')):
             return Event(line, at, 'user', text=msg[:1500])
-    if kind == 'custom_tool_call' and data.get('name') in ('exec','functions.exec'):
-        # Recognize one literal call only; arbitrary orchestration has no reliable
-        # binding between a particular nested command and a returned object.
-        single = re.fullmatch(r'\s*text\(\s*await\s+tools\.exec_command\(\s*(\{[^\n]*\})\s*\)\s*\)\s*;?\s*', str(data.get('input') or ''))
-        if single:
-            args = re.sub(r'([{,]\s*)(cmd|workdir|yield_time_ms|max_output_tokens|sandbox_permissions|justification)\s*:',r'\1"\2":',single[1])
-            return _call(line,at,'exec_command',data.get('call_id'),args)
-    if kind == 'custom_tool_call_output' and isinstance(data.get('output'),str):
-        wrapper=re.fullmatch(r'Script completed\r?\nWall time [\d.]+ seconds\r?\nOutput:\r?\n(.*)',data['output'],re.S)
-        if wrapper:
-            result=json.loads(wrapper[1])
-            if isinstance(result,dict) and isinstance(result.get('chunk_id'),str) and type(result.get('exit_code')) is int and isinstance(result.get('output'),str):
-                return Event(line,at,'result',cid=data.get('call_id',''),rc=result['exit_code'],
-                             passed=bool(_PASSED.search(result['output'][-3000:])))
+    if kind == 'custom_tool_call' and (args:=codex_args(data)):
+        return _call(line,at,'exec_command',data.get('call_id'),args)
+    if kind == 'custom_tool_call_output' and (result:=codex_result(data.get('output'))):
+        return Event(line,at,'result',cid=data.get('call_id',''),rc=result['exit_code'],
+                     passed=bool(_PASSED.search(result['output'][-3000:])))
     if kind == 'function_call':
         return _call(line, at, data.get('name'), data.get('call_id'), data.get('arguments'))
     if kind == 'function_call_output' and (cid := data.get('call_id')):
@@ -393,9 +385,11 @@ def _closed(exp, siblings, events, close, following):
 
 def _make_antigravity_parser():
     from evolvmem.antigravity_transcript import HEADER_TYPE, clean_user_request
-    state = {'last_cid': ''}
+    pending = None
 
     def parse(row, line):
+        nonlocal pending
+        previous, pending = pending, None
         rtype = row.get('type')
         if rtype == HEADER_TYPE:
             return None
@@ -432,29 +426,28 @@ def _make_antigravity_parser():
                             norm_args[k] = v
                         if 'CommandLine' in norm_args and 'command' not in norm_args:
                             norm_args['command'] = norm_args['CommandLine']
+                        if 'Cwd' in norm_args and 'cwd' not in norm_args:
+                            norm_args['cwd'] = norm_args['Cwd']
                         if 'Path' in norm_args and 'path' not in norm_args:
                             norm_args['path'] = norm_args['Path']
                     else:
                         norm_args = raw_args
                     cid = f'agy-{line}-{idx}'
-                    state['last_cid'] = cid
                     ev = _call(line, at, tname, cid, norm_args)
                     if ev is not None:
+                        if len(tool_calls) == 1 and ev.kind == 'call':
+                            pending = (row, line, cid)
                         emitted.append(ev)
                 return emitted if emitted else None
             if row.get('status') == 'DONE':
                 return Event(line, at, 'closed')
             return None
-        if rtype == 'GENERIC':
-            cid = state['last_cid']
-            state['last_cid'] = ''
-            out = str(row.get('content') or '')
-            err = str(row.get('error') or '')
-            if cid:
-                m = re.search(r'(?:Command|Process)\s+exited\s+with\s+code\s+(-?\d+)', out, re.I)
-                rc = int(m[1]) if m else (1 if err else None)
-                if rc is not None:
-                    return Event(line, at, 'result', cid=cid, rc=rc, passed=bool(_PASSED.search(out[-3000:])))
+        if rtype == 'GENERIC' and previous and previous[1] + 1 == line:
+            result = agy_result(previous[0], row)
+            if result and not row.get('error'):
+                _, rc, out = result
+                return Event(line, at, 'result', cid=previous[2], rc=rc,
+                             passed=bool(_PASSED.search(out[-3000:])))
         if rtype == 'ERROR_MESSAGE':
             return Event(line, at, 'interrupted')
         return None

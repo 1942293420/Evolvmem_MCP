@@ -170,7 +170,7 @@
 
   E.renderTopNav = function () {
     const s = E.state;
-    const activeTab = s.route === "pipelines" ? "experiences" : s.route === "delivery" ? "evolution" : s.route;
+    const activeTab = s.route === "principles" ? "overview" : s.route === "pipelines" ? "experiences" : s.route === "delivery" ? "evolution" : s.route;
     const pendingTotal = s.proposals.filter(function (p) { return p.status === "pending"; }).length;
     const activeExps = s.experiences.filter(function (x) { return x.status === "active"; }).length;
     const draftSkills = s.skills.filter(function (k) { return k.lifecycle === "draft"; }).length;
@@ -249,8 +249,7 @@
       scopeBar = `<div class="foreign-lib-bar" role="status">
         <div class="foreign-lib-meta">
           <span class="badge badge-warn">${esc(permLabel)}</span>
-          <span>当前知识库视角：<strong>${esc(E.currentLibraryLabel())}</strong> <code class="mono">${esc(s.libraryCtx)}</code></span>
-          <span class="muted">· 审阅箱、经验库、项目管理、历史会话、进化工坊与权限信息已全部切换至该成员数据</span>
+          <span class="foreign-lib-owner"><strong>${esc(E.currentLibraryLabel())}</strong> 的记忆库 <code class="mono">${esc(s.libraryCtx)}</code></span>
         </div>
         <button type="button" class="btn btn-sm" data-act="switch-lib-self">← 返回我的主库</button>
       </div>`;
@@ -382,6 +381,9 @@
     if (!container.contains || !container.contains(liveNode)) return false;
     const tpl = doc.createElement("template");
     tpl.innerHTML = nextHtml;
+    if (container.id === "workspace-main" && E.prepareWorkspaceFragment) {
+      E.prepareWorkspaceFragment(tpl.content, liveNode);
+    }
     const nextNode = findByIdInFragment(tpl.content, liveNode.id);
     if (!nextNode || nextNode.tagName !== liveNode.tagName) return false;
     const livePath = [];
@@ -571,6 +573,7 @@
       });
     }
     if (E.session) E.session.syncHeader();
+    else if (E.setWorkspaceReady) E.setWorkspaceReady(s.apiMode === "live" && s.simMode === "normal" && !!s.currentUser?.id);
     if (focusInfo && !topOverlay()) restoreFocus(focusInfo, mainEl);
   };
 
@@ -1262,6 +1265,7 @@
       if (s.apiMode === "live" && E.api) E.api.loadBlockTurns(ds.id).then(function () { if (current()) E.renderAll({ onlyDetail: true }); });
       pendingRenderOpts = inGlobalSearch ? {} : { onlyDetail: true }; return true;
     }
+    if (act.startsWith("wf-")) return E.workflows.act(act, ds);
     if (act === "hb-preview" || act === "hb-confirm") return E.handbook.act(act);
     if (act.startsWith("pb-")) { E.pitfallBinding.act(act, ds); return false; }
     if (act === "reload-habits") { E.api.loadEvolutionAndSkills().then(function () { if (current()) E.renderAll(); }); return false; }
@@ -1305,8 +1309,10 @@
     }
     if (act === "evo-subtab") {
       s.pitfallBindingView = null;
+      const leavingWorkflows = s.evoSubtab === "workflows";
+      if (leavingWorkflows) s.liveEvolution = null;
       s.evoSubtab = ds.sub;
-      if (s.apiMode === "live" && ["metrics", "errsig"].includes(ds.sub)) E.api.loadTab(s.route);
+      if (s.apiMode === "live" && (leavingWorkflows || ["metrics", "errsig", "workflows"].includes(ds.sub))) E.api.loadTab(s.route);
       pendingRenderOpts = { keepHead: true }; return true;
     }
     if (act === "ctrl-subtab") { s.ctrlSubtab = ds.sub; pendingRenderOpts = { keepHead: true }; return true; }
@@ -2022,8 +2028,7 @@
   if (typeof root.document !== "undefined") {
     root.document.addEventListener("DOMContentLoaded", function () {
       const h = (root.location && root.location.hash || "").replace("#", "");
-      if (h === "principles") E.applyAction("goto-tab", { route: "overview" });
-      else if (h && E.MODULES.some(function (m) { return m.id === h; })) E.applyAction("goto-tab", { route: h });
+      if (h && E.MODULES.some(function (m) { return m.id === h; })) E.applyAction("goto-tab", { route: h });
       E.bindEvents();
       if (root.ResizeObserver) {
         const doc = root.document;

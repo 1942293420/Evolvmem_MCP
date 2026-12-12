@@ -1,10 +1,10 @@
 """Real SQLite effects; bypasses PostgreSQL gate/catalog/sequence behavior explicitly."""
-import test_continuity
+from . import test_continuity
 from contextlib import closing
 import json,sqlite3,unittest
 from pathlib import Path
-from test_stream import Fixture,M,N,P,TARGET
-from sql_port import Connection
+from .test_stream import Fixture,M,N,P,TARGET
+from .sql_port import Connection
 from evolvmem.history_migration.continuity_importer import ContinuityImporter,COUNT_TABLES
 
 class Effects(Fixture):

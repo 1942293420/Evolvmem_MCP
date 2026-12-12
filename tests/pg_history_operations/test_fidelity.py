@@ -1,7 +1,7 @@
 """Review regressions only; synthetic SQLite and catalog responses, never PG."""
 import unittest
 from unittest.mock import patch
-from test_stream import Fixture, source, N, M
+from .test_stream import Fixture, source, N, M
 from evolvmem.history_migration import operations_importer as I
 
 

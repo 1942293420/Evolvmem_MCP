@@ -167,7 +167,7 @@ class PgNativeRecallStore:
         args={f.name:row[f.name] for f in fields(ContextItem) if f.name not in excluded}
         return ContextItem(**args,content_type=ContextContentType(row['content_type']),
             scope=ContextScope(row['scope']),status=ContextStatus(row['status']),tier=ContextTier(row['tier']),
-            tags=tuple(row['tags']),projects=tuple(row['projects']),layers=None)
+            tags=tuple(row['tags']),projects=tuple(row['projects'] or ([row['project']] if row['project'] else [])),layers=None)
 
     def get_retrieval_records(self,ids):
         _require(all(i in self.layers for i in ids if i in self.rows),'recall_inputs_not_prepared')

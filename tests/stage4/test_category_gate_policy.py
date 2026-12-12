@@ -70,18 +70,30 @@ def test_backlog_never_jumps_two_levels_without_new_evidence(pg_s4_migrated):
     assert evaluate(conn)['mode'] == 'review'
 
 
-def test_reviewed_duplicate_merges_once_and_partial_preserves_an_audit_sample(pg_s4_migrated, monkeypatch):
+def test_legacy_ungrouped_reviewed_duplicate_merges_once_and_partial_preserves_an_audit_sample(pg_s4_migrated, monkeypatch):
     from evolvmem.experience_v2.gate.dedupe import run_l1_dedupe
     from evolvmem.experience_v2.writer import TicketIssuer, ExperienceWriter
-    from tests.stage2.test_task27_l1_dedupe_merge import _seed_active_note, _DeterministicEmbedder, SECRET
-    from tests.stage3.test_task37_l3_reconcile import _propose_candidate
+    from tests.stage2.test_task27_l1_dedupe_merge import _DeterministicEmbedder, SECRET
+    from tests.stage2.test_review_rule_groups import add
+    from evolvmem.experience_v2.writer import Op
 
     conn = pg_s4_migrated[0]
     monkeypatch.setenv('EVOLVMEM_CATEGORY_GATES_ENABLED', '1')
-    existing = _seed_active_note(conn, owner_id='owner-37', category='系统环境经验', problem='DNS',
-                                 embedding_3d=[0.98,0.2,0])
+    # A proposal from before grouped reviews has no member row. Match all
+    # fields and use distinct sources, not the same evidence three times.
+    solution = '实验结束后检查 DNS 再关闭工位照明'
+    ticket = TicketIssuer(SECRET, gate_id='seed-user').issue(
+        proposal_uid='manual-category', decision_id='seed-category', lane='user_fast')
+    existing = ExperienceWriter(SECRET).apply(conn, ticket, Op(
+        action='create', owner_id='owner-37', actor_id='owner-37', request_id='seed-category',
+        category='系统环境经验', kind='preference', scope={'platform':'DemoLab'}, problem='如何收尾',
+        solution=solution, reusable_experience='只操作本轮启用的实验工位', origin='manual',
+        evidence=[{'library':'personal','source':'archive:10'}], embedding=[0.98,0.2]+[0.0]*766,
+    ))['experience']['id']
+
     def dedupe(suffix):
-        uid = _propose_candidate(conn, req_id='category-dup-'+suffix, problem='DNS', solution='测试方案', reusable='操作规则')
+        uid = add(conn, 'category-dup-'+suffix, owner='owner-37', category='系统环境经验',
+                  source='archive:'+suffix, session=suffix, solution=solution, register=False, state='pending')
         run_l1_dedupe(conn, uid, embedder=_DeterministicEmbedder(), ticket_issuer=TicketIssuer(SECRET,gate_id='l1'),
                       writer=ExperienceWriter(SECRET))
         return uid, conn.execute('SELECT state FROM experience_proposals WHERE uid=%s',(uid,)).fetchone()[0]
@@ -100,6 +112,25 @@ def test_reviewed_duplicate_merges_once_and_partial_preserves_an_audit_sample(pg
     assert dedupe('sample')[1] == 'review'
     assert conn.execute('SELECT occurrence_count FROM experience_notes WHERE id=%s',(existing,)).fetchone()[0] == 3
     assert evaluate(conn,category='系统环境经验',owner='owner-37')['evaluable'] == 20
+
+
+def test_grouped_reviews_do_not_merge_different_answers_despite_matching_topic(pg_s4_migrated, monkeypatch):
+    from evolvmem.experience_v2.gate.dedupe import run_l1_dedupe
+    from evolvmem.experience_v2.writer import TicketIssuer, ExperienceWriter
+    from tests.stage2.test_task27_l1_dedupe_merge import _seed_active_note, _DeterministicEmbedder, SECRET
+    from tests.stage3.test_task37_l3_reconcile import _propose_candidate
+
+    conn = pg_s4_migrated[0]
+    monkeypatch.setenv('EVOLVMEM_CATEGORY_GATES_ENABLED', '1')
+    existing = _seed_active_note(conn, owner_id='owner-37', category='系统环境经验', problem='DNS',
+                                 embedding_3d=[0.98,0.2,0])
+    uid = _propose_candidate(conn, req_id='new-rule', problem='DNS', solution='测试方案', reusable='操作规则')
+    run_l1_dedupe(conn, uid, embedder=_DeterministicEmbedder(), ticket_issuer=TicketIssuer(SECRET,gate_id='l1'),
+                  writer=ExperienceWriter(SECRET))
+    reviewed = ReviewInboxService(ticket_secret=SECRET).decide(conn, owner_id='owner-37', reviewer_id='owner-37',
+                                                             proposal_uid=uid, user_verdict='accept')
+    assert reviewed['state'] == 'accepted' and reviewed['note']['id'] != existing
+    assert conn.execute('SELECT occurrence_count FROM experience_notes WHERE id=%s',(existing,)).fetchone()[0] == 1
 
 
 def test_live_and_backfill_admissions_obey_active_mode_and_later_rollback(pg_s4_migrated, monkeypatch):

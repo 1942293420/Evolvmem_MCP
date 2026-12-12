@@ -60,7 +60,7 @@ This creates no model/vector image and does not measure PG lexical generation.
             receipts=session.execute('SELECT request_id FROM em_content.lan_write_requests WHERE library_id=%s AND request_id IN (%s,%s) LIMIT 1',(lib,*IDS))
             if memories or receipts:raise RuntimeError('synthetic_slice_not_fresh')
         fixture.manager.run(route,fresh)
-    executor=PgBusinessExecutor(fixture.manager,fixture.config,model_contract=model_contract,semantic_merge_enabled=True)
+    executor=PgBusinessExecutor(fixture.manager,fixture.config,model_contract=model_contract,semantic_merge_enabled=True,project_key='synthetic-project')
     written=[]
     for key,value,request_id in zip(KEYS,VALUES,IDS):
         with request('memory_add') as route:

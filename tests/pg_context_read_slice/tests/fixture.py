@@ -35,7 +35,7 @@ class Fixture:
         with self.host.request_scope():
             identity=self.host.authenticate(TOKEN);state=self.host._state()
             route=state.router.plan(identity,tool,library_id=L)
-            executor=PgBusinessExecutor(state.manager,self.config,model_contract='synthetic-reviewed-contract',semantic_merge_enabled=True)
+            executor=PgBusinessExecutor(state.manager,self.config,model_contract='synthetic-reviewed-contract',semantic_merge_enabled=True,project_key='synthetic-project')
             return executor.mutate(route,args,request_id='slice-write-'+str(self.counter))
 
     def add(self,key,value):

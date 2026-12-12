@@ -1,11 +1,11 @@
-import test_operations
+from . import test_operations
 from contextlib import closing
 import importlib.util,json,os
 from pathlib import Path
 import sqlite3,unittest
 from types import SimpleNamespace
-from test_stream import Fixture,source,parent,TARGET,RUN,N,P,M
-from sql_port import Connection
+from .test_stream import Fixture,source,parent,TARGET,RUN,N,P,M
+from .sql_port import Connection
 from evolvmem.history_migration.operations_importer import OperationsImporter
 
 class Effects(Fixture):
@@ -86,7 +86,7 @@ class Effects(Fixture):
 
 class OperatorProof(Fixture):
     def test_completion_proof_requires_exit_binding_and_current_generation(self):
-        path=Path(os.environ.get('OPERATIONS_NATIVE_OPERATOR',str(test_operations.ROOT/'integration/operator.py')))
+        path=Path(os.environ.get('OPERATIONS_NATIVE_OPERATOR',str(Path(__file__).resolve().parents[2]/'evolvmem/history_migration/operator.py')))
         spec=importlib.util.spec_from_file_location('evolvmem.history_migration._b78_operator',path)
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         config=SimpleNamespace(work_dir=self.temp.name,binding_hash='b'*64,source=SimpleNamespace(receipt_sha256='c'*64))

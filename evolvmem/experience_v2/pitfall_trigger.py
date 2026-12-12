@@ -95,6 +95,7 @@ def _choose(conn, owners, project, observed, signature, recipient, deadline):
     # Read the narrow partial index by owner; no embedding, model, global
     # top-k cap or stale client cache. Stream candidates in bounded batches.
     best = None
+    ambiguous = False
     _budget(conn, deadline)
     with conn.cursor(name="instant_pitfalls") as cur:
         cur.execute(f"""SELECT id,owner_id,problem,scope,revision,pinned,importance,confidence_a,confidence_b
@@ -113,10 +114,13 @@ def _choose(conn, owners, project, observed, signature, recipient, deadline):
                 specificity = scope_specificity(scope, project, observed)
                 if specificity is None or not _matches(problem, scope, signature):
                     continue
-                rank = (specificity, a / max(a+b, 1), pinned, importance, owner == recipient, owner, nid)
+                rank = (specificity, owner == recipient, bool(pinned))
                 if best is None or rank > best[0]:
                     best = rank, nid, revision
-    if best is None:
+                    ambiguous = False
+                elif rank == best[0]:
+                    ambiguous = True
+    if best is None or ambiguous:
         return None
     # A concurrent edit/retirement cannot offer an old preview. This snapshot
     # and the INSERT below are in the same transaction.
@@ -198,19 +202,35 @@ def recall_pitfall(conn, *, owner_id, authorized_owner_ids, project, constraints
     return result
 
 
-def _note_signature_rank(problem, solution, scope, evidence, target_signature):
-    scope_obj = scope if isinstance(scope, dict) else {}
-    if scope_obj.get("error_signature") == target_signature:
-        return 3
-    if isinstance(evidence, list):
-        for item in evidence:
-            if isinstance(item, dict) and item.get("kind") == "native_tool_failure" and item.get("signature") == target_signature:
-                return 3
-    if error_signature(problem or "") == target_signature:
-        return 2
-    if error_signature(solution or "") == target_signature or error_signature(f"{problem or ''}\n{solution or ''}") == target_signature:
-        return 1
-    return 0
+def _proven_candidates(conn, owner, project):
+    """Only an attributable problem or unchanged native evidence can auto-link.
+
+    A solution often quotes unrelated errors. Never use examples, an agent's
+    unverified assertion, or an id-based tie-break as the owner's decision.
+    """
+    notes = conn.execute(
+        f"""SELECT id,revision,problem,scope FROM experience_notes n WHERE {BINDABLE_NOTE_FILTER}
+            AND (origin IN ('manual','legacy') OR (origin='pipeline' AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(evidence)='array' THEN evidence ELSE '[]'::jsonb END) proof
+                WHERE proof->>'kind'='native_tool_failure'
+                    AND proof->>'signature'=n.scope->>'error_signature'
+                    AND proof->>'candidate_sha256'={_SHA}
+                    AND n.scope - 'error_signature' @> (proof->'applicability'))))""",
+        ([owner], project, project),
+    ).fetchall()
+    groups = {}
+    for nid, revision, problem, scope in notes:
+        if project_requirements(scope, project) is None:
+            continue
+        signature = scope.get("error_signature", problem)
+        if not isinstance(signature,str):
+            continue
+        if not SIGNATURE_RE.fullmatch(signature):
+            signature = error_signature(signature)
+        if signature:
+            groups.setdefault(signature, []).append((nid, int(revision)))
+    return groups
 
 
 def auto_bind_pitfall_events(conn, owner_id: str) -> dict[str, int]:
@@ -227,27 +247,17 @@ def auto_bind_pitfall_events(conn, owner_id: str) -> dict[str, int]:
         (owner_id,),
     ).fetchall()
     bound = 0
+    prior_project, candidates = None, {}
     for project, signature, session_id, event_key in unbound:
         if not has_bound_project(project):
             continue
-        notes = conn.execute(
-            f"""SELECT id, revision, problem, solution, scope, evidence, pinned, importance
-                FROM experience_notes WHERE {BINDABLE_NOTE_FILTER}""",
-            ([owner_id], project, project),
-        ).fetchall()
-        best = None
-        for nid, revision, problem, solution, scope, evidence, pinned, importance in notes:
-            if project_requirements(scope, project) is None:
-                continue
-            sig_rank = _note_signature_rank(problem, solution, scope, evidence, signature)
-            if sig_rank <= 0:
-                continue
-            rank = (sig_rank, bool(pinned), int(importance or 0), int(revision), nid)
-            if best is None or rank > best[0]:
-                best = (rank, nid, int(revision))
-        if best is None:
+        if project != prior_project:
+            candidates = _proven_candidates(conn, owner_id, project)
+            prior_project = project
+        matching = candidates.get(signature, [])
+        if len(matching)!=1:
             continue
-        _, note_id, note_revision = best
+        note_id, note_revision = matching[0]
         row = conn.execute(
             """INSERT INTO experience_pitfall_bindings
                    (owner_id, project, signature, note_id, note_revision, session_id, event_key, revision)

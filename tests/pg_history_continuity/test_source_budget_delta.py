@@ -1,5 +1,5 @@
 """Source budget regressions only; no PostgreSQL or existing suite rerun."""
-import test_stream
+from . import test_stream
 from pathlib import Path
 import unittest
 from unittest.mock import patch

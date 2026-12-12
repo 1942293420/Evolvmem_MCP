@@ -20,15 +20,16 @@ from evolvmem.pg_vector_port.runtime import VectorPort, BorrowedEmbeddingProvide
 class VectorFixture(Fixture):
     def __init__(self):
         super().__init__()
-        self.contract = ModelContract.from_config(self.config, input_tokens=EMBEDDING_INPUT_TOKENS)
+        self.contract = ModelContract.from_config(self.config, input_tokens=EMBEDDING_INPUT_TOKENS,
+                                                  model_revision=hashlib.sha256(b'synthetic-model-v2').hexdigest())
         self.query_vector = vector([1.0] + [0.0] * 767, self.contract)
         self.projections = {}
         self.registered_model = self.contract
         self.after_candidates = None
         self.after_initial = None
-        self.engine = SimpleNamespace(config=self.config, is_loaded=True,
-            encode_query=lambda text: self.query_vector.values,
-            encode_document=lambda text: self.query_vector.values)
+        self.engine = SimpleNamespace(config=self.config, is_loaded=True, model_revision=self.contract.model_revision,
+            encode_query=lambda text, *, deadline: self.query_vector.values,
+            encode_document=lambda text, *, deadline: self.query_vector.values)
         original = Cursor.execute
         fixture = self
         def execute(cursor, sql, params=()):
@@ -39,15 +40,15 @@ class VectorFixture(Fixture):
                 fixture.port.calls.append((raw, sql, params))
                 if fixture.port.on_sql:
                     fixture.port.on_sql(raw, sql, params)
-            if 'AS names(name)' in sql or 'count(*)=8' in sql or "extname='vector'" in sql:
-                return cursor.values([(True,)])
-            if 'vector_job_contract_unique' in sql:
-                return cursor.values([(['library_id','index_kind','entity_id','entity_revision','action','model_contract'],)])
-            if 'SELECT version FROM em_content.vector_schema_migrations' in sql:
-                return cursor.values([(1,)])
-            if 'FROM em_content.vector_models' in sql:
+            from evolvmem.pg_business_core.history_qualification_sql import MODE
+            from evolvmem.library_project_acl import project_uuid
+            if sql == MODE:
+                return cursor.values([(False,)])
+            if 'FROM em_security.vector_context(' in sql:
                 c = fixture.registered_model
-                return cursor.values([(c.dimension, c.document_fields, c.query_prefix)])
+                if params != (raw.lib, project_uuid('synthetic-project'), fixture.contract.key):
+                    return cursor.values([])
+                return cursor.values([('vector-runtime.v2', c.dimension, c.document_fields, c.query_prefix)])
             if 'FROM em_content.vector_projections' in sql:
                 query = json.loads(params[0])
                 if 'ORDER BY embedding' in sql:
@@ -64,17 +65,17 @@ class VectorFixture(Fixture):
                     if p is not None:
                         rows.append((p['id'], p['revision'], p['hash'], p['dimension'],
                             p['state'], p['vector_hash'], p['embedding'].pg_digest,
-                            fixture.distance(p['embedding'], query), None))
+                            fixture.distance(p['embedding'], query)))
                 return cursor.values(rows)
-            if 'coalesce(s.unsupported,0)' in sql:
+            if 'SELECT to_jsonb(i),l.content,l.content_hash' in sql:
                 rows = []
                 for ident in params[-1]:
                     row = fixture.item(ident)
                     if row is None:
                         continue
                     layer = raw.db.execute("SELECT content,content_hash FROM context_layers WHERE item_id=? AND layer='l0'",(ident,)).fetchone()
-                    unsupported = raw.db.execute("SELECT count(*) FROM context_sources WHERE item_id=? AND (archive_id IS NOT NULL OR source_kind<>'migration')",(ident,)).fetchone()[0]
-                    rows.append((row,*layer,unsupported))
+                    if (row['library_id'], row['project_id']) == params[:2]:
+                        rows.append((row,*layer))
                 return cursor.values(rows)
             return original(cursor, sql, params)
         self.vector_patch = patch.object(Cursor, 'execute', execute)
@@ -114,7 +115,7 @@ class VectorFixture(Fixture):
             identity = self.host.authenticate(TOKEN); state = self.host._state()
             route = state.router.plan(identity,'context_read',library_id=L)
             port = VectorPort(state.manager,(route,),self.contract,
-                embedding_provider=BorrowedEmbeddingProvider(self.engine))
+                project_key='synthetic-project',embedding_provider=BorrowedEmbeddingProvider(self.engine))
             original = state.manager._transaction
             calls = 0
             @contextmanager

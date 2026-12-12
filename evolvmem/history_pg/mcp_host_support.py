@@ -347,6 +347,29 @@ class _UnifiedMcpSupportMixin:
                 specs.append(upload_spec())
             elif name == "session_archive_title_sync":
                 specs.append(title_sync_spec())
+            elif name in ("continuity_begin", "continuity_resume"):
+                writing = name == "continuity_begin"
+                props = {key: {"type": "string"} for key in
+                         ("device_id", "workspace_path", "project", "session_id")}
+                if writing:
+                    props.update({key: {"type": "string"} for key in
+                                  ("summary", "objective", "next_step", "request_id")})
+                    props["make_focus"] = {"type": "boolean"}
+                else:
+                    props.update({"workstream_id": {"type": "string"}, "query": {"type": "string"}})
+                specs.append({
+                    "name": name,
+                    "description": (
+                        "Begin a task. Pass the actual session_id to isolate parallel tasks, plus a unique request_id. "
+                        "Resume existing work explicitly by ID instead of beginning an unrelated task."
+                        if writing else
+                        "Read formal progress by workstream_id or query. For ambiguous results choose a candidate first. "
+                        "A snapshot is a chat reference, not verified progress. Check workspace_mismatch before acting."
+                    ),
+                    "inputSchema": {"type": "object", "properties": props, "additionalProperties": True,
+                                    "required": ["request_id"] if writing else []},
+                    "annotations": {"readOnlyHint": not writing},
+                })
             elif name == "continuity_checkpoint":
                 specs.append({
                     "name": name,
@@ -358,6 +381,10 @@ class _UnifiedMcpSupportMixin:
                         "type": "object",
                         "properties": {
                             "workstream_id": {"type": "string"},
+                            "session_id": {"type": "string"},
+                            "completed_steps": {"type": "array", "items": {"type": "string"}},
+                            "blockers": {"type": "array", "items": {"type": "string"}},
+                            "evidence_refs": {"type": "array", "items": {"type": "string"}},
                             "action": {"type": "string"},
                             "project": {"type": "string"},
                             "project_hint": {"type": "string"},

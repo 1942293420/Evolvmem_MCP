@@ -74,8 +74,17 @@ class BorrowedEmbeddingProvider:
     @property
     def is_loaded(self):return self._engine.is_loaded
 
-    def encode_query(self,text):return self._engine.encode_query(text)
-    def encode_document(self,text):return self._engine.encode_document(text)
+    @property
+    def model_revision(self):
+        # Attest the live, borrowed engine on every check, including after
+        # encoding. A missing revision must never fall back to the requested one.
+        return getattr(self._engine, 'model_revision', None)
+
+    def encode_query(self, text, *, deadline):
+        return self._engine.encode_query(text, deadline=deadline)
+
+    def encode_document(self, text, *, deadline):
+        return self._engine.encode_document(text, deadline=deadline)
 
 
 @dataclass(frozen=True,slots=True)

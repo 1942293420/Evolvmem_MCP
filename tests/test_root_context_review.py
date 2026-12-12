@@ -1,4 +1,6 @@
 import pytest
+# These assertions concern the archive-by-archive rows retained before task coalescing.
+from tests.legacy_organization_fixture import legacy_stored_history
 from tests.test_cross_batch_context import (config,service,craft,SESSION,enqueue,units,org)
 from tests.unit_model_fixture import model_for,run_worker
 from evolvmem import organization_context as ctx

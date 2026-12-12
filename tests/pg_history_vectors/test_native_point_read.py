@@ -11,9 +11,11 @@ import pytest
 ROOT=Path(os.environ.get('EVOLVMEM_TEST_SOURCE_ROOT',str(Path(__file__).resolve().parents[2])))
 OVERLAY=os.environ.get('EVOLVMEM_TEST_OVERLAY')
 PATHS=([Path(OVERLAY)/'evolvmem'] if OVERLAY else [])+[ROOT/'evolvmem']
-package=ModuleType('evolvmem');package.__path__=[str(p) for p in PATHS];sys.modules['evolvmem']=package
-business=ModuleType('evolvmem.pg_business_core');business.__path__=[str(p/'pg_business_core') for p in PATHS]
-sys.modules[business.__name__]=business
+# The integrated suite must use the real package without replacing other tests’ imports.
+if OVERLAY:
+    package=ModuleType('evolvmem');package.__path__=[str(p) for p in PATHS];sys.modules['evolvmem']=package
+    business=ModuleType('evolvmem.pg_business_core');business.__path__=[str(p/'pg_business_core') for p in PATHS]
+    sys.modules[business.__name__]=business
 
 from evolvmem.context_models import ContextLayer,ContextReadRequest
 from evolvmem.library_foundation import FoundationError,RequestIdentity,LibraryDescriptor,AuthorizedRoute

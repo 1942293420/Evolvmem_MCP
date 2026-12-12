@@ -5,8 +5,7 @@ from types import SimpleNamespace
 import sys
 import unittest
 # Adjacent portable fixture loads only domain modules; it never runs a database.
-sys.path.insert(0,str(Path(__file__).resolve().parent))
-from test_native_qualification import experience,make
+from .test_native_qualification import experience,make
 from evolvmem.context_models import ContextMatchType
 from evolvmem.experience_ranking import rank_cases,successful_verifications,task_verdicts
 

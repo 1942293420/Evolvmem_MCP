@@ -18,7 +18,7 @@ class RevisionPoolTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
-        self.settings = SimpleNamespace(owner_data_dir=root / 'owner', data_dir=root / 'lan')
+        self.settings = SimpleNamespace(users=('jiangli', 'kane'), owner_user='jiangli', owner_data_dir=root / 'owner', data_dir=root / 'lan')
         self.paths = {'jiangli': root / 'owner/memory.db', 'kane': root / 'lan/users/kane/memory.db',
                       'public': root / 'lan/public/memory.db'}
         for key, path in self.paths.items():

@@ -20,13 +20,16 @@ source=Path(os.environ.get('EVOLVMEM_TEST_SOURCE_ROOT',
 overlay=Path(os.environ.get('EVOLVMEM_TEST_OVERLAY',str(BASE/'candidate' if artifact else source)))
 paths=[overlay/'evolvmem']+([BASE/'baseline'/'evolvmem',ART/'pg-cross-library-parallel-20261102'/'candidate'/'evolvmem',
        ART/'pg-project-acl-wiring-20261101'/'candidate'/'evolvmem'] if artifact else [])+[source/'evolvmem']
-package=ModuleType('evolvmem');package.__path__=[str(p) for p in paths];sys.modules['evolvmem']=package
-for pkg in ('library_foundation','library_deadline','library_project_acl'):
-    import importlib.util
-    candidates=[p/pkg for p in paths]+[ART/'pg-project-acl-20261101'/'candidate'/'evolvmem'/pkg]
-    init=next(p/'__init__.py' for p in candidates if (p/'__init__.py').exists())
-    spec=importlib.util.spec_from_file_location('evolvmem.'+pkg,init,submodule_search_locations=[str(p) for p in candidates])
-    module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
+# The integrated suite must use the real package without replacing other tests’ imports.
+if artifact or os.environ.get('EVOLVMEM_TEST_OVERLAY'):
+    package=ModuleType('evolvmem');package.__path__=[str(p) for p in paths];sys.modules['evolvmem']=package
+    for pkg in ('library_foundation','library_deadline','library_project_acl'):
+        import importlib.util
+        candidates=[p/pkg for p in paths]+[ART/'pg-project-acl-20261101'/'candidate'/'evolvmem'/pkg]
+        init=next(p/'__init__.py' for p in candidates if (p/'__init__.py').exists())
+        spec=importlib.util.spec_from_file_location('evolvmem.'+pkg,init,submodule_search_locations=[str(p) for p in candidates])
+        module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
+
 from evolvmem.library_host import LibraryHost
 from evolvmem.library_startup import parse_library_backend,build_library_host,ServerStartup,requires_library_backend
 from evolvmem.library_foundation import FoundationError,RequestIdentity

@@ -216,6 +216,7 @@ test('API serializes the cohort filters, appends only trace pages, and rereads t
     if (endpoint === 'recall-analytics/chain') {
       return success({chain:{impression:row,experience:row,receipt:row,dialogue:{permitted:false},outcome:{...row,reason}}});
     }
+    if (endpoint === 'recall-tuning') return success({can_edit:false});
     if (endpoint !== 'recall-analytics') throw new Error('unexpected request '+endpoint);
     const page = data();
     if (u.searchParams.get('before_id')) page.traces = {items:[{...row,id:24}],total_matching:2,next_before_id:null};
@@ -229,7 +230,8 @@ test('API serializes the cohort filters, appends only trace pages, and rereads t
     note_id:'n-2',owner_id:'alice',scope:'my_agent'
   });
   await E.api.loadRecallAnalytics({beforeId:37});
-  assert.equal(requests[1].params.before_id,'37');
+  assert.deepEqual(requests.map(r=>r.endpoint),['recall-analytics','recall-tuning','recall-analytics']);
+  assert.equal(requests[2].params.before_id,'37');
   assert.deepEqual(Array.from(E.state.liveRecallAnalytics.traces.items,r=>r.id),[37,24]);
   assert.equal(E.state.liveRecallAnalytics.traces.total_matching,2);
   assert.equal(E.state.liveRecallAnalytics.funnel.delivered_total,8);
@@ -247,13 +249,13 @@ test('API serializes the cohort filters, appends only trace pages, and rereads t
   const updated = await E.api.aiReviewDelivery(37,true);
   assert.equal(updated.ok,true);
   assert.match(modalBody.innerHTML,/AI 语义复核/);
-  assert.deepEqual(requests.slice(3).map(r=>r.endpoint),[
-    'experience-deliveries/feedback','recall-analytics','recall-analytics/chain',
-    'experience-deliveries/ai-review','recall-analytics','recall-analytics/chain'
+  assert.deepEqual(requests.slice(4).map(r=>r.endpoint),[
+    'experience-deliveries/feedback','recall-analytics','recall-tuning','recall-analytics/chain',
+    'experience-deliveries/ai-review','recall-analytics','recall-tuning','recall-analytics/chain'
   ]);
-  assert.deepEqual(requests[3].body,{owner_id:'alice',impression_id:37,verdict:'helpful',note:'已核实'});
-  assert.deepEqual(requests[6].body,{owner_id:'alice',impression_id:37,force:true});
-  assert.equal(requests[8].params.impression_id,'37');
+  assert.deepEqual(requests[4].body,{owner_id:'alice',impression_id:37,verdict:'helpful',note:'已核实'});
+  assert.deepEqual(requests[8].body,{owner_id:'alice',impression_id:37,force:true});
+  assert.equal(requests[11].params.impression_id,'37');
   assert.equal(ui.drawerCalls,0);
   assert.equal(ui.modalCalls,3);
   E.closeModal();
@@ -263,7 +265,7 @@ test('API serializes the cohort filters, appends only trace pages, and rereads t
   assert.ok(!modalBackdrop.classList.contains('open'));
   delete E.state.recallFilters.days;
   await E.api.loadRecallAnalytics();
-  assert.equal(requests.at(-1).params.days,'30','absent day filter must retain the default query period');
+  assert.equal(requests.filter(r=>r.endpoint==='recall-analytics').at(-1).params.days,'30','absent day filter must retain the default query period');
 });
 const attrs = tag => Object.fromEntries(Array.from(tag.matchAll(/([\w-]+)="([^"]*)"/g), m => [m[1], m[2]]));
 function stageButtons(html, className) {

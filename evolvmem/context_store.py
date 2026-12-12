@@ -761,6 +761,18 @@ class ContextStore:
             for name, declaration in columns.items():
                 if name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+        # Older stores gain knowledge_id above. Build these lookup indexes
+        # only after upgrading all columns, in the same schema transaction.
+        for table, column in (
+            ('organization_units', 'knowledge_id'),
+            ('session_archives', 'project'),
+            ('session_archives', 'state'),
+            ('context_sources', 'archive_id'),
+            ('knowledge_objects', 'item_id'),
+            ('knowledge_fact_sources', 'active'),
+            ('knowledge_fact_relations', 'version_id'),
+        ):
+            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_{column} ON {table}({column})")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_experience_event "
                      "ON context_evidence(item_id,event_key,revision) WHERE event_key != ''")
 

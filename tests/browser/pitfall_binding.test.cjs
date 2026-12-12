@@ -21,7 +21,7 @@ function fixture(request, protocol='http:') {
     fetch:(url,options)=>{const call={url:new URL(url,'http://fixture'),method:options.method,
       body: options.body && JSON.parse(options.body),csrf:options.headers['X-CSRF-Token']};
       calls.push(call);return request(call);}});
-  for (const [,file] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"]+)"/g)) {
+  for (const [,file] of fs.readFileSync(path.join(assets,'index.html'),'utf8').matchAll(/<script src="([^"?]+)(?:\?[^"]*)?"/g)) {
     if (!file.endsWith('sso-session.js')) vm.runInContext(fs.readFileSync(path.join(assets,file),'utf8'),ctx);
   }
   const E=ctx.EvolvMemV2;

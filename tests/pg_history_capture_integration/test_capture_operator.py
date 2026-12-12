@@ -88,8 +88,10 @@ class CapturePrepareTests(unittest.TestCase):
         with patch.object(S,'transaction',tx),patch.object(r,'_capture_parent_variables',create=True,return_value={'parent_run_id':'run','parent_manifest_sha256':'d'*64}):
             prepared=r.prepare('capture');ready=r.preflight()
         self.assertEqual('capture',prepared['domain']);self.assertEqual([],prepared['applied'])
-        self.assertTrue(ready['domains']['capture']);self.assertEqual(7,len(S.SCRIPTS))
-        self.assertEqual(('001_history_capture.sql','history_capture_schema_migrations'),S.SCRIPTS[-1])
+        self.assertTrue(ready['domains']['capture']);self.assertEqual(8,len(S.SCRIPTS))
+        self.assertEqual(('001_history_capture.sql','history_capture_schema_migrations'),S.SCRIPTS[S.DOMAIN_SCRIPTS['capture'][0]])
+        self.assertEqual(('001_history_governance.sql','history_governance_schema_migrations'),
+                         S.SCRIPTS[S.DOMAIN_SCRIPTS['governance'][0]])
         r.config.source.namespace='public'
         with patch.object(S,'transaction',tx):public=r.preflight()
         self.assertTrue(public['domains']['core']);self.assertFalse(public['domains']['capture'])

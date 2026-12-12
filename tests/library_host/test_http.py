@@ -72,7 +72,7 @@ class HttpTests(unittest.TestCase):
             return original(*args,**kwargs)
         self.host.serve_rpc=observe
         code,payload=self.request({'jsonrpc':'2.0','id':1,'method':'tools/call',
-            'params':{'name':'memory_add','arguments':{'library_id':L,'request_id':'http-write',
+            'params':{'name':'memory_add','arguments':{'library_id':L,'project_key':'synthetic-project','request_id':'http-write',
                 'key':'http-reference','value':'Synthetic HTTP reference through the real business implementation.',
                 'tier':'reference'}}})
         self.assertEqual(200,code)
@@ -84,7 +84,7 @@ class HttpTests(unittest.TestCase):
             ('memory_remove',{'id':2,'request_id':'http-remove'}),
         ):
             code,reply=self.request({'jsonrpc':'2.0','id':2,'method':'tools/call',
-                'params':{'name':tool,'arguments':dict(args,library_id=L)}})
+                'params':{'name':tool,'arguments':dict(args,project_key='synthetic-project',library_id=L)}})
             self.assertEqual(200,code)
             dto=json.loads(reply['result']['content'][0]['text'])
             self.assertNotIn('error',dto)
@@ -99,6 +99,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual({'memory_add','memory_replace','memory_remove','context_read'},set(t['name'] for t in tools))
         for tool in tools:
             self.assertIn('library_id',tool['inputSchema']['required'])
+            self.assertIn('project_key',tool['inputSchema']['required'])
             self.assertFalse(tool['inputSchema']['additionalProperties'])
 
     def test_identity_is_only_catalog_token_and_mcp_endpoint(self):

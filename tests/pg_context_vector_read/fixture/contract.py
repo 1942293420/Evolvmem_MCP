@@ -31,7 +31,7 @@ def exercise(fixture, *, contract, embedding_provider, clock=None):
                 raise RuntimeError('fixed_synthetic_vector_seeds_required')
             return {r[1] for r in rows}
         expected=fixture.manager.run(route,witness)
-        port=VectorPort(fixture.manager,(route,),contract,embedding_provider=embedding_provider)
+        port=VectorPort(fixture.manager,(route,),contract,project_key='synthetic-project',embedding_provider=embedding_provider)
         request=ContextSearchRequest(QUERY,top_k=2,cross_project=True,
             content_types=(ContextContentType.REFERENCE,ContextContentType.FACT))
         publications=[]

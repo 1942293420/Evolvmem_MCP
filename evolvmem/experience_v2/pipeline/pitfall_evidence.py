@@ -6,9 +6,12 @@ from evolvmem.experience_v2.backfill.pitfall_observations import _NATIVE_ID, nat
 from evolvmem.experience_v2.embedding_client import note_content_sha256
 from evolvmem.experience_v2.pitfall_trigger import has_bound_project, scope_specificity, without_signature
 from evolvmem.pitfall_hook import error_signature, event_key
+from evolvmem.experience_v2.native_commands import agy_key
 
 
 def _result_calls(adapter, row):
+    if adapter == "antigravity":
+        return [agy_key(row)]
     if adapter == "claude":
         message = row.get("message") or {}
         parts = message.get("content") if isinstance(message,dict) else None
@@ -43,6 +46,8 @@ def _platform(rows):
 
 
 def _tool_for_call(rows, adapter, call):
+    if adapter == "antigravity":
+        return "run_command"  # agy_result verified the single preceding native call.
     names = set()
     for row in rows:
         if adapter == "claude":

@@ -17,6 +17,37 @@ _LABELS = {'habit':'长期习惯','project_convention':'项目约定','task_requ
            'environment':'环境设置','decision':'决策依据','experience':'技术经验','reference':'参考知识'}
 
 
+def content_version(service, project):
+    """Fingerprint the source rows of a project document without reading bodies.
+
+    The legacy console uses this as an invalidation hint. It cannot establish
+    authorization or replace a fresh ownership/qualification check in document().
+    """
+    if not isinstance(project, str) or not project.strip():
+        raise ValueError('project_required')
+    now = _now_iso()
+    rows = service.store._connection().execute("""
+        SELECT c.id,c.identity_key,c.project,c.projects,c.content_type,c.updated_at,
+               c.effective_from,c.effective_until,c.expires_at,
+               l.layer,l.updated_at,l.content_hash
+          FROM context_items c LEFT JOIN context_layers l ON l.item_id=c.id
+         WHERE (c.project=? OR EXISTS (SELECT 1 FROM json_each(c.projects) WHERE value=?))
+           AND c.scope='project' AND c.status='active'
+           AND c.content_type IN ('session_summary','workstream_checkpoint')
+           AND (c.expires_at IS NULL OR c.expires_at='' OR c.expires_at>?)
+         ORDER BY c.id,l.layer
+    """, (project, project, now))
+    fingerprint = hashlib.sha256(project.encode('utf-8'))
+    next_expiry = None
+    for row in rows:
+        for boundary in (row['effective_from'], row['effective_until'], row['expires_at']):
+            if boundary and now < boundary and (next_expiry is None or boundary < next_expiry):
+                next_expiry = boundary
+        if window_contains(row['effective_from'], row['effective_until'], now):
+            fingerprint.update(json.dumps(tuple(row), separators=(',', ':')).encode('utf-8'))
+    return {'version': fingerprint.hexdigest(), 'next_expiry': next_expiry}
+
+
 def document(service, project, *, include_sessions=True):
     kb = service.knowledge()
     kb._project(project)

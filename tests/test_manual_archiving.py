@@ -1,4 +1,4 @@
-"""Only an explicit human save assigns a project; AI output stays a suggestion."""
+"""Clear assignments are automatic. Explicit human saves remain authoritative."""
 import pytest
 from evolvmem import knowledge_scope as ks
 from tests.test_auto_organization import service, base_service, org
@@ -64,25 +64,22 @@ def test_direct_save_rolls_back_if_history_write_fails(service, monkeypatch):
     assert unit(service, tid) == row
 
 
-def test_ai_owner_is_only_a_suggestion_until_user_saves(service, monkeypatch):
+def test_clear_project_is_automatic_and_human_confirmation_wins(service, monkeypatch):
     from evolvmem import history_memory
     source = many_topic_archive(service, text='用户要求：Evo 演示项目导出必须保留编号。')
     tid = org(service, '/tasks', {'items': [{'key': f'archive:{source.id}'}]})['items'][0]['id']
     model = model_for(service)
     run_worker(service, monkeypatch, model)
     row = unit(service, tid)
-    assert row['decision'] == 'review' and row['project'] == '' and ks.projects(row) == []
+    assert row['decision'] == 'auto' and row['project'] == 'evo' and ks.projects(row) == ['evo']
     assert row['business_analysis']['projects'] == ['evo']
-    assert not row['item_id'] and not model.extract_calls
-    assert not history_memory.sessions(service, 'evo')
-    detail = org(service, '/groups/detail', {'task_id': tid, 'digest': row['digest']})
-    assert detail['items'][0]['suggestion']['projects'] == ['evo']
+    assert row['item_id'] and history_memory.sessions(service, 'evo')
     archive(service, row)
     assert history_memory.sessions(service, 'evo')
     assert unit(service, tid)['decision'] == 'manual'
 
 
-def test_future_guidance_cannot_automatically_assign_a_project(service, monkeypatch):
+def test_matching_guidance_can_automatically_assign_a_clear_project(service, monkeypatch):
     from evolvmem import organization_semantic_review as semantic
     source = many_topic_archive(service, text='用户要求：Evo 演示项目导出必须保留编号。')
     tid = org(service, '/tasks', {'items': [{'key': f'archive:{source.id}'}]})['items'][0]['id']
@@ -91,8 +88,8 @@ def test_future_guidance_cannot_automatically_assign_a_project(service, monkeypa
         'knowledge_scope': 'project', 'reason': '符合旧指导'})
     run_worker(service, monkeypatch, model_for(service))
     row = unit(service, tid)
-    assert row['decision'] == 'review' and row['project'] == ''
-    assert row['business_analysis']['projects'] == ['evo']
+    assert row['decision'] == 'auto' and row['project'] == 'evo'
+    assert row['item_id']
 
 
 def test_other_human_correction_entry_also_archives_without_keep_step(service, monkeypatch):

@@ -12,7 +12,7 @@ from evolvmem.pg_vector_port.model import VectorError, reusable
 from evolvmem.pg_vector_port.projection import Document
 from evolvmem.pg_vector_port.runtime import VectorPort
 from evolvmem.pg_business_core.native_search import PgNativeSearch
-from test_history_repository import LIB,PROJECT,CONTRACT,EMBEDDING,JOB,context,document,session
+from .test_history_repository import LIB,PROJECT,CONTRACT,EMBEDDING,JOB,context,document,session
 
 
 class Guard:

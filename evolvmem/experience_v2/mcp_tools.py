@@ -390,6 +390,7 @@ def _handle_feedback_report(
 ) -> dict[str, Any]:
     from psycopg.types.json import Jsonb
     from evolvmem.experience_v2 import confidence as conf_mod
+    from evolvmem.experience_v2.delivery import HOOK_SURFACES
     from evolvmem.experience_v2.outcome_worker import RULES_VERSION
     from evolvmem.experience_v2.writer import ExperienceWriteError
 
@@ -417,7 +418,7 @@ def _handle_feedback_report(
     with conn.transaction():
         if delivery_id is not None:
             row = conn.execute(
-                """SELECT delivery_id::text, owner_id, item_uid FROM retrieval_impressions
+                """SELECT delivery_id::text, owner_id, item_uid, channel, usage_result, outcome_check_status FROM retrieval_impressions
                    WHERE delivery_id = %s::uuid AND recipient_id = %s AND session_id = %s FOR UPDATE""",
                 (delivery_id, owner_id, session_id),
             ).fetchone()
@@ -425,14 +426,16 @@ def _handle_feedback_report(
                 raise ManualMcpError('invalid_arguments')
         else:
             row = conn.execute(
-                """SELECT delivery_id::text, owner_id, item_uid FROM retrieval_impressions
+                """SELECT delivery_id::text, owner_id, item_uid, channel, usage_result, outcome_check_status FROM retrieval_impressions
                    WHERE recipient_id = %s AND session_id = %s AND item_uid = %s
                    ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE""",
                 (owner_id, session_id, item_uid),
             ).fetchone()
         if not row:
             raise ManualMcpError('impression_not_found')
-        matched_delivery_id, note_owner_id, matched_item_uid = row
+        matched_delivery_id, note_owner_id, matched_item_uid, surface, prior, status = row
+        if not matched_delivery_id:
+            raise ManualMcpError('impression_not_found')
         usage_result = {
             'adoption': adoption,
             'outcome': effective_outcome,
@@ -444,29 +447,40 @@ def _handle_feedback_report(
             'rules_version': RULES_VERSION,
             'llm_calls': 0,
         }
+        # Archive evidence and owner verdicts outrank agent statements. Keep the
+        # report alongside them, without blocking future transcript attribution.
+        prior = prior if isinstance(prior, dict) else {}
+        separate = (surface in HOOK_SURFACES or status == 'manual_verified'
+                    or prior.get('reason') == 'owner_manual_feedback' or prior.get('source'))
+        if separate:
+            usage_result = {
+                'adoption': 'unknown', 'outcome': 'unknown', 'reason': 'awaiting_analysis',
+                'evidence': [], 'llm_calls': 0, **prior, 'agent_report': usage_result,
+            }
         conn.execute(
             """UPDATE retrieval_impressions
                SET delivery_state = CASE WHEN delivery_state = 'offered' THEN 'delivered' ELSE delivery_state END,
                    delivered_at = COALESCE(delivered_at, clock_timestamp()),
                    delivery_evidence = COALESCE(NULLIF(delivery_evidence, ''), 'agent_feedback_confirmed'),
                    usage_result = %s,
-                   outcome_check_status = 'reported'
+                   outcome_check_status = %s
                WHERE delivery_id = %s::uuid""",
-            (Jsonb(usage_result), matched_delivery_id),
+            (Jsonb(usage_result), status if separate else 'reported', matched_delivery_id),
         )
-    confidence_updated = False
+    usage_updated = False
     try:
         res = conf_mod.refresh_note(conn, settings.ticket_secret, note_owner_id, matched_item_uid)
-        confidence_updated = 'experience' in (res or {})
+        usage_updated = 'experience' in (res or {})
     except ExperienceWriteError:
-        confidence_updated = False
+        usage_updated = False
     return {
         'ok': True,
         'delivery_id': matched_delivery_id,
         'item_uid': matched_item_uid,
         'adoption': adoption,
         'outcome': effective_outcome,
-        'confidence_updated': confidence_updated,
+        'usage_updated': usage_updated,
+        'confidence_updated': False,  # The report itself carries no outcome vote.
     }
 
 
@@ -535,7 +549,7 @@ def call_pg_experience_catalog(
     with open_experience_deadline(settings, role='reader', deadline=until) as conn:
         return experience_catalog_summary(
             conn,
-            owner_ids=owners,
+            owner_ids=owners, recipient_id=owner_id,
             project=project,
             pinned_enabled=bool(eff['l0_pinned_enabled']),
             pinned_limit=int(eff['l0_pinned_limit']),

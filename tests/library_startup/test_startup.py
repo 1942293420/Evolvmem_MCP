@@ -19,11 +19,14 @@ WIRING=ROOT.parent/'pg-project-acl-wiring-20261101'/'candidate'/'evolvmem'
 ACL=ROOT.parent/'pg-project-acl-20261101'/'candidate'/'evolvmem'
 artifact_mode=(ROOT/'candidate'/'evolvmem').is_dir()
 source_paths=([ROOT/'candidate'/'evolvmem',WIRING,OLD] if artifact_mode else [ROOT.parent/'evolvmem'])
-package=types.ModuleType('evolvmem');package.__path__=[str(p) for p in source_paths]
-sys.modules['evolvmem']=package
-acl_paths=([WIRING/'library_project_acl',ACL/'library_project_acl'] if artifact_mode else [ROOT.parent/'evolvmem'/'library_project_acl'])
-acl=types.ModuleType('evolvmem.library_project_acl');acl.__path__=[str(p) for p in acl_paths]
-sys.modules[acl.__name__]=acl
+# The integrated suite must use the real package without replacing other tests’ imports.
+if artifact_mode:
+    package=types.ModuleType('evolvmem');package.__path__=[str(p) for p in source_paths]
+    sys.modules['evolvmem']=package
+    acl_paths=([WIRING/'library_project_acl',ACL/'library_project_acl'] if artifact_mode else [ROOT.parent/'evolvmem'/'library_project_acl'])
+    acl=types.ModuleType('evolvmem.library_project_acl');acl.__path__=[str(p) for p in acl_paths]
+    sys.modules[acl.__name__]=acl
+
 from evolvmem import library_startup as startup_module
 from evolvmem import lan_server
 from evolvmem.library_startup import (parse_library_backend,request_backend,requires_library_backend,
@@ -79,6 +82,7 @@ def handler(path='/mcp',*,pg=True,allow_legacy=True,backend_header=None,pg_error
     raw=json.dumps(body or dict(jsonrpc='2.0',id=1,method='ping')).encode()
     instance.headers['Content-Type']='application/json';instance.headers['Content-Length']=str(len(raw))
     instance.rfile=io.BytesIO(raw);instance.connection=types.SimpleNamespace(settimeout=lambda _:None)
+    instance._recall_deadline=None
     instance._deadline_guard=None;instance._response_started=False;instance.client_address=('127.0.0.1',1)
     def reply(status,payload=None,headers=None):
         instance._response_started=True;replies.append((status,payload))

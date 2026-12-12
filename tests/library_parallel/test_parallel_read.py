@@ -15,16 +15,18 @@ import unittest
 HERE = Path(__file__).resolve()
 ROOT = Path(os.environ.get('EVOLVMEM_TEST_SOURCE_ROOT', str(HERE.parents[3] / 'baseline')))
 OVERLAY = Path(os.environ.get('EVOLVMEM_TEST_OVERLAY', str(HERE.parents[2])))
-paths = [OVERLAY / 'evolvmem', ROOT / 'evolvmem']
-for name, sub in (('evolvmem',''), ('evolvmem.library_foundation','library_foundation'),
-                  ('evolvmem.library_deadline','library_deadline')):
-    if sub == 'library_foundation':
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(name, ROOT/'evolvmem'/sub/'__init__.py',
-            submodule_search_locations=[str(p/sub) for p in paths])
-        module=importlib.util.module_from_spec(spec);sys.modules[name]=module;spec.loader.exec_module(module)
-    else:
-        module=ModuleType(name);module.__path__=[str(p/sub) for p in paths];sys.modules[name]=module
+# The integrated suite must use the real package without replacing other tests’ imports.
+if os.environ.get('EVOLVMEM_TEST_OVERLAY') or not (HERE.parents[2]/'evolvmem').is_dir():
+    paths = [OVERLAY / 'evolvmem', ROOT / 'evolvmem']
+    for name, sub in (('evolvmem',''), ('evolvmem.library_foundation','library_foundation'),
+                      ('evolvmem.library_deadline','library_deadline')):
+        if sub == 'library_foundation':
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(name, ROOT/'evolvmem'/sub/'__init__.py',
+                submodule_search_locations=[str(p/sub) for p in paths])
+            module=importlib.util.module_from_spec(spec);sys.modules[name]=module;spec.loader.exec_module(module)
+        else:
+            module=ModuleType(name);module.__path__=[str(p/sub) for p in paths];sys.modules[name]=module
 
 from evolvmem.library_foundation import (AuthorizedRoute, LibraryDescriptor, RequestIdentity, FoundationError)
 from evolvmem.library_foundation.sessions import (SessionManager, DatabaseRole, DatabaseCredential, ContentSessionState)

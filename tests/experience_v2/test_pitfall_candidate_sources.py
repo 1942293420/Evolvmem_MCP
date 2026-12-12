@@ -213,3 +213,17 @@ def test_review_writer_recall_and_edit_keep_proof_on_the_actual_note(isolated_pg
         body={**proposed,"request_id":"proof-external","session_id":"agent","problem":ERROR},source_kind="agent")
     agent_note = review.decide(conn,owner_id="alice",reviewer_id="alice",proposal_uid=agent["uid"],user_verdict="accept")["note"]
     assert "error_signature" not in agent_note["scope"] and not lookup("external")
+
+
+def test_antigravity_single_failed_step_carries_a_native_pointer_only(monkeypatch):
+    from tests.experience_v2.test_pitfall_backfill_observations import native_ag
+    rows=native_ag()
+    rows[0]["id"]="chat"
+    rows[2]["content"]=rows[2]["content"].replace("demo","tomlkit")
+    h=session("antigravity",rows)
+    m=SimpleNamespace(kind="external_surprise",session_id=h.summary.session_id,moment_id="err",event_range=(2,2),
+        evidence_pointers=[dict(source_ref=h.summary.source_ref,session_id=h.summary.session_id,event_range=[2,2])])
+    body=run_proposal(monkeypatch,h,moment=m,scope={"tool":"run_command"})
+    assert body["scope"]["error_signature"]==error_signature(ERROR)
+    assert body["evidence"][0]["event_key"]==event_key("antigravity","agy-step-11")
+    assert "tomlkit" not in str(body["evidence"])

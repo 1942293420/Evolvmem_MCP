@@ -43,11 +43,24 @@ def embedding_http(tmp_path):
     config = Config(data_dir=tmp_path / 'client', apply_environment=False)
     config.embedding_http_url = f'http://127.0.0.1:{server.server_port}'
     config.embedding_http_token_file = str(token)
-    yield config, model, runtime
-    server.shutdown()
-    thread.join(3)
-    server.server_close()
-    runtime.close()
+    try:
+        # The HTTP host owns the asynchronous physical checks. The embedding
+        # tests need a valid baseline before they simulate a model outage.
+        import time
+        deadline = time.monotonic() + 10
+        for user in ('jiangli', 'kane'):
+            resident = runtime.server_for(user)
+            while 'quick_check_pending' in resident._live_status().diagnostics:
+                if time.monotonic() >= deadline:
+                    pytest.fail('initial physical check did not finish')
+                time.sleep(.02)
+            assert resident._live_status().ready
+        yield config, model, runtime
+    finally:
+        server.shutdown()
+        thread.join(3)
+        server.server_close()
+        runtime.close()
 
 
 def test_embedding_clients_share_one_model_without_llama_and_prefix_once(embedding_http, monkeypatch):

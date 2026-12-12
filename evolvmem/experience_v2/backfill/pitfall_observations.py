@@ -4,6 +4,7 @@ import re
 
 from evolvmem.experience_v2.personal_habits import _is_inherited, _UNKNOWN_PROJECTS
 from evolvmem.pitfall_hook import error_signature, event_key
+from evolvmem.experience_v2.native_commands import agy_result, codex_args, codex_result
 
 
 _NATIVE_ID = re.compile(r'[A-Za-z0-9_.:-]{1,128}\Z')
@@ -29,9 +30,19 @@ def _stamp(value):
 
 
 def _codex(rows):
-    outputs = {}
+    outputs, wrapped, receipts = {}, set(), {}
     for row in rows:
         payload = row.get('payload')
+        if (row.get('type') == 'response_item' and isinstance(payload,dict)
+                and isinstance(payload.get('call_id'),str)):
+            cid=payload['call_id']
+            if codex_args(payload):
+                wrapped.add(cid)
+            if payload.get('type')=='custom_tool_call_output' and cid in wrapped:
+                result=codex_result(payload.get('output'))
+                if result:
+                    receipts[cid]=(row.get('timestamp'),result)
+                wrapped.discard(cid)
         if (row.get('type') == 'response_item' and isinstance(payload, dict)
                 and payload.get('type') in ('function_call_output', 'custom_tool_call_output')
                 and isinstance(payload.get('call_id'), str)):
@@ -55,8 +66,24 @@ def _codex(rows):
             continue
         else:
             continue
+        # The executor's native terminal record takes priority over a wrapper.
+        if isinstance(call_id, str):
+            receipts.pop(call_id,None)
         if type(code) is int and code != 0 and isinstance(call_id, str):
             yield call_id, row.get('timestamp'), _text(output) or outputs.get(call_id, '')
+
+
+    for cid,(stamp,result) in receipts.items():
+        if result['exit_code'] != 0:
+            yield cid, stamp, result['output']
+
+
+def _antigravity(rows):
+    for pos, row in enumerate(rows):
+        if pos and (result:=agy_result(rows[pos-1],row)):
+            key,rc,output=result
+            if rc!=0:
+                yield key,row.get('created_at'),output
 
 
 def _claude(rows):
@@ -73,7 +100,7 @@ def _claude(rows):
 def native_session_rows(session):
     """Return one non-inherited native conversation from this archive snapshot."""
     adapter = session.summary.adapter
-    if adapter not in ('codex', 'claude'):
+    if adapter not in ('codex', 'claude', 'antigravity'):
         return None
     rows = [r.raw_event for r in session.records if isinstance(r.raw_event, dict)]
     if any(row.get('type') == 'session_meta' and not isinstance(row.get('payload'), dict) for row in rows):
@@ -83,6 +110,12 @@ def native_session_rows(session):
     if adapter == 'codex':
         ids = {row['payload']['id'] for row in rows if row.get('type') == 'session_meta'
                and isinstance(row['payload'].get('id'), str)}
+    elif adapter=='antigravity':
+        if (not rows or rows[0].get('type')!='antigravity_session' or rows[0].get('version')!=1
+                or not isinstance(rows[0].get('id'),str)
+                or sum(r.get('type')=='antigravity_session' for r in rows)!=1):
+            return None
+        ids = {rows[0]['id']}
     else:
         ids = {row['sessionId'] for row in rows if isinstance(row.get('sessionId'), str)}
     if len(ids) != 1:
@@ -94,7 +127,7 @@ def native_session_rows(session):
 
 
 def native_failures(adapter, rows):
-    return _codex(rows) if adapter == 'codex' else _claude(rows)
+    return {'codex':_codex, 'claude':_claude, 'antigravity':_antigravity}[adapter](rows)
 
 
 def observations(session):

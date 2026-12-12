@@ -334,6 +334,10 @@ async function closeBrowserSafely() {
       sideSnap.sameNode && sideSnap.val === '资金' && sideSnap.titles.includes('资金日报自动化') && !sideSnap.titles.includes('TK每日发货同步'),
       sideSnap);
 
+    // The full project picker now lives under the history filters on wide screens.
+    if (!await page.locator('#hist-proj-toggle').isVisible()) {
+      await page.locator('.history-filters details.extra-filters > summary').click();
+    }
     await page.locator('#hist-proj-toggle').click();
     await page.evaluate(() => { window.__pickerRef = document.getElementById('hist-proj-search'); });
     await composeAndCommit(cdp, ['f', 'fa', 'fah'], '发货');
