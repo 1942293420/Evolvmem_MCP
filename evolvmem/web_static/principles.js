@@ -8,8 +8,9 @@
   <div class="diagram-node"><strong>1 · 确定登录账号</strong><small>固定 8 小时登录，服务重启保留</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
   <div class="diagram-node"><strong>2 · 用户知识库</strong><small>统一选择查看对象；登录账号不变</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
   <div class="diagram-node"><strong>3 · 检查访问权限</strong><small>普通浏览逐方向授权；管理员查看为只读</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-  <div class="diagram-node"><strong>4 · 历史 / 经验</strong><small>列表、详情和图片均检查权限；仅本人可管理</small></div>
+  <div class="diagram-node"><strong>4 · 历史 / 经验</strong><small>按权限展示列表、详情和图片，成员库只读</small></div>
 </div>
+<p>切换到成员库后，顶部会显示成员名、可读范围和「返回我的主库」。在历史会话里，先选项目，再看会话原文或演进记忆。窄屏可以点项目名切换项目。主库和成员库共用浏览布局，编辑和审阅仍按登录账号与当前库的权限判断。</p>
 <section class="panel" aria-labelledby="celestial-workflow">
   <h2 id="celestial-workflow">记忆星云如何连接经验和会话</h2>
   <p>顶部的天体帮助识别九个页面。首页星图中的亮星可以点开，背景星尘只提供视觉参照。位置和亮度不代表相关性或经验质量。</p>

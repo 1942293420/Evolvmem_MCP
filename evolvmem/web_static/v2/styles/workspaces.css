@@ -21,6 +21,24 @@
 .atelier #workspace-main[data-page="projects"]:has(.pm-shell) {
   overflow: hidden;
 }
+.atelier #workspace-main > .foreign-lib-bar {
+  flex: none;
+  margin: 0;
+  padding: 7px 12px;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+.atelier .foreign-lib-meta {
+  min-width: 0;
+  gap: 4px 8px;
+  overflow-wrap: anywhere;
+}
+.atelier .foreign-lib-owner code {
+  color: var(--ink-muted);
+}
+.atelier .foreign-lib-bar > button {
+  flex: none;
+}
 .atelier main[data-page] :is(.history-heading, .pm-head, .page-head) {
   display: flex;
   align-items: center;
@@ -314,7 +332,7 @@
 .atelier main[data-page] :is(.cat-pill, .pm-tab).active :is(strong, .pm-tab-count) {
   color: var(--brand);
 }
-.atelier main[data-page] .split-workspace:has(:is(#history-reader-panel, #split-detail-panel)) {
+.atelier main[data-page] .split-workspace:has(:is(#history-reader-panel, #split-detail-panel, .mem-tl-wrap)) {
   display: grid;
   grid-template-columns: clamp(345px, 30vw, 620px) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
@@ -1237,6 +1255,29 @@
   grid-template-columns: clamp(200px, 19vw, 380px) minmax(0, 1fr);
   min-height: 0;
   flex: 1;
+}
+/* The timeline has one column beside the project rail in this two-column grid. */
+.atelier #workspace-main .history-split > .mem-tl-wrap {
+  grid-column: auto;
+  border: 0;
+  border-radius: 0;
+}
+/* On short screens the filters and cards need one shared scroll area. */
+@media (max-width: 760px), (max-height: 680px) {
+  .atelier #workspace-main .history-split > .mem-tl-wrap {
+    overflow: auto;
+  }
+  .atelier .mem-tl-scroll {
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+  .atelier .mem-month-head {
+    top: 0;
+  }
+  .atelier .foreign-lib-bar ~ .history-readonly,
+  .atelier .mem-tl-note {
+    display: none;
+  }
 }
 .atelier #workspace-main .history-split:not(:has(.history-proj-panel)) {
   grid-template-columns: clamp(280px, 26vw, 560px) minmax(0, 1fr);

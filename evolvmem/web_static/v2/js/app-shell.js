@@ -249,8 +249,7 @@
       scopeBar = `<div class="foreign-lib-bar" role="status">
         <div class="foreign-lib-meta">
           <span class="badge badge-warn">${esc(permLabel)}</span>
-          <span>当前知识库视角：<strong>${esc(E.currentLibraryLabel())}</strong> <code class="mono">${esc(s.libraryCtx)}</code></span>
-          <span class="muted">· 审阅箱、经验库、项目管理、历史会话、进化工坊与权限信息已全部切换至该成员数据</span>
+          <span class="foreign-lib-owner"><strong>${esc(E.currentLibraryLabel())}</strong> 的记忆库 <code class="mono">${esc(s.libraryCtx)}</code></span>
         </div>
         <button type="button" class="btn btn-sm" data-act="switch-lib-self">← 返回我的主库</button>
       </div>`;

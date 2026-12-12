@@ -540,12 +540,18 @@
     recalls.clear();
     main.classList.remove("focusing", "reading", "show-projects");
   };
+  // Layout follows the active view. Permissions stay with the data and action handlers.
+  const E = window.EvolvMemV2;
+  E.usesWorkspaceLayout = function () {
+    const s = E.state;
+    return !!s.ownerId && (s.libraryCtx === s.ownerId || E.isForeignLibrary()) &&
+      ["projects", "history", "experiences", "review-inbox"].includes(s.route);
+  };
   // Normalize the detached tree before app-shell compares the path to the live IME input.
   // Moving an active input even within the same document would cancel its composition.
-  window.EvolvMemV2.prepareWorkspaceFragment = function (fragment, input) {
-    const E = window.EvolvMemV2,
-      s = E.state;
-    if (!icon || !s.ownerId || s.libraryCtx !== s.ownerId || route !== s.route) return;
+  E.prepareWorkspaceFragment = function (fragment, input) {
+    const s = E.state;
+    if (!icon || !E.usesWorkspaceLayout() || route !== s.route) return;
     if (route === "history") history(fragment, s);
     else if (route === "projects") projects(fragment);
     else if (route === "experiences" || route === "review-inbox") knowledge(fragment, s);
@@ -569,7 +575,7 @@
       projectWatch?.disconnect();
       folderWatch?.disconnect();
     }
-    if (!["projects", "history", "experiences", "review-inbox"].includes(route) || $(".at-loading", main))
+    if (!E.usesWorkspaceLayout() || $(".at-loading", main))
       return;
     heading(main, s);
     if (route === "projects") {

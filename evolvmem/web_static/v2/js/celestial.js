@@ -1133,15 +1133,16 @@
       if (prev === "overview") started = false;
       prev = id;
     }
-    const keepFilters = own() && main.dataset.page === id && !!$("details.extra-filters[open]", main);
+    const workspace = ready() && E.usesWorkspaceLayout?.();
+    const keepFilters = workspace && main.dataset.page === id && !!$("details.extra-filters[open]", main);
     s.theme = activeTheme;
-    main.dataset.page = !own() || (id === "overview" && (detailed || !available())) ? "standard" : id;
+    main.dataset.page = (!own() && !workspace) || (id === "overview" && (detailed || !available())) ? "standard" : id;
     render.call(this, o);
     syncTools();
     setSceneState();
     if (ready()) {
       if (s.route === "history") for (const p of all(".hist-prov-chip")) p.title = p.textContent;
-      if (own()) window.arrangeWorkspace?.(E, main, icon, x);
+      window.arrangeWorkspace?.(E, main, icon, x);
       if (keepFilters) {
         const advanced = $("details.extra-filters", main);
         if (advanced) advanced.open = true;
