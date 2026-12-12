@@ -66,9 +66,9 @@ const (
 	nifIcon   = 0x00000002
 	nifTip    = 0x00000004
 
-	mfString      = 0x00000000
-	mfSeparator   = 0x00000800
-	tpmReturnCmd  = 0x0100
+	mfString       = 0x00000000
+	mfSeparator    = 0x00000800
+	tpmReturnCmd   = 0x0100
 	tpmBottomAlign = 0x0020
 
 	idMenuStatus  = 1001
@@ -173,6 +173,9 @@ func checkTrayBinaryRestart(hwnd uintptr) {
 }
 
 func updateTrayState(action uint32) {
+	if standalone() && action == nimModify && !atlasInTray {
+		return
+	}
 	var st struct {
 		Version       string `json:"version"`
 		Health        string `json:"health"`
@@ -196,6 +199,9 @@ func updateTrayState(action uint32) {
 	}
 	currentIcon = ic
 	tip := fmt.Sprintf("EvolvMem Agent %s (%s)", st.Version, label)
+	if standalone() {
+		tip = "EvolvMem · 星云连接中心 · " + label
+	}
 	if len(tip) > 120 {
 		tip = tip[:120]
 	}
@@ -316,25 +322,48 @@ func ensureDaemonRunning(home string) {
 	_ = platform.SpawnBackgroundDaemon(bootExe, "run-daemon")
 }
 
+// The separate desktop build coexists with the installed tray and never starts a second daemon.
+var panelVariant = "tray"
+var trayClassName = "EvolvMemTrayClass"
+var atlasInTray bool
+
+func standalone() bool { return panelVariant == "desktop" }
+func hideDashboard(hwnd uintptr) {
+	if standalone() && !atlasInTray {
+		updateTrayState(nimAdd)
+		atlasInTray = true
+	}
+	procShowWindow.Call(hwnd, swHide)
+}
 func main() {
 	home := config.ClientHome()
-	showOnStart := false
+	showOnStart := standalone()
+	mutexName := "Local\\EvolvMemTrayMutex"
+	if standalone() {
+		mutexName += "Atelier"
+		trayClassName += "Atelier"
+		panelClassName += "Atelier"
+	}
 	for _, arg := range os.Args[1:] {
 		if arg == "--ensure-daemon" || arg == "--watchdog" {
-			ensureDaemonRunning(home)
+			if !standalone() {
+				ensureDaemonRunning(home)
+			}
 			return
 		}
 		if arg == "--show" {
 			showOnStart = true
 		}
 	}
-	ensureDaemonRunning(home)
+	if !standalone() {
+		ensureDaemonRunning(home)
+	}
 
 	runtime.LockOSThread()
 	initDPIAwareness()
 	initGdiplus()
 	defer shutdownGdiplus()
-	mName, _ := syscall.UTF16PtrFromString(`Local\EvolvMemTrayMutex`)
+	mName, _ := syscall.UTF16PtrFromString(mutexName)
 	mHandle, _, err := procCreateMutexW.Call(0, 1, uintptr(unsafe.Pointer(mName)))
 	if err == syscall.ERROR_ALREADY_EXISTS {
 		if mHandle != 0 {
@@ -348,10 +377,14 @@ func main() {
 
 	clientHome = home
 	trayExePath = filepath.Join(home, "evolvmem-tray.exe")
-	trayExeHash = trayFileSHA256(trayExePath)
+	if standalone() {
+		trayExePath = ""
+	} else {
+		trayExeHash = trayFileSHA256(trayExePath)
+	}
 	lastBinaryCheck = time.Now()
-	trayIconPx := systemIconSize(49, 20)  // SM_CXSMICON
-	appLargePx := systemIconSize(11, 32)  // SM_CXICON
+	trayIconPx := systemIconSize(49, 20) // SM_CXSMICON
+	appLargePx := systemIconSize(11, 32) // SM_CXICON
 	iconGreen = createBrandHIcon(trayIconPx, true, 34, 197, 94)
 	iconYellow = createBrandHIcon(trayIconPx, true, 234, 179, 8)
 	iconRed = createBrandHIcon(trayIconPx, true, 239, 68, 68)
@@ -363,7 +396,7 @@ func main() {
 	defer procDestroyIcon.Call(iconAppLarge)
 	defer procDestroyIcon.Call(iconAppSmall)
 
-	clsName, _ := syscall.UTF16PtrFromString("EvolvMemTrayClass")
+	clsName, _ := syscall.UTF16PtrFromString(trayClassName)
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		LpfnWndProc:   syscall.NewCallback(wndProc),
@@ -371,7 +404,9 @@ func main() {
 	}
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 	trayHwnd, _, _ = procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(clsName)), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-	updateTrayState(nimAdd)
+	if !standalone() {
+		updateTrayState(nimAdd)
+	}
 	defer func() {
 		var nid notifyIconDataW
 		nid.CbSize = uint32(unsafe.Sizeof(nid))
@@ -380,7 +415,7 @@ func main() {
 		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 	}()
 
-	_, _, _ = procSetTimer.Call(trayHwnd, 1, uintptr((5*time.Second).Milliseconds()), 0)
+	_, _, _ = procSetTimer.Call(trayHwnd, 1, uintptr((5 * time.Second).Milliseconds()), 0)
 	if showOnStart {
 		showDashboardWindow()
 	}

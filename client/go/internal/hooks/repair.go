@@ -1,10 +1,12 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"evolvmem/agent/internal/config"
@@ -19,7 +21,12 @@ const AgentsManagedContent = AgentsBlockMarker + `
 - Whenever you apply, verify, or disprove an experience returned by ` + "`experience_recall`" + ` or prompt/session hook injection (especially business rules or procedures without fixed shell commands), call ` + "`experience_feedback_report`" + ` with its ` + "`item_id`" + ` (and ` + "`delivery_id`" + ` when known) and outcome (` + "`success`" + `/` + "`failure`" + `/` + "`not_used`" + `) so usage counts and confidence update accurately.
 ` + AgentsBlockEnd
 
-func hookCommand(bootstrapExe, action string) string {
+func hookCommandForOS(goos, bootstrapExe, action string) string {
+	if goos == "windows" {
+		// Codex passes this line to PowerShell. A quoted path alone is a
+		// string, and double quotes would expand variables in the path.
+		return fmt.Sprintf("& '%s' hook %s", strings.ReplaceAll(bootstrapExe, "'", "''"), action)
+	}
 	if strings.ContainsAny(bootstrapExe, " \\") {
 		return fmt.Sprintf(`"%s" hook %s`, bootstrapExe, action)
 	}
@@ -59,8 +66,17 @@ func repairHooksJSON(hooksPath, bootstrapExe string) (bool, error) {
 		"description": "User lifecycle hooks, including EvolvMem.",
 		"hooks":       map[string]any{},
 	}
-	if raw, err := os.ReadFile(hooksPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		_ = json.Unmarshal(raw, &doc)
+	oldBytes, err := os.ReadFile(hooksPath)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	if len(bytes.TrimSpace(oldBytes)) > 0 {
+		if err := json.Unmarshal(oldBytes, &doc); err != nil {
+			return false, err
+		}
+		if doc == nil {
+			return false, fmt.Errorf("expected hooks configuration object")
+		}
 	}
 	hooksMap, ok := doc["hooks"].(map[string]any)
 	if !ok || hooksMap == nil {
@@ -122,7 +138,7 @@ func repairHooksJSON(hooksPath, bootstrapExe string) (bool, error) {
 
 		hookObj := map[string]any{
 			"type":    "command",
-			"command": hookCommand(bootstrapExe, spec.Action),
+			"command": hookCommandForOS(runtime.GOOS, bootstrapExe, spec.Action),
 			"timeout": spec.Timeout,
 		}
 		if spec.Status != "" {
@@ -141,13 +157,12 @@ func repairHooksJSON(hooksPath, bootstrapExe string) (bool, error) {
 	}
 	doc["hooks"] = newHooksMap
 
-	oldBytes, _ := os.ReadFile(hooksPath)
-	newBytes, err := json.MarshalIndent(doc, "", "  ")
+	// Compare the same compact representation that WriteJSONAtomic writes.
+	newBytes, err := json.Marshal(doc)
 	if err != nil {
 		return false, err
 	}
-	newBytes = append(newBytes, '\n')
-	if string(oldBytes) == string(newBytes) {
+	if bytes.Equal(oldBytes, newBytes) {
 		return false, nil
 	}
 	return true, config.WriteJSONAtomic(hooksPath, doc)
