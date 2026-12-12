@@ -1716,25 +1716,32 @@ html[data-theme="dark"] .atelier .pm-head-actions .sync-summary summary {
 .atelier #workspace-main[data-page="overview"]:has(.flying) {
   overflow: clip;
 }
-.atelier #sky .old-labels {
+.atelier .dash > .old-labels {
   position: absolute;
   inset: 0;
   width: 100%;
   pointer-events: none;
 }
-.atelier #sky.flying::before {
+.sky-flight {
+  position: absolute;
+  inset: auto 0 0;
+  overflow: hidden;
+  background: #0c0d0f;
+}
+.sky-flight :is(.sky-img, .sky-ghost) {
+  top: auto;
+}
+/* The smaller panorama would otherwise expose two hard vertical edges. */
+.sky.panorama .sky-flight .sky-img::after {
   content: "";
   position: absolute;
   inset: 0;
-  height: 100dvh;
-  z-index: -1;
-  background: #0c0d0f;
+  background: linear-gradient(90deg, #0c0d0f, transparent 9% 91%, #0c0d0f);
 }
-.atelier #sky.flying :is(.sky-img, .sky-ghost) {
-  mask-image:
-    linear-gradient(90deg, transparent, #000 12% 87%, transparent),
-    linear-gradient(transparent, #000 22% 72%, transparent);
-  mask-composite: intersect;
+/* The two sky layers already crossfade. Don't blur a moving full-screen backdrop. */
+.atelier #sky.flying ~ .split-at .sheet,
+.atelier #sky.flying .sky-breakdown {
+  backdrop-filter: none;
 }
 .atelier .dash .sheet {
   background: var(--glass-card);
@@ -1770,6 +1777,7 @@ html[data-theme="dark"] .atelier .pm-head-actions .sync-summary summary {
   background: linear-gradient(#0a0b0d 0 74%, var(--dawn) 100%);
 }
 .atelier #sky.flying {
+  background: transparent;
   overflow: visible;
   pointer-events: none;
 }
@@ -1789,7 +1797,7 @@ html[data-theme="dark"] .atelier .pm-head-actions .sync-summary summary {
 .sky-img .points {
   cursor: inherit;
 }
-.sky.condensed :is(.sky-img, .sky-ghost) {
+.sky.condensed .sky-img {
   mask-image: linear-gradient(black 0 72%, transparent 100%);
 }
 .sky.ratio .sky-img {
@@ -1797,6 +1805,8 @@ html[data-theme="dark"] .atelier .pm-head-actions .sync-summary summary {
 }
 .sky-tip {
   position: absolute;
+  top: 0;
+  left: 0;
   z-index: 8;
   pointer-events: none;
   background: #1a1c20ed;
@@ -2449,7 +2459,7 @@ html[data-theme="dark"] .atelier .pm-head-actions .sync-summary summary {
   .sky.condensed .sky-breakdown button {
     padding: 3px 5px;
   }
-  .sky.condensed :is(.sky-img, .sky-ghost) {
+  .sky.condensed .sky-img {
     mask-image: linear-gradient(black 0 65%, transparent 82%);
   }
 }

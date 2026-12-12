@@ -16,9 +16,10 @@
   <div class="diagram-flow" role="img" aria-label="选择知识库，核对权限，读取生效经验，查看详情或追溯来源">
     <div class="diagram-node"><strong>选择知识库</strong><small>按登录账号核对当前库的经验和历史权限</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
     <div class="diagram-node"><strong>读取经验</strong><small>统计全部生效记录，按更新时间为最近的 1600 条绘制亮星</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
-    <div class="diagram-node"><strong>点开亮星</strong><small>重新核对访问权和生效状态，再读取解决办法和复用原则</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <div class="diagram-node"><strong>聚焦分类或点开亮星</strong><small>重新核对访问权和生效状态，再读取解决办法和复用原则</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
     <div class="diagram-node"><strong>核实来源</strong><small>按原权限查看证据，切库或退出时清空星图和搜索结果</small></div>
   </div>
+  <p>浏览器分开绘制背景和亮星。背景只用画面尺寸、布局和配色生成。切换分类时，亮星在原位高亮，暂停动画仍可点开详情。</p>
   <p>收起星云可以查看当前库的召回趋势、项目和变更记录。项目入口按历史权限开放。搜索支持当前库的生效经验和跨项目会话。审阅、编辑和设备接入仍由各自的正式流程处理。</p>
 </section>
 <div class="principle-grid">

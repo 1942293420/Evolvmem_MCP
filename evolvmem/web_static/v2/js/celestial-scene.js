@@ -1,15 +1,16 @@
 // All layers are generated locally. The moving foreground is the only pickable layer.
 (() => {
   "use strict";
-  if (
+  // This same-origin script also renders the decorative layer in a dedicated worker.
+  const inWorker = typeof DedicatedWorkerGlobalScope !== "undefined" && self instanceof DedicatedWorkerGlobalScope;
+  if (!inWorker && (
     typeof window === "undefined" ||
     !window.document?.querySelector ||
     !window.EvolvMemV2?.isProduction?.() ||
     !window.document?.getElementById?.("workspace-main")?.classList ||
     !window.document?.getElementById?.("top-nav")?.before
-  )
-    return;
-  const tau = 2 * Math.PI;
+  )) return;
+  const tau = 2 * Math.PI, coreOffset = -0.089;
   const random = (seed) => () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
   const clamp = (v) => Math.max(0, Math.min(1, v));
   const soft = (v) => {
@@ -66,6 +67,7 @@
     c.restore();
   }
   function surface(w, h) {
+    if (inWorker) return new OffscreenCanvas(w, h);
     const s = document.createElement("canvas");
     s.width = w;
     s.height = h;
@@ -104,13 +106,13 @@
   }
   const arc = (u) => 0.69 * u * u + 0.21 * u ** 4;
   // A dyed, fine-grained sky. Domain warping keeps the wispy bands continuous at arbitrary aspect ratios.
-  function atmosphere(ctx, v, theme) {
+  function atmosphere(ctx, v, theme, preview) {
     const { w, h, open, phone, x, y, radius: R, depth: H } = v;
-    const rate = Math.min(1.22, Math.sqrt(585000 / (w * h)));
+    const rate = Math.min(1.22, Math.sqrt((preview ? 9000 : 585000) / (w * h)));
     const W = Math.round(w * rate),
       L = Math.round(h * rate),
       s = surface(W, L),
-      t = s.getContext("2d");
+      t = s.getContext("2d", { willReadFrequently: inWorker });
     const img = t.createImageData(W, L),
       px = img.data,
       r = random(45389);
@@ -166,7 +168,7 @@
   function light(col) {
     if (!lights.has(col)) {
       const s = surface(88, 88),
-        c = s.getContext("2d");
+        c = s.getContext("2d", { willReadFrequently: inWorker });
       glow(c, 44, 44, 44, 44, col, 0.28);
       glow(c, 44, 44, 18, 18, col, 0.8);
       c.fillStyle = col;
@@ -211,14 +213,14 @@
     }
     c.restore();
   }
-  function paintSky(c, v, theme) {
+  function paintSky(c, v, theme, preview = false) {
     const { w, h, x, y, radius: R, depth: H, size: k, open, phone } = v;
-    atmosphere(c, v, theme);
+    atmosphere(c, v, theme, preview);
     const r = random(2026),
       bell = () => 1.72 * (r() + r() + r() + r() - 2);
     const pal = ["#b6c7d8", "#bfd3e2", "#d6dbe2", "#d7dbe2", "#f5eddf", "#efd0a9", "#ffe9d1"];
     c.save();
-    for (let i = 0; i < Math.min(5000, (w * h) / 325); i++) {
+    for (let i = 0; i < Math.min(preview ? 400 : 5000, (w * h) / 325); i++) {
       const a = r() * w,
         b = r() * h,
         z = r() ** 5;
@@ -233,7 +235,7 @@
       }
     }
     c.globalAlpha = 1;
-    if (open && !phone) eclipse(c, w * 0.171, h * 0.298, Math.min(56, w * 0.032, h * 0.044));
+    if (open && !phone && !preview) eclipse(c, w * 0.171, h * 0.298, Math.min(56, w * 0.032, h * 0.044));
     c.globalCompositeOperation = "screen";
     // Long-exposure orbital traces, kept away from the two text baselines.
     c.save();
@@ -262,7 +264,7 @@
       glow(c, X, Y, R * 0.135, H * 0.26, z > 0.66 ? "#ffe2bd" : "#bfcfe4", z * 0.106 + 0.019);
       glow(c, X, Y, R * 0.08, H * (0.059 + 0.088 * (1 - z)), "#dddfe6", z * 0.155 + 0.01);
     }
-    const count = Math.max(8000, Math.min(54000, Math.floor((w * h) / 23)));
+    const count = preview ? 1800 : Math.max(8000, Math.min(54000, Math.floor((w * h) / 23)));
     for (let i = 0; i < count; i++) {
       const u = r() * 2 - 1,
         l = 1 - Math.abs(u),
@@ -292,7 +294,104 @@
     glow(c, x, y - H * 0.078, R * 0.34, H * 0.0045, "#ffedcb", 0.68);
     c.restore();
   }
+  if (inWorker) {
+    self.onmessage = ({ data: { view, theme, width, height, dpr } }) => {
+      const image = surface(width, height);
+      // Rasterize the 54k static stars away from the foreground GPU queue.
+      const ctx = image.getContext("2d", { willReadFrequently: true });
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      paintSky(ctx, view, theme);
+      const bitmap = image.transferToImageBitmap();
+      self.postMessage(bitmap, [bitmap]);
+    };
+    return;
+  }
+
+  const sceneURL = document.currentScript?.src;
   const textures = new Map();
+  // Keep at most the two most recent projections. Never cache the user's points.
+  function background(bg, view, theme, dpr) {
+    const { w, h, open } = view;
+    const { width, height } = bg;
+    const key = [width, height, w, h, open, theme].join(":");
+    const ctx = bg.getContext("2d");
+    const cached = textures.get(key);
+    if (cached) {
+      textures.delete(key);
+      textures.set(key, cached);
+      ctx.drawImage(cached, 0, 0);
+      return;
+    }
+    // Show the correct projection immediately, including on browsers without workers.
+    const scale = Math.min(1, Math.sqrt(115000 / (w * h)));
+    const preview = surface(Math.ceil(w * scale), Math.ceil(h * scale));
+    const draft = preview.getContext("2d", { willReadFrequently: true });
+    draft.scale(scale, scale);
+    function fallback() {
+      draft.globalCompositeOperation = "source-over";
+      paintSky(draft, view, theme, true);
+      ctx.drawImage(preview, 0, 0, width, height);
+    }
+    if (!sceneURL || !window.Worker || !window.OffscreenCanvas) {
+      fallback();
+      return;
+    }
+    draft.fillStyle = theme === "dark" ? "#090a0c" : "#1f2124";
+    draft.fillRect(0, 0, w, h);
+    glow(draft, view.x, view.y, view.radius, view.depth * 1.5, "#bfcfe4", 0.24);
+    glow(draft, view.x, view.y, view.radius * 0.38, view.depth * 0.25, "#ffeece", 0.55);
+    preview.className = "backdrop";
+    preview.setAttribute("aria-hidden", "true");
+    bg.before(preview);
+
+    let worker, fade;
+    const cancel = () => {
+      clearTimeout(timer);
+      if (worker) {
+        worker.onerror = worker.onmessage = null;
+        worker.terminate();
+        worker = null;
+      }
+      fade?.cancel();
+      preview.remove();
+    };
+    const fail = () => {
+      cancel();
+      fallback();
+    };
+    // Coalesce a drag-resize before starting the expensive full-resolution pass.
+    const timer = setTimeout(() => {
+      try {
+        worker = new Worker(sceneURL);
+        worker.onerror = fail;
+        worker.onmessage = ({ data: bitmap }) => {
+          if (!worker || !bg.isConnected) {
+            bitmap.close();
+            cancel();
+            return;
+          }
+          worker.terminate();
+          worker = null;
+          ctx.drawImage(bitmap, 0, 0);
+          if (bg.animate && !matchMedia("(prefers-reduced-motion:reduce)").matches) {
+            fade = bg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: "ease-out" });
+            fade.finished.then(() => preview.remove(), () => preview.remove());
+          } else preview.remove();
+          textures.get(key)?.close();
+          textures.set(key, bitmap);
+          if (textures.size > 2) {
+            const oldest = textures.keys().next().value;
+            textures.get(oldest).close();
+            textures.delete(oldest);
+          }
+        };
+        worker.postMessage({ view, theme, width, height, dpr });
+      } catch {
+        fail(); // Local policy can block workers.
+      }
+    }, 60);
+    return cancel;
+  }
   window.mountSky = function (panel, rows, groups, pick, initial, spaceClick) {
     const canvas = panel.querySelector(".points"),
       g = canvas.getContext("2d"),
@@ -306,36 +405,44 @@
       visible = true,
       hit = null,
       tick = 0,
-      last = 0,
+      last = null,
       handle,
       px = 0,
       py = 0,
+      targetX = 0,
+      targetY = 0,
       focus = -1,
       theme;
-    const r = random(29);
-    const dots = rows.map((row, i) => {
-      const u = (r() * 2 - 1) * 0.94,
-        z = r() + r() + r() - 1.36;
-      return {
-        row,
-        u: i === 0 ? 0 : u,
-        v:
-          i === 0
-            ? -0.089
-            : i % 6 === 0
-              ? z * 0.076
-              : Math.max(-0.44, Math.min(0.95 - 0.34 * r() - arc(u), 0.21 + z * 0.7)),
-        c: Math.max(
-          groups.findIndex((v) => v[0] === row.category),
-          0,
-        ),
-        phase: r() * tau,
-        f: r(),
-        t: r(),
-        s: 1.1 + Math.pow(r(), 3) * 2.12 + (i % 19 === 0 ? 1.15 : 0),
-      };
-    });
+    let cancelBackground, disposed = false;
+    const coarse = matchMedia("(pointer:coarse)");
+    function makeDots(rows) {
+      const r = random(29);
+      return rows.map((row, i) => {
+        const u = (r() * 2 - 1) * 0.94,
+          z = r() + r() + r() - 1.36;
+        return {
+          row,
+          u: i === 0 ? 0 : u,
+          v:
+            i === 0
+              ? coreOffset
+              : i % 6 === 0
+                ? z * 0.076
+                : Math.max(-0.44, Math.min(0.95 - 0.34 * r() - arc(u), 0.21 + z * 0.7)),
+          c: Math.max(
+            groups.findIndex((v) => v[0] === row.category),
+            0,
+          ),
+          phase: r() * tau,
+          f: r(),
+          t: r(),
+          s: 1.1 + Math.pow(r(), 3) * 2.12 + (i % 19 === 0 ? 1.15 : 0),
+        };
+      });
+    }
+    let dots = makeDots(rows);
     function resize() {
+      if (disposed) return;
       const w = canvas.clientWidth,
         h = canvas.clientHeight,
         open = panel.classList.contains("panorama"),
@@ -344,32 +451,20 @@
       theme = mode;
       view = frame(w, h, open);
       const dpr = Math.min(2, devicePixelRatio || 1, Math.sqrt(5500000 / (w * h)));
-      canvas.width = bg.width = Math.round(w * dpr);
-      canvas.height = bg.height = Math.round(h * dpr);
-      g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const c = bg.getContext("2d");
-      c.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const key = [w, h, dpr, open, theme].join(":");
-      if (textures.has(key)) {
-        const cached = textures.get(key);
-        textures.delete(key);
-        textures.set(key, cached);
-        c.drawImage(cached, 0, 0, w, h);
-      } else {
-        const s = surface(bg.width, bg.height),
-          ctx = s.getContext("2d");
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        paintSky(ctx, view, theme);
-        c.drawImage(s, 0, 0, w, h);
-        textures.set(key, s);
-        if (textures.size > 2) textures.delete(textures.keys().next().value);
-      }
+      const pointDpr = Math.min(dpr, Math.sqrt(2400000 / (w * h)));
+      bg.width = Math.round(w * dpr);
+      bg.height = Math.round(h * dpr);
+      canvas.width = Math.round(w * pointDpr);
+      canvas.height = Math.round(h * pointDpr);
+      g.setTransform(pointDpr, 0, 0, pointDpr, 0, 0);
+      cancelBackground?.();
+      cancelBackground = background(bg, view, theme, dpr);
       hit = null;
       tip.hidden = true;
       paint();
     }
     function paint() {
-      if (!view) return;
+      if (!view || disposed) return;
       const { w, h, x: x0, y: y0, size: k, radius: R, depth: H } = view;
       g.clearRect(0, 0, w, h);
       g.globalCompositeOperation = "source-over";
@@ -403,18 +498,21 @@
       });
       g.globalAlpha = 1;
     }
-    let disposed = false;
     function schedule() {
       if (disposed || paused || !visible || document.hidden || !canvas.isConnected) {
         cancelAnimationFrame(handle);
         handle = null;
-        last = 0;
+        last = null;
       } else if (handle == null) handle = requestAnimationFrame(run);
     }
     function run(now) {
       handle = null;
-      if (!disposed && canvas.isConnected && !paused && visible && !document.hidden && now - last >= 33) {
-        tick += Math.min(60, now - last) * 0.00068;
+      if (!disposed && canvas.isConnected && !paused && visible && !document.hidden) {
+        const dt = last === null ? 0 : Math.min(50, now - last);
+        const follow = 1 - Math.exp(-dt / 68);
+        px += (targetX - px) * follow;
+        py += (targetY - py) * follow;
+        tick += dt * 0.00068;
         paint();
         last = now;
       }
@@ -424,42 +522,44 @@
       if (!view || panel.classList.contains("ratio")) return;
       const { w, h } = view;
       if (!paused) {
-        px = (x / w - 0.5) * 11;
-        py = (y / h - 0.5) * 9;
+        targetX = (x / w - 0.5) * 11;
+        targetY = (y / h - 0.5) * 9;
       }
       let closest = null,
-        dist = matchMedia("(pointer:coarse)").matches ? 13 : 10;
+        dist = coarse.matches ? 169 : 100;
       for (let d of dots) {
         if (focus >= 0 && d.c !== focus) continue;
-        const v = Math.hypot(d.X - x, d.Y - y) * (d === dots[0] ? 0.46 : 1);
+        const dx = d.X - x, dy = d.Y - y;
+        const v = (dx * dx + dy * dy) * (d === dots[0] ? 0.46 ** 2 : 1);
         if (v < dist) {
           closest = d;
           dist = v;
         }
       }
+      const changed = hit !== closest;
       hit = closest;
       canvas.style.cursor = hit ? "pointer" : view.open ? "zoom-out" : "zoom-in";
       tip.hidden = !hit;
       if (hit) {
-        tip.children[0].textContent = hit.row.category;
-        tip.children[0].style.color = groups[hit.c][2];
-        tip.children[1].textContent = hit.row.problem;
-        tip.style.left = Math.max(8, Math.min(x - 104, w - tip.offsetWidth - 10)) + "px";
-        tip.style.top =
-          Math.max(
-            10,
-            y > tip.offsetHeight + 98 ? y - tip.offsetHeight - 16 : Math.min(h - tip.offsetHeight - 10, y + 20),
-          ) + "px";
+        if (changed) {
+          tip.children[0].textContent = hit.row.category;
+          tip.children[0].style.color = groups[hit.c][2];
+          tip.children[1].textContent = hit.row.problem;
+        }
+        const tw = tip.offsetWidth, th = tip.offsetHeight;
+        const left = Math.max(8, Math.min(x - 104, w - tw - 10));
+        const top = Math.max(10, y > th + 98 ? y - th - 16 : Math.min(h - th - 10, y + 20));
+        tip.style.transform = "translate(" + left + "px," + top + "px)";
       }
-      if (paused) paint();
+      if (paused && changed) paint();
       return hit;
     }
     canvas.onpointermove = (e) => hover(e.offsetX, e.offsetY);
     canvas.onpointerleave = () => {
       hit = null;
       tip.hidden = true;
-      px = py = 0;
-      paint();
+      targetX = targetY = 0;
+      if (paused) paint();
     };
     canvas.onclick = (e) => {
       const d = hover(e.offsetX, e.offsetY);
@@ -482,6 +582,7 @@
     return {
       stop() {
         disposed = true;
+        cancelBackground?.();
         document.removeEventListener("visibilitychange", schedule);
         observer.disconnect();
         vis.disconnect();
@@ -490,15 +591,29 @@
         bg.remove();
       },
       resize,
-      anchor: () => view,
+      anchor: () => view && ({ x: view.x, y: view.y + coreOffset * view.depth, radius: view.radius }),
+      update(nextRows, category, still) {
+        if (rows !== nextRows) {
+          rows = nextRows;
+          dots = makeDots(rows);
+        }
+        hit = null;
+        tip.hidden = true;
+        focus = category;
+        paused = still;
+        schedule();
+        paint();
+      },
       focus(c) {
+        if (focus === c) return;
+        hit = null;
+        tip.hidden = true;
         focus = c;
         paint();
       },
       pause(v) {
         paused = v;
         schedule();
-        paint();
       },
     };
   };

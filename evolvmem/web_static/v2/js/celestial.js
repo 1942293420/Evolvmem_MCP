@@ -267,20 +267,39 @@
     const move = !prefersStill() && el.animate;
     const scene = $(".sky-img", el),
       origin = mounted?.anchor();
-    let ghost, oldLabels;
+    let ghost, oldLabels, viewport;
     if (move) {
       changing = true;
       el.classList.add("flying");
       ghost = D.createElement("canvas");
       ghost.className = "sky-ghost";
       ghost.style.height = oldH + "px";
-      const a = $("canvas", scene);
+      // Animate frozen projections on the compositor, without repainting every star.
+      mounted?.pause(true);
+      const a = $(".points", scene);
       ghost.width = a.width;
       ghost.height = a.height;
       const ctx = ghost.getContext("2d");
       for (const layer of all("canvas", scene))
         if (layer.width) ctx.drawImage(layer, 0, 0, ghost.width, ghost.height);
-      scene.before(ghost);
+      // Bake the edge into the outgoing snapshot once instead of masking it each frame.
+      const edge = ctx.createLinearGradient(0, 0, open ? 0 : ghost.width, open ? ghost.height : 0);
+      if (open) {
+        edge.addColorStop(0.72, "#000");
+        edge.addColorStop(1, "transparent");
+      } else {
+        edge.addColorStop(0, "transparent");
+        edge.addColorStop(0.09, "#000");
+        edge.addColorStop(0.91, "#000");
+        edge.addColorStop(1, "transparent");
+      }
+      ctx.globalCompositeOperation = "destination-in";
+      ctx.fillStyle = edge;
+      ctx.fillRect(0, 0, ghost.width, ghost.height);
+      viewport = D.createElement("div");
+      viewport.className = "sky-flight";
+      scene.before(viewport);
+      viewport.append(ghost, scene);
       // Keep both label layouts intact while the four columns fold into two.
       oldLabels = D.createElement("div");
       oldLabels.className = "sky old-labels " + (open ? "condensed" : "panorama");
@@ -288,7 +307,8 @@
       oldLabels.inert = true;
       oldLabels.setAttribute("aria-hidden", "true");
       oldLabels.append($(".sky-key", el).cloneNode(true));
-      el.append(oldLabels);
+      // A sibling keeps the outgoing labels out of the new layout's selectors.
+      el.after(oldLabels);
     }
     immersive = open;
     el.classList.toggle("panorama", open);
@@ -301,15 +321,21 @@
       return;
     }
     const endH = el.offsetHeight,
-      ms = 820,
+      ms = 560,
       ease = "cubic-bezier(.22,.79,.24,1)",
       opts = { duration: ms, easing: ease };
+    // Slide a fixed overflow edge with the dashboard. Counter its offset on
+    // both projections so the central star follows a single uninterrupted path.
+    const delta = oldH - endH;
+    viewport.style.height = Math.max(oldH, endH) + "px";
+    scene.style.height = endH + "px";
     const now = tracked.map((b) => b.getBoundingClientRect());
     const effects = [];
     const shift = open ? 18 : -18;
+    const exitY = open ? shift : -delta * 0.45;
     effects.push(
       oldLabels
-        .animate([{ opacity: 1 }, { opacity: 0, transform: "translateY(" + shift + "px)" }], {
+        .animate([{ opacity: 1 }, { opacity: 0, transform: "translateY(" + exitY + "px)" }], {
           duration: 145,
           fill: "both",
         })
@@ -322,7 +348,7 @@
             { opacity: 0, translate: "0 " + -shift + "px" },
             { opacity: 1, translate: "0 0" },
           ],
-          { delay: 265, duration: 345, easing: ease, fill: "backwards" },
+          { delay: 155, duration: 260, easing: ease, fill: "backwards" },
         )
         .finished.catch(() => {}),
     );
@@ -349,28 +375,31 @@
     const scale = dest && origin ? dest.radius / origin.radius : 1;
     ghost.style.transformOrigin = (origin?.x || 0) + "px " + (origin?.y || 0) + "px";
     scene.style.transformOrigin = (dest?.x || 0) + "px " + (dest?.y || 0) + "px";
+    animate(viewport, { transform: "translateY(" + delta + "px)" }, { transform: "none" });
+    const opacity = cache.graph === "stars" ? 1 : 0.42;
     animate(
       ghost,
-      { transform: "none", opacity: 1 },
-      { transform: "translate(" + dx + "px," + dy + "px) scale(" + scale + ")", opacity: 0 },
+      { transform: "none", opacity },
+      { transform: "translate(" + dx + "px," + (dy + delta) + "px) scale(" + scale + ")", opacity: 0 },
     );
     animate(
       scene,
       {
-        transform: "translate(" + -dx / scale + "px," + -dy / scale + "px) scale(" + 1 / scale + ")",
+        transform: "translate(" + -dx + "px," + (-dy - delta) + "px) scale(" + 1 / scale + ")",
         opacity: 0,
       },
-      { transform: "none", opacity: 1 },
+      { transform: "none", opacity },
     );
-    animate(el, { clipPath: "inset(0 0 " + (endH - oldH) + "px 0)" }, { clipPath: "inset(0 0 0 0)" });
     for (const row of all(".split-at", main))
-      animate(row, { transform: "translateY(" + (oldH - endH) + "px)" }, { transform: "none" });
+      animate(row, { transform: "translateY(" + delta + "px)" }, { transform: "none" });
     Promise.all(effects).then(() => {
       changing = false;
       el.classList.remove("flying");
-      ghost.remove();
+      scene.style.height = "";
+      viewport.replaceWith(scene);
       oldLabels.remove();
       scene.style.transformOrigin = "";
+      if (el.isConnected) mounted?.pause(cache.paused || cache.graph !== "stars");
     });
   }
   main.addEventListener("scroll", () => body.classList.toggle("past-sky", !!$("#sky") && main.scrollTop > 24), {
@@ -630,8 +659,20 @@
   function repaintSky() {
     const a = $("#sky");
     if (!a) return;
-    a.outerHTML = skyMarkup();
-    bindSky();
+    if (!mounted || !a.contains(boundCanvas)) {
+      a.outerHTML = skyMarkup();
+      bindSky();
+      return;
+    }
+    // Data and mode changes leave the current projection and its worker intact.
+    const tpl = D.createElement("template");
+    tpl.innerHTML = skyMarkup();
+    const fresh = tpl.content.firstElementChild;
+    a.classList.toggle("ratio", cache.graph !== "stars");
+    for (const child of [...a.children]) if (!child.classList.contains("sky-img")) child.remove();
+    $(".sky-img", fresh).remove();
+    a.append(...fresh.children);
+    mounted.update(cache.sky || [], cache.focus, cache.paused || cache.graph !== "stars");
   }
   function repaintTrend() {
     const panel = $(".trend");
@@ -1171,12 +1212,22 @@
     if (at === "menu") menu(!body.classList.contains("flyout"));
     if (at === "sync") refresh(true);
     if (at === "graph") {
+      if (cache.graph === b.dataset.mode || changing) return;
       cache.graph = b.dataset.mode;
       repaintSky();
     }
     if (at === "focus") {
       cache.focus = cache.focus === i ? -1 : i;
-      repaintSky();
+      const f = cache.focus, total = $("#sky .sky-total");
+      for (const button of all("#sky .sky-key [data-at=focus]")) {
+        const active = +button.dataset.index === f;
+        button.classList.toggle("picked", active);
+        button.setAttribute("aria-pressed", String(active));
+      }
+      total.dataset.index = f;
+      $("strong", total).textContent = fmt(f < 0 ? E.state.liveMetrics.active_notes : countOf(groups[f][0]));
+      $("span", total).textContent = "条" + (f < 0 ? "生效经验" : groups[f][0]);
+      mounted?.focus(f);
     }
     if (at === "category") {
       s.expFilters = {
