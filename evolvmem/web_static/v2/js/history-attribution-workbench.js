@@ -334,8 +334,8 @@
     const activeTarget = s.attrActiveTarget || (items[0] && items[0].project) || "";
     const createBar = canWrite
       ? `<div class="attr-drop-create" data-drop-create="1">
-          <span>✨ 将左侧目录或项目拖到这里，直接创建新业务项目并自动归入</span>
-          <button type="button" class="btn btn-sm" data-act="attr-open-create">+ 新建业务项目</button>
+          <span>拖到这里创建项目并归入</span>
+          <button type="button" class="btn btn-primary btn-sm" data-act="attr-open-create">+ 新建业务项目</button>
         </div>`
       : "";
 
@@ -411,7 +411,6 @@
 
       const dropDock = canWrite
         ? `<div class="attr-drop-dock">
-            <div class="attr-drop-idle">将左侧项目、工作区目录或散落会话拖放到此卡片</div>
             <div class="attr-drop-ws-slot" data-drop-zone="bind_workspace">📁 松手绑定目录到「${esc(titleText)}」</div>
             <div class="attr-drop-block-slot" data-drop-zone="assign_blocks">💬 松手认领散落会话到「${esc(titleText)}」</div>
             <div class="attr-drop-proj-slots">
@@ -438,7 +437,7 @@
             </div>
           </div>
           <div class="attr-target-btns">
-            ${canWrite ? `<button type="button" class="btn btn-ghost btn-sm" data-act="attr-scan-for-target" data-key="${esc(p.project)}" title="扫描可能属于该项目的散落会话">🔍 扫描</button>` : ""}
+            ${canWrite ? `<button type="button" class="btn btn-ghost btn-sm" data-act="attr-scan-for-target" data-key="${esc(p.project)}" title="扫描可能属于该项目的散落会话">扫描</button>` : ""}
             ${canWrite ? `<button type="button" class="btn btn-ghost btn-sm" data-act="attr-open-rename" data-key="${esc(p.project)}" data-name="${esc(titleText)}">重命名</button>` : ""}
             <button type="button" class="btn btn-ghost btn-sm" data-act="attr-jump-browse" data-key="${esc(p.project)}">看会话 →</button>
           </div>
@@ -452,10 +451,11 @@
           ${claimed.length ? `<span class="attr-kpi-tag">${claimed.length} 认领会话</span>` : ""}
         </div>
         ${dropDock}
-        ${wsChips}
-        ${aliasChips}
-        ${childChips}
-        ${claimedChips}
+        ${wsChips || aliasChips || childChips || claimedChips
+          ? `<details class="attr-relations"><summary data-act="attr-inspect">归属明细</summary>
+              ${wsChips}${aliasChips}${childChips}${claimedChips}
+            </details>`
+          : ""}
       </article>`;
     }).join("");
 
@@ -474,7 +474,7 @@
       return `<section class="attr-wb">
         <div class="attr-wb-head">
           <div class="attr-wb-title-block">
-            <div class="attr-wb-title-row"><h2>业务项目归属编排工作台</h2></div>
+            <div class="attr-wb-title-row"><h2>项目归属</h2></div>
             <p class="attr-wb-tip">正在读取全部业务项目、工作区目录与已生效归属规则…</p>
           </div>
           <div class="attr-wb-actions">
@@ -548,7 +548,7 @@
            <button type="button" class="btn btn-primary btn-sm" data-act="attr-run-scan" ${s.attrScanLoading ? "disabled" : ""}>${s.attrScanLoading ? "扫描中…" : "🔍 重新扫描"}</button>
          </div>`
       : `<div class="attr-search-row">
-           <input type="search" id="attr-left-q" class="attr-search-input" value="${esc(s.attrLeftQuery)}" placeholder="${isWsTab ? "搜索目录名或完整路径（如 Evolvmem、蓝鲸）…" : "搜索散落项目名、Key 或来源目录…"}" aria-label="筛选来源池" />
+           <input type="search" id="attr-left-q" class="attr-search-input" value="${esc(s.attrLeftQuery)}" placeholder="${isWsTab ? "搜索目录名或完整路径（如 Evolvmem、蓝鲸）…" : "搜索项目、标识或来源目录"}" aria-label="筛选来源池" />
            <button type="button" class="btn btn-ghost btn-sm" data-act="attr-left-sort" title="切换排序方式">${s.attrLeftSort === "name" ? "按名称 ↑" : "按会话数 ↓"}</button>
          </div>`;
 
@@ -556,7 +556,7 @@
       <div class="attr-wb-head">
         <div class="attr-wb-title-block">
           <div class="attr-wb-title-row">
-            <h2>业务项目归属编排工作台</h2>
+            <h2>项目归属</h2>
             <div class="attr-wb-stats">
               <span class="attr-stat-pill">业务项目 <strong>${allProjs.length}</strong></span>
               <span class="attr-stat-pill">未绑目录 <strong>${unboundWsCount}</strong> / ${allWs.length}</span>
@@ -565,11 +565,12 @@
               <span class="attr-stat-pill is-brand">已认领会话 <strong>${rules.block_overrides_count || 0}</strong></span>
             </div>
           </div>
-          <p class="attr-wb-tip">从左侧直接把<strong>散落项目</strong>、<strong>工作区目录</strong>或<strong>扫描出的散落会话</strong>拖到右侧<strong>正式业务项目</strong>卡片上；合并/移动同步更新数据库归属表（支持在「项目管理 → 迁移审计」一键撤回），绝不改动磁盘 CAS 物理文件。</p>
+          <p class="attr-wb-tip">${canWrite
+            ? "将待整理项拖到目标项目，或勾选后批量归入。可在项目管理的迁移审计中撤回。"
+            : "当前为只读视图。展开归属明细，查看目录、别名、子项目与已认领会话。"}</p>
         </div>
         <div class="attr-wb-actions">
           <button type="button" class="btn btn-sm" data-act="goto-tab" data-route="projects">← 项目管理</button>
-          ${canWrite ? '<button type="button" class="btn btn-primary btn-sm" data-act="attr-open-create">+ 新建正式项目</button>' : ""}
           <button type="button" class="btn btn-sm" data-act="hist-subtab" data-sub="browse">返回会话浏览</button>
         </div>
       </div>
@@ -579,13 +580,13 @@
           <div class="attr-pane-head">
             <div class="attr-pane-head-row">
               <div class="attr-pane-title">
-                <span>待整理来源池</span>
+                <span>待整理</span>
                 <span id="attr-left-count" class="attr-pane-count">${leftRes.count} 项</span>
               </div>
               <div class="attr-seg" role="group" aria-label="来源池类型">
                 <button type="button" class="attr-seg-btn ${!isWsTab && !isScatTab ? "active" : ""}" data-act="attr-left-tab" data-val="projects">散落项目 <span class="attr-seg-num">${allProjs.length}</span></button>
                 <button type="button" class="attr-seg-btn ${isWsTab ? "active" : ""}" data-act="attr-left-tab" data-val="workspaces">工作区目录 <span class="attr-seg-num">${allWs.length}</span></button>
-                <button type="button" class="attr-seg-btn ${isScatTab ? "active" : ""}" data-act="attr-left-tab" data-val="scattered">🔍 散落会话扫描</button>
+                <button type="button" class="attr-seg-btn ${isScatTab ? "active" : ""}" data-act="attr-left-tab" data-val="scattered">散落会话</button>
               </div>
             </div>
             ${leftSearchRow}
@@ -608,11 +609,11 @@
           <div class="attr-pane-head">
             <div class="attr-pane-head-row">
               <div class="attr-pane-title">
-                <span>业务项目容器（拖放目标区）</span>
+                <span>目标项目</span>
                 <span id="attr-right-count" class="attr-pane-count">${rightRes.count} 个</span>
               </div>
-              <div class="attr-drop-mode">
-                <span>拖入项目默认：</span>
+              <div class="attr-drop-mode" ${canWrite ? "" : "hidden"}>
+                <span>默认操作</span>
                 <div class="attr-seg" role="group" aria-label="拖入项目默认模式">
                   <button type="button" class="attr-seg-btn ${s.attrDropMode !== "child" ? "active" : ""}" data-act="attr-drop-mode" data-val="alias">合并别名</button>
                   <button type="button" class="attr-seg-btn ${s.attrDropMode === "child" ? "active" : ""}" data-act="attr-drop-mode" data-val="child">挂子项目</button>
@@ -620,7 +621,7 @@
               </div>
             </div>
             <div class="attr-search-row">
-              <input type="search" id="attr-right-q" class="attr-search-input" value="${esc(s.attrRightQuery)}" placeholder="搜索任意目标业务项目（支持全部 ${allProjs.length} 个项目、别名、已绑目录）…" aria-label="筛选目标业务项目" />
+              <input type="search" id="attr-right-q" class="attr-search-input" value="${esc(s.attrRightQuery)}" placeholder="搜索项目、别名或绑定目录" aria-label="筛选目标业务项目" />
             </div>
             <div class="attr-filter-bar">
               <div class="attr-filter-pills">
@@ -628,7 +629,6 @@
                   return `<button type="button" class="attr-pill ${s.attrRightFilter === f[0] ? "active" : ""}" data-act="attr-right-filter" data-val="${f[0]}">${esc(f[1])}</button>`;
                 }).join("")}
               </div>
-              <span class="muted" style="font-size:11.6px">拖动项目时卡片内会同时亮起「合并别名」和「挂子项目」两个落点</span>
             </div>
           </div>
           <div id="attr-right-list" class="attr-pane-scroll">${rightRes.html}</div>

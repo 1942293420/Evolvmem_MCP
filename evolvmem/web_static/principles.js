@@ -15,12 +15,15 @@
   <h2 id="celestial-workflow">记忆星云如何连接经验和会话</h2>
   <p>顶部的天体帮助识别九个页面。首页星图中的亮星可以点开，背景星尘只提供视觉参照。位置和亮度不代表相关性或经验质量。</p>
   <div class="diagram-flow" role="img" aria-label="选择知识库，核对权限，读取生效经验，查看详情或追溯来源">
-    <div class="diagram-node"><strong>选择知识库</strong><small>按登录账号核对当前库的经验和历史权限</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+    <div class="diagram-node"><strong>选择知识库</strong><small>主库和成员库使用同一星图，分别核对经验和历史权限</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
     <div class="diagram-node"><strong>读取经验</strong><small>统计全部生效记录，按更新时间为最近的 1600 条绘制亮星</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
     <div class="diagram-node"><strong>聚焦分类或点开亮星</strong><small>重新核对访问权和生效状态，再读取解决办法和复用原则</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
     <div class="diagram-node"><strong>核实来源</strong><small>按原权限查看证据，切库或退出时清空星图和搜索结果</small></div>
   </div>
   <p>浏览器分开绘制背景和亮星。背景只用画面尺寸、布局和配色生成。切换分类时，亮星在原位高亮，暂停动画仍可点开详情。</p>
+  <p>查看成员库时，先核对星图上方的成员名与只读范围。只有历史权限时，首页提供会话和项目入口。返回主库后重新读取自己的数据。</p>
+  <p>在归属编排中，先选待整理内容，再指定目标项目。展开归属明细可查看目录、别名、子项目和已认领会话。技能库优先显示已有中文说明，原名仍可搜索。</p>
+  <p>管理员在权限页分别查看成员接入、跨库授权和客户端管理。授权方向由查看人指向资料所属人，经验和历史可分别设置。</p>
   <p>收起星云可以查看当前库的召回趋势、项目和变更记录。项目入口按历史权限开放。搜索支持当前库的生效经验和跨项目会话。审阅、编辑和设备接入仍由各自的正式流程处理。</p>
 </section>
 <div class="principle-grid">
