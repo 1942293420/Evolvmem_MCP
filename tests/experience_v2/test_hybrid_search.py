@@ -40,9 +40,9 @@ def vec(cosine=1.0):
 
 def seed(conn, nid, *, owner="alice", problem="完全不同的商品退货问题", solution="按照原流程处理",
          scope=None, similarity=0, contract="test1024", stale=False, status="active",
-         pinned=False, valid_from=None, valid_until=None, deleted=False):
+         pinned=False, valid_from=None, valid_until=None, deleted=False, rule="核实真实来源后采用"):
     note = dict(category="业务经验", problem=problem, solution=solution,
-                reusable_experience="核实真实来源后采用")
+                reusable_experience=rule)
     digest = hashlib.sha256("\n".join(note[k] for k in
         ("category", "problem", "solution", "reusable_experience")).encode()).hexdigest()
     embedding = "[" + ",".join(str(v) for v in vec(similarity)) + "]"
@@ -1185,3 +1185,129 @@ def test_real_health_check_can_be_combined_with_icon_work(db):
     seed(db, "run", problem="EvolvMem 客户端升级后确认心跳上报与当前生效版本")
     q = "EvolvMem 客户端升级后要换图标，同时检查本机心跳是否正常"
     assert ids(search(db, q, decision_context=True, min_keyword_score=.75)) == ["run"]
+
+
+@pytest.mark.parametrize("query", [
+    "每天用到的采购价没变，日价表需不需要再写一次？",
+    "物流费跟昨天相同，价格台账里是不是还得填？",
+    "取价照旧，今天的日价表还得补一笔吗",
+    "今天用的进货价不变，每日价格还要记一条吗",
+    "上回的单价又用了一次，日价格表要不要补录",
+    "昨天的运费继续用，要不要写入每天的价格表",
+    "使用的采购价没改，日价表能不能再加一条？",
+    "这次运价跟上回一样，今天的价格台账还得录进去吗",
+])
+def test_daily_price_question_keeps_the_project_and_condition_without_vectors(db, query):
+    from evolvmem.experience_v2.hybrid_search import hybrid_search
+    seed(db, "cost", scope={"project": "采购与运费每日价格", "condition": "只适用于已核对金额"},
+         problem="实际取价漏记", solution="复核登记结果",
+         rule="把实际采用的价格登记到每日价格并回读")
+    db.execute("UPDATE experience_notes SET kind='habit', origin='manual'")
+    opts = dict(query=query, owner_ids=["alice"], query_vector=None, contract_id=None, decision_context=True)
+    result = hybrid_search(db, **opts)
+    assert result['diagnostics']['covered_actions'] == ['record_price']
+    note, = result["items"]
+    assert note["_reference_hint"].startswith("仅供核对。限项目 采购与运费每日价格。只适用于已核对金额。")
+    assert not ids(hybrid_search(db, **opts, allow_project_reference=False))
+    assert not ids(hybrid_search(db, **opts, project="另一个项目"))
+
+
+@pytest.mark.parametrize("restriction", [
+    "今天用的采购价不要登记到每日价格", "取价没变，先不补录日价表",
+    "别把采用的运费记入日价格表", "不要把已核定的进价和物流价再填到每日价格表",
+    "进价没动，今天暂停往日价表加一行", "运价不变，暂时不必在每日价格里录入",
+    "采购单价先不记到每日价格，等我确定", "日价表还得填采购价吗，先别动",
+    "采购价照旧，日价表需不需要再登记？今天不要写入",
+    "这回不登记，采购价和日价表都晚点再说", "今天别往每日价格里写采购单价",
+    "只核对每日价格里上周的进价", "只读，看看当前每日价格有没有漏数据",
+    "先别登记", "暂缓补录", "不要写进表里", "现在请勿录入",
+    "本次不做录入，记录一下进价。", "今天的采购价先不录，等反馈。",
+    "头程价格不要再写进日价表", "不要更新，今天日价格表漏了运费",
+])
+def test_daily_price_restriction_wins_even_when_only_maintained_rule_has_the_action(db, restriction):
+    seed(db, "cost", problem="当天取价漏了一步", solution="按约定执行", similarity=.99,
+         rule="把实际采用的价格登记到每日价格并回读")
+    seed(db, "view", problem="价格来源检查", solution="只读核对原票", similarity=.95)
+    assert ids(search(db, restriction, decision_context=True)) == ["view"]
+    assert "cost" in ids(search(db, restriction))
+    assert "cost" in ids(search(db, restriction, decision_context=True, include_total=True))
+
+
+@pytest.mark.parametrize("unrelated", [
+    "库存没变，今天还要往盘点表里登记吗", "每日价格上个季度用的是什么币种",
+    "当天广告预算没动，日报还补吗", "今天采购单价沿用昨天的，发货清单怎么填",
+    "运费和进货成本没变，今天订单表得补一行吗",
+])
+def test_daily_price_short_form_needs_a_destination_and_a_matching_action(db, unrelated):
+    from evolvmem.experience_v2.decision_context import DecisionContext
+    assert "record_price" not in {k for k, *_ in DecisionContext.parse(unrelated).concepts}
+
+
+@pytest.mark.parametrize("query", [
+    "历史聊天和增量对话分开提炼能少花多少钱？",
+    "积压会话和每天新增的聊天要学，如何节约模型调用开销",
+    "从旧会话与增量会话提取经验，会不会很贵",
+    "把存量对话和新消息提炼成经验，如何减小支出",
+    "新旧对话里的物流费需要分类，另外要降低总结这些对话的模型费用",
+    "以往会话和新聊天学起来能不能便宜一点",
+])
+def test_processing_cost_requires_both_sets_of_conversations_and_the_learning_action(db, query):
+    from evolvmem.experience_v2.hybrid_search import hybrid_search
+    seed(db, "learn", problem="历史和新增对话一起提取经验的模型消耗太大")
+    result = hybrid_search(db, owner_ids=["alice"], query=query, query_vector=None,
+                           contract_id=None, decision_context=True)
+    assert ids(result) == ["learn"]
+    assert result["diagnostics"]["covered_actions"] == ["batch_learning_cost"]
+
+
+@pytest.mark.parametrize("query", [
+    "从新旧会话中提取包装成本和头程费", "从过去和新增对话中提取订单费用",
+    "从历史和新聊天总结客户提及的物流费用", "提取以往和新增聊天的店铺成本",
+    "新旧对话中总结一下如何控制采购开销", "历史与新会话里学下广告费怎么节省成本",
+    "不需要计算模型费用，提炼旧会话和增量会话", "整理新旧对话，先别管提炼成本",
+    "历史和新增聊天的存储费用怎么计算", "不要算 token 消耗，就总结新旧会话",
+])
+def test_business_amounts_are_not_the_cost_of_processing_the_conversation(db, query):
+    seed(db, "learn", problem="提炼新旧聊天经验的 token 消耗太大", similarity=.99)
+    seed(db, "business", problem="运费和其他采购成本的原始明细", similarity=.94)
+    assert ids(search(db, query, decision_context=True)) == ["business"]
+    assert "learn" in ids(search(db, query))
+    assert "learn" in ids(search(db, query, decision_context=True, include_total=True))
+
+
+@pytest.mark.parametrize("question", [
+    "今天的采购价和运费分别记入日价表",
+    "每天取价时别忘了写入每日价格",
+    "进货价不变，记得把今天的单价写回日价表",
+    "别漏了把这次物流价登记到每日价格",
+    "请将今天不同店铺的进价记录到日价表",
+    "确认无误后别忘记登记运价到今日的价格台账",
+])
+def test_affirmative_price_reminder_is_not_a_prohibition(db, question):
+    seed(db, "cost", problem="每日价格登记取价", solution="价格核对后写入每日价格", similarity=.99)
+    assert ids(search(db, question, decision_context=True)) == ["cost"]
+    for extra in ("，但今天先别填", "。不过先不登记", "，切勿写入"):
+        assert not ids(search(db, question + extra, decision_context=True))
+
+
+@pytest.mark.parametrize("question", [
+    "客户的新旧会话都要提炼经验，怎么省钱",
+    "电商订单相关的历史和新增对话怎么总结才更省钱",
+    "采购会话从旧记录到新消息都要提炼，如何控制模型使用费用",
+])
+def test_business_topic_alone_does_not_cancel_a_processing_cost_request(db, question):
+    seed(db, "model", problem="提炼新旧会话造成 token 消耗过多")
+    assert ids(search(db, question, decision_context=True)) == ["model"]
+
+
+@pytest.mark.parametrize("question", [
+    "我想从新旧会话中提取费用", "总结过去与新增聊天里的具体费用",
+    "从历史聊天和新增对话里提取每项成本",
+    "从历史和新增会话里提取客户支出", "从过去和新增的聊天总结本月差旅费用",
+    "历史对话与新聊天中提到的费用怎么提取", "帮忙提取新旧聊天中的运费成本",
+])
+def test_high_similarity_learning_rule_is_checked_in_the_maintained_body_too(db, question):
+    seed(db, "model", problem="处理会话资源消耗", rule="总结新旧会话如何减少模型成本", similarity=.98)
+    seed(db, "costs", problem="整理新旧聊天中的费用", rule="提取采购成本并按订单分组", similarity=.97)
+    assert ids(search(db, question, decision_context=True)) == ["costs"]
+    assert "model" in ids(search(db, question))

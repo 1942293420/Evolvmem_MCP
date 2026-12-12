@@ -138,12 +138,13 @@
     <h3>从客户端召回到实际效果</h3>
     <p>启动会话时先给目录、任务入口和限量置顶规则。提问或工具报错时，再按权限、项目和当前动作筛选经验。只读核查、暂缓写入或暂不发送的要求会影响自动提示。命中后先给线索，正文按需展开。手动检索仍能查找有权阅读的其他经验。</p>
     <div class="diagram-flow" role="img" aria-label="召回实效的五个阶段">
-      <div class="diagram-node"><strong>检索命中</strong><small>记录触发通道、顺位和匹配分数</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>检索命中</strong><small>按问题、实际做法和本次限制筛选</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>核对交付</strong><small>客户端完整写出后回执，缺回执单列</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>归因核验</strong><small>按回执找到当轮答复，核对后续操作或反馈</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>实际采纳</strong><small>有依据确认 AI 使用了经验</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>真正帮到</strong><small>已采纳并取得成功结果</small></div>
     </div>
+    <p>问“进价没变，日价表还要再记一笔吗”时，系统会查找适用的取价规则。加上“今天先别登记”后，会过滤需要写入的做法。问“从聊天里提取采购成本”时，也会避开计算模型开销的建议。提示只提供参考，实际操作仍以本次授权为准。</p>
     <p>Codex 有时会先记下提示，再记下提问。遇到这种情况，系统会在紧接着的问答里核对经验编号和投递编号。只有唯一匹配的原生提示才能用于关联。用户引用的文字、重复的回执都不能代替这项核对。答复已结束，但找不到操作结果或用户反馈时，效果仍然未知。</p>
     <p>在控制台的<a href="/#recall-analytics">召回实效</a>页，可切换查看自己的 AI 收到的经验和本库经验的使用情况，并通过「三层披露与召回系数动态调参」面板实时调整 L0 置顶上限以及各 L1/MCP 通道的向量/词匹配阈值、冷却与单会话上限（保存即生效，客户端随心跳同步）；全站所有项目下拉选择器（召回实效、经验库筛选、手工经验与个人习惯归属、项目管理上下级、归属设置抽屉、常驻手册与回填范围）均统一采用支持中文输入法与键盘导航的可搜索组合框，避免项目众多时难以定位或手打别名导致项目分裂。点击任一漏斗阶段、脚注、KPI 卡片或核验来源，即可进入全宽页内阶段明细表，明细表顶栏直接嵌入五阶段可视化漏斗卡片、脚注芯片与核验来源芯片，单击即可切换，无需返回总览；还可按客户端、通道筛选及搜索明细，返回时恢复总览。阶段明细或总览可打开居中宽屏双栏的单次召回五步全链路弹窗，对照经验、回执和有权读取的对话摘录，校准后关闭弹窗即返回原列表；全程不使用侧边抽屉。历史未回执单列，各项比率均可核对分子和分母。</p>
     <h3>可信反馈怎样影响主动推荐</h3>

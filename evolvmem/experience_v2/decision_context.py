@@ -27,10 +27,6 @@ _CONCEPTS = (
     ("replace_inventory_snapshot", (
         "库存|盘点", "平台仓|仓库|仓储", "旧|上次|历史|原有|上批|上一批", "同步|更新|上传|导入|覆盖|替换|刷新",
     )),
-    ("batch_learning_cost", (
-        "聊天|会话|对话", "提炼|学习|挖掘|总结|提取", "token|开销|用量|费用|消耗|成本|省钱",
-        "积压|存量|过去|历史|旧", "增量|新增|新旧|新消息|新对话",
-    )),
 )
 # For procedures an action can be expressed only in the maintained rule.
 # Do not match incidental names, paths or operations in the raw solution.
@@ -60,6 +56,21 @@ _MISSING = r"异常|缺项|缺失|没填|没找到|找不到|没有|少了|差�
 _GROUP = r"群|@|通知|提醒|找谁|找哪|发给谁|谁来补|让谁|哪位|负责人"
 _PRICE_BOOK = r"每[天日]的?(价格|价表|采购价|物流价)|日价(格)?表|价格台账|价格历史|每日取价"
 _BOOK_ENTRY = r"记(?=每[日天]|日价)|补(录|写|进|齐|入|到)|写(回|入|到|进|nas)|登记|记(入|上|到|一[次遍])|留记录|插入|录入|存(到|入|进|档)|保存|留存|记录|落表|维护|补登|入账"
+# Require both a price destination and a valuation. Short verbs such as
+# "填" or "补一笔" on their own say nothing about which book to update.
+_PRICE_INPUT = r"采购|进价|进货价|物流|运费|运价|头程|取价|取值|成本|单价"
+_PRICE_USE = (r"当日|今日|今天|每天|(?:本|这|每)次|实际|采用|取价|取值|(?:照|如)旧|"
+              r"沿用|复用|继续用|仍用|用的|用过|又用|一样|相同|没(?:有)?(?:动|变|改|调|涨)|不变")
+_PRICE_ENTRY = (_BOOK_ENTRY + r"|填(?!色)|补(?:上|一[下笔条行遍次])|录(?:进|到|上)|"
+                r"(?:记|加|留|添|登)(?:上|一[下笔条行遍次份])|再登|接着登|写(?:一[次笔条行遍]|进)")
+_THREADS = r"对话|聊天|会话"
+_HISTORY = r"旧|历史|过去|积压|存量|已有|以往|以前|老(?:对话|聊天|会话)"
+_INCREMENT = r"增量|新[的旧增]|新(?:消息|对话|聊天|会话)|每天.{0,5}新"
+_LEARN = r"提炼|学(?!校|生|费|期|院|术|分)|提(?:取|出来)|总结|挖掘"
+_PROCESS_COST = (r"token|模型费|成本|省钱|开销|消耗|用量|费用|花费|支出|开支|预算|"
+                 r"花.{0,4}钱|便宜|太贵|很贵|烧钱|模型账单")
+_LEARNING_RULE = (_THREADS, r"提炼|学习|总结|提取|挖掘", r"成本|token|消耗|开销|费用|用量|省钱",
+                  r"旧|历史|积压|存量|过去", r"新增|新旧|增量|新消息|新对话")
 _ATTACHMENT = r"附件|群文件|工作表|明细页|底稿|整本|几页|哪些页|哪一页"
 _GROUP_FILE = (r"群", _SHIP, _MISSING, _ATTACHMENT)
 # These procedures are specific to a named product or marketplace. Do not
@@ -99,16 +110,16 @@ _ACTIONS = (
      (r"日发货|利润|毛利", r"授权|接入|开通|(?:刚|又|新)(?:接|连)(?:上|入)?(?:了)?.{0,4}店",
       r"新店|新增|新授权|又.{0,5}家|多了.{0,4}家|漏|别落|遗漏|(?:刚|又|新).{0,6}店"),
      (r"日发货|利润|毛利", r"授权|接入", r"店铺|新店", r"新增|新授权|漏|覆盖")),
-    ("batch_learning_cost",
-     (r"旧|以往|历史|积压", r"新[的旧增]|新(?:消息|对话|聊天|会话)|每天.{0,5}新", r"聊天|对话|会话",
-      r"模型费|成本|省钱|开销|消耗|token", r"提炼|学(?!校|生|费|期|院|术|分)|提(?:取|出来)|总结"),
-     (r"会话|对话|聊天", r"提炼|学习|总结|提取",r"成本|token|消耗|开销", r"旧|历史|积压", r"新增|新旧|增量")),
+    ("batch_learning_cost", (_HISTORY, _INCREMENT, _THREADS, _PROCESS_COST, _LEARN), _LEARNING_RULE),
     ("select_cost_source",
      (r"进价|采购价|采购|进货", r"运费|物流费|头程", r"多批|多票|几批|几票|不止一批",
       r"(选|取|用)哪(一)?[批票]|取价|选价",r"核算|利润|成本|毛利"),
      (r"采购|进价|进货", r"运费|物流费|头程", r"多票|原票|多张|多批", r"选价|选取|取价|用哪")),
     ("record_price",
      (_PRICE_BOOK, r"(沿用|沿袭|复用|照搬|接着用|仍用|还是用).{0,9}(价|成本|运费)", _BOOK_ENTRY),
+     (_PRICE_BOOK, r"实际|取价|取值|采购价|物流价|单价", _BOOK_ENTRY)),
+    ("record_price",
+     (_PRICE_BOOK, _PRICE_INPUT, _PRICE_USE, _PRICE_ENTRY),
      (_PRICE_BOOK, r"实际|取价|取值|采购价|物流价|单价", _BOOK_ENTRY)),
     ("record_price",
      (r"nas|价格表|每日价",_COST,_BOOK_ENTRY,r"日发货|每天|当日|当天|业务日|每日|昨天|今天|核验"),
@@ -198,6 +209,43 @@ def _negated(action, text):
     return _has(_DEFER + r"[^，,。;；\n]{0,8}(?:" + action + ")", text)
 
 
+def _defers_write(text):
+    price = _has(_PRICE_BOOK, text) or _has(_PRICE_INPUT, text)
+    # A yes/no question or reminder is not a prohibition. Only remove the
+    # matched expression, never the rest of a clause or a later restriction.
+    clause = re.sub(r"需不需要|要不要|用不用|是不是|能不能|可不可以|会不会|不变|不同|分别|"
+                    r"(?:别|不要)(?:忘(?:了|记)?|漏了)", "", text)
+    if _negated(_WRITES, clause if price else text):
+        return True
+    if not price:
+        # A short pause such as "先别登记" may not repeat the destination.
+        return _negated(r"登记|补录|录入|填表|写进|写到", clause) or _has(
+            r"(?:切勿|请勿)(?:登记|补录|录入|填表|写入)", clause)
+    if _has(r"不(?:做|再|要)?(?:录入?|填|登记|记入|补录)", clause):
+        return True
+    # Allow the object between "不要把" and the operation. A bare 不 is
+    # only a restriction immediately before the verb (e.g. "不补录").
+    restriction = r"(?:先别|别|不要|不必|不许|不准|无需|不用|禁止|切勿|请勿|暂停|暂缓|不再|先不|暂不)"
+    return _has(r"(?:" + restriction + r"[^，,。；;！？!?\n]{0,24}|不)(?:" +
+                _PRICE_ENTRY + r"|写|记(?!得))", clause)
+
+
+def _exclude_learning_cost(text):
+    """A bill found in a chat is distinct from the cost of processing that chat."""
+    if not _has(_THREADS, text):
+        return False
+    if _has(r"(?:别|不要|不用|无需|不必|不需要|不)(?:再)?(?:看|算|计算|考虑|管|关注|理会)"
+            r"[^，,。；;！？!?\n]{0,12}(?:" + _PROCESS_COST + r")", text):
+        return True
+    if _has(r"token|(?:模型|推理|调用)(?:调用|推理|使用|的)?(?:开销|成本|费|消耗|花费|账单|用量)", text):
+        return False
+    # A business name by itself need not be the object of the expense.
+    return _has(r"运费|平台费|佣金|头程费|广告费|成本分摊|存储|硬盘|"
+                r"(?:物流|订单|头程|采购|进货|商品|广告|仓储|店铺|客户|差旅|提到|提及|报销|列出|"
+                r"提取|(?:聊天|会话|对话)(?:中|里))(?:的)?(?:总|实际|已付|每项|具体|各项)?"
+                r"(?:费用|开销|成本|支出|花费)", text)
+
+
 @dataclass(frozen=True)
 class DecisionContext:
     concepts: tuple
@@ -207,6 +255,7 @@ class DecisionContext:
     status_only: bool
     general_search: bool
     presentation_only: bool = False
+    exclude_learning_cost: bool = False
 
     @classmethod
     def parse(cls, query):
@@ -230,11 +279,12 @@ class DecisionContext:
             tuple(_concepts(text)),
             private or (not draft and (read_only or _negated(_BROADCAST, text) or
                            not _has(_BROADCAST + r"|群|找谁|找哪|谁来补|汇报给谁|转告", text))),
-            read_only or _negated(_WRITES, text),
+            read_only or _defers_write(text),
             _negated(_REPORT, text),
             status,
             not _has(r"文档|规则|手册|约定|规范|冲突|指南|指引|口径|流程|skill|怎么写", text),
             naming or visual_only,
+            _exclude_learning_cost(text),
         )
 
     def allows(self, row):
@@ -246,8 +296,15 @@ class DecisionContext:
                          r"(?:发送|提醒|通知|发到|发至).{0,8}群|群发|群(?:里|内)?(?:发|通知|提醒)", solution)
         ):
             return False
-        if self.no_write and _requires(_WRITES, solution):
-            return False
+        if self.no_write:
+            if _requires(_WRITES, solution):
+                return False
+            if _has(_PRICE_BOOK, problem + "\n" + solution) and _requires(_PRICE_ENTRY, solution):
+                return False
+        if self.exclude_learning_cost:
+            subject = problem + "\n" + (row.get("reusable_experience") or "")
+            if all(_has(term, subject) for term in _LEARNING_RULE) and not _exclude_learning_cost(subject):
+                return False
         if self.no_report and (_has(_REPORT, problem) or _requires(_REPORT, solution)):
             return False
         if self.status_only and _has(_MONEY, problem):
