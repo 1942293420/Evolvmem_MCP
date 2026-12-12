@@ -1609,6 +1609,29 @@ html[data-theme] {
 .atelier.starmap .topbar :is(.top-link, .at-icon, .readonly, .q-open) {
   color: #a4a7ac;
 }
+/* The overview keeps its galaxy mark in both full and condensed views. */
+.atelier.starmap .topbar .brand {
+  gap: 5px;
+}
+.atelier.starmap .topbar .brand-mark {
+  --galaxy-size: clamp(40px, 3.65vw, 52px);
+  width: var(--galaxy-size);
+  height: var(--galaxy-size);
+  background: transparent url("../assets/evolvmem-galaxy.svg") center / contain no-repeat;
+}
+.atelier.starmap .topbar .brand-mark svg {
+  display: none;
+}
+@media (max-width: 980px) {
+  .atelier.starmap .topbar .brand-mark {
+    --galaxy-size: 38px;
+  }
+}
+@media (max-width: 385px) {
+  .atelier.starmap .topbar .brand-mark {
+    --galaxy-size: 34px;
+  }
+}
 .atelier.starmap .topbar .brand-title strong {
   color: #dedddc;
 }

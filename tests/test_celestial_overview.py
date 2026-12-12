@@ -49,7 +49,9 @@ def test_versioned_assets_and_entry_points(v2_live_server):
         assert b'<base href="/v2/">' in html
         assert b'js/celestial.js?v=' in html and b'js/workspaces.js?v=' in html
         assert b'/guard.js' not in html
-    for asset, mime in (("assets/celestial.webp", "image/webp"), ("assets/inter.woff2", "font/woff2"),
+        assert b'./assets/evolvmem-galaxy.svg' in html
+    for asset, mime in (("assets/evolvmem-galaxy.svg", "image/svg+xml"),
+                        ("assets/celestial.webp", "image/webp"), ("assets/inter.woff2", "font/woff2"),
                         ("styles/celestial.css", "text/css"), ("js/celestial.js", "javascript")):
         status, headers, raw = _http_req(port, "GET", "/v2/" + asset + "?v=1", cookie="tok-owner-v2")
         assert status == 200 and len(raw) > 1500
