@@ -262,17 +262,23 @@
       (page.next_before_id ? deliveryPageButton('查看更早记录', { before: page.next_before_id, noteId: ctx.noteId, adoption: ctx.adoption }) : '');
     writeDrawer(token, filterBar + (rows || '<p class="muted">当前筛选条件下暂无交付记录。</p>') + '<div class="usage-nav">' + nav + '</div>');
   }
+  E.openRuleLink = function (rule) {
+    if (rule.error) return openD("经验原文", "<p>" + esc(rule.error) + "</p>", "Codex · 采纳的规则");
+    return openDeliveryOriginal(rule.id, {linkedOwner:rule.owner});
+  };
+
   async function openDeliveryOriginal(id, opts) {
     const ctx = typeof opts === 'string' ? { before: opts, noteId: lastDeliveryCtx.noteId, adoption: lastDeliveryCtx.adoption } : (opts || lastDeliveryCtx);
     const fromHistory = !!(ctx && ctx.fromHistory);
-    const back = fromHistory ? '' : deliveryPageButton('返回采用记录', ctx);
-    openD('经验原文', back + '<p role="status">正在读取经验库原文…</p>', fromHistory ? '历史会话 · 经验原文' : '进化工坊');
+    const back = fromHistory || ctx.linkedOwner ? '' : deliveryPageButton('返回采用记录', ctx);
+    const source = ctx.linkedOwner ? 'Codex · ' + E.currentLibraryLabel() : fromHistory ? '历史会话 · 经验原文' : '进化工坊';
+    openD('经验原文', back + '<p role="status">正在读取经验库原文…</p>', source);
     const token=drawerToken();
     let response;
     try { response=await E.api.fetchExpTrace(id); } catch (_) { response=null; }
     const n=response && response.note;
-    if (!n || n.id!==id) {
-      writeDrawer(token, back+'<p>原文暂不可读取。请返回后重试。</p>');
+    if (!n || n.id!==id || (ctx.linkedOwner && (token.library!==ctx.linkedOwner || response.owner_id!==ctx.linkedOwner))) {
+      writeDrawer(token, back+'<p>暂时无法读取这条经验。请核对链接和当前账号的阅读权限。</p>');
       return;
     }
     const rs = n.recall_stats || {};

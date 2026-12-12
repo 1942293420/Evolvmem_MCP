@@ -114,6 +114,12 @@
       <div class="diagram-node"><strong>L0 导航与常驻铁律</strong><small>会话启动注入连接坐标、断点指针、分类计数，以及受条数与字符上限保护的置顶核心铁律（不产生无效曝光）</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>L1 极简线索与门控</strong><small>根据当前提问、上下文和报错检索。按项目、任务和冷却时间过滤，限制单次和会话内的提示数量。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
       <div class="diagram-node"><strong>L2 按需展开与回执</strong><small>AI 调 experience_get 或主动检索获取完整口径，按交付回执确认并纳入漏斗</small></div></div>
+    <h3>怎样从 Codex 查看采纳的规则</h3>
+    <div class="diagram-flow" role="img" aria-label="从聊天中的规则链接进入已授权的经验库，按编号阅读经验原文">
+      <div class="diagram-node"><strong>查看本轮提示</strong><small>启用提示后，同一条经验只算一次。点击已采纳的规则名称。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>核对阅读权限</strong><small>登录后按规则所属的知识库检查权限。分享链接不会授予访问权。</small></div><span class="diagram-arrow" aria-hidden="true">→</span>
+      <div class="diagram-node"><strong>阅读经验原文</strong><small>按编号直接打开当前版本的问题、解决办法和可复用经验。关闭后可继续浏览经验库。</small></div>
+    </div>
     <h3>经验送出后，怎样判断有没有用</h3>
     <div class="diagram-flow" role="img" aria-label="确认经验交付、通过四层依据核对实际使用、保存结果并在历史会话、经验库与进化工坊汇总展示">
       <div class="diagram-node"><strong>找到这次交付</strong><small>按收件人、会话和交付 ID 定位，一键跳入历史对话并聚焦到当时召回位置</small></div><span class="diagram-arrow" aria-hidden="true">→</span>

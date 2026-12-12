@@ -142,6 +142,13 @@
 
   E.closeDrawer = function () {
     E.drawerEpoch = (E.drawerEpoch || 0) + 1;
+    if (root.location?.search && root.history?.replaceState) {
+      const url = new URL(root.location.href);
+      if (url.searchParams.has("rule")) {
+        url.searchParams.delete("rule");
+        root.history.replaceState(root.history.state, "", url.pathname + url.search + url.hash);
+      }
+    }
     if (E.searchableSelect) E.searchableSelect.close();
     if (typeof root.document === "undefined") return;
     dismissOverlay("drawer");

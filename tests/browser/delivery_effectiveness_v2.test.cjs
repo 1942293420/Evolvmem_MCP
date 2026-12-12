@@ -9,6 +9,7 @@ const assets = path.resolve(__dirname, '../../evolvmem/web_static/v2');
 function createClient(fetchImpl) {
   const context = vm.createContext({
     console,
+    URLSearchParams,
     setTimeout,
     clearTimeout,
     location: { protocol: 'http:', hash: '', pathname: '/v2/' },
@@ -24,6 +25,30 @@ function createClient(fetchImpl) {
 }
 
 const jsonResp = (status, data) => ({ status, json: async () => data });
+
+test('Codex rule links resolve the exact note only inside an authorized library', () => {
+  const E=createClient(), exp='exp-'+'a'.repeat(26), manual='manual-'+'b'.repeat(32);
+  Object.assign(E.state,{ownerId:'alice',libraryCtx:'peer',availableLibraries:[
+    {id:'alice'}, {id:'peer',can_read_experience:true}, {id:'history',can_read_history:true}
+  ]});
+  const resolve=search=>E.resolveRuleLink({search,hash:'#experiences'});
+  assert.equal(resolve('?rule=alice/'+exp).id,exp);
+  assert.equal(resolve('?rule=peer/'+manual).owner,'peer');
+  assert.equal(resolve('?rule=peer%2F'+manual).id,manual);
+  assert.equal(resolve('?unrelated=1'),null);
+  for (const query of ['history/'+exp,'unknown/'+exp,'peer/'+exp+'/trace','peer/../note','alice/bad',
+                       'alice/'+exp+'&rule=peer/'+manual,'alice/'+exp+'%0A','']) {
+    assert.equal(resolve('?rule='+query).id,undefined,query);
+  }
+});
+
+test('a missing linked rule leaves the experience library intact',async()=>{
+  const E=createClient(async()=>jsonResp(404,{ok:false,error:'experience_not_found'}));
+  Object.assign(E.state,{ownerId:'alice',libraryCtx:'alice',apiMode:'live',apiError:null,experiences:[{id:'keep'}]});
+  assert.equal(await E.api.fetchExpTrace('exp-'+'a'.repeat(26)),null);
+  assert.equal(E.state.apiError,null);
+  assert.equal(E.state.experiences[0].id,'keep');
+});
 
 test('delivery row renders agent inapplicable report, note, and does not misreport check_status=reported', () => {
   const E = createClient();

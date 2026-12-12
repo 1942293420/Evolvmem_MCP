@@ -260,6 +260,21 @@
     };
   }
 
+  // A link identifies a library and a rule, never a permission or a search term.
+  E.resolveRuleLink = function (location) {
+    if (!location?.search || location.hash !== "#experiences") return null;
+    const values = new URLSearchParams(location.search).getAll("rule");
+    if (!values.length) return null;
+    const match = values.length === 1 && /^([a-z][a-z0-9_-]{1,31})\/(exp-[a-z0-9]{26}|manual-[a-f0-9]{32})$/.exec(values[0]);
+    if (!match) return {error:"这条规则的链接不完整或格式有误。"};
+    const [, owner, id] = match;
+    const s = E.state;
+    if (owner !== s.ownerId && !s.availableLibraries.some(lib => lib.id === owner && lib.can_read_experience === true)) {
+      return {error:"当前账号没有这条规则的阅读权限。"};
+    }
+    return {owner, id};
+  };
+
   E.api = {
     // Small, library-scoped panels use the same request tickets and auth handling as the main routes.
     async readWorkspacePanel(part, args, valid) {
@@ -322,7 +337,13 @@
         s.livePolicy = res.data.policy || {};
         s.policyLocks = Object.keys(s.livePolicy).map(function (key) { return { key: key, val: s.livePolicy[key], desc: key, locked: false }; });
         s.availableLibraries = res.data.libraries || [];
-        if (!s.availableLibraries.some(function(lib){return lib.id===wantedLibrary;})) {
+        const rule = E.resolveRuleLink(root.location);
+        if (rule) {
+          s.route = "experiences";
+          s.expSubtab = "list";
+          s.libraryCtx = rule.owner || s.ownerId;
+          if (session && s.libraryCtx !== wantedLibrary) session.discardDraft();
+        } else if (!s.availableLibraries.some(function(lib){return lib.id===wantedLibrary;})) {
           s.libraryCtx = s.ownerId;
           if(E.session)E.session.discardDraft();
         } else s.libraryCtx = wantedLibrary;
@@ -341,7 +362,8 @@
         if(E.session && !E.session.isReady())return true;
         if(E.session){E.session.dataReady=true;E.session.syncHeader();}
         E.renderAll();
-        if(E.session)E.session.restoreDraft();
+        if (rule && s.route === "experiences") E.openRuleLink(rule);
+        else if(E.session)E.session.restoreDraft();
         return true;
       } catch (_err) {
         if (!current()) return true;
@@ -1629,7 +1651,7 @@
       const requestScope=requestContext();
       if (E.state.apiMode !== "live") return null;
       const oid = E.state.libraryCtx === E.state.ownerId ? "" : E.state.libraryCtx;
-      const res = await req("GET", "/experiences/" + encodeURIComponent(noteId) + "/trace" + qs({ owner_id: oid }));
+      const res = await req("GET", "/experiences/" + encodeURIComponent(noteId) + "/trace" + qs({ owner_id: oid }), undefined, undefined, {preserveOnError:true});
       if(!currentRequest(requestScope))return null;
       if (res.status !== 200 || !res.data.ok) return null;
       if (res.data.note && res.data.note.id === noteId) res.data.normalizedNote = normalizeExp(res.data.note);
